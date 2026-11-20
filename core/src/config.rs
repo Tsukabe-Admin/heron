@@ -84,13 +84,18 @@ impl Config {
         for (name, template) in &config.templates {
             let valid_name = name.len() <= MAX_NAME_LEN
                 && name.starts_with(|c: char| c.is_ascii_lowercase())
-                && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
             ensure!(
                 valid_name,
                 "template name {name:?} must be lowercase letters, digits and hyphens, start with a letter, \
                  and be at most {MAX_NAME_LEN} characters"
             );
-            ensure!(!template.shell.is_empty() && !template.ready.trim().is_empty(), "template {name}: shell and ready must not be empty");
+            ensure!(
+                !template.shell.is_empty() && !template.ready.trim().is_empty(),
+                "template {name}: shell and ready must not be empty"
+            );
             ensure!(
                 template.cpus > 0 && template.memory_mib > 0 && template.disk_gib > 0,
                 "template {name}: cpus, memory_mib and disk_gib must be above zero"

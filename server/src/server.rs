@@ -117,8 +117,13 @@ fn check_path(path: &str) -> Result<()> {
 fn check_snapshot_name(name: &str) -> Result<()> {
     let valid = (1..=40).contains(&name.len())
         && !name.starts_with('-')
-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    ensure!(valid, "snapshot name must be 1 to 40 lowercase letters, digits or hyphens, and not start with a hyphen");
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    ensure!(
+        valid,
+        "snapshot name must be 1 to 40 lowercase letters, digits or hyphens, and not start with a hyphen"
+    );
     Ok(())
 }
 
@@ -134,9 +139,17 @@ pub struct Sandbox {
 /// The tool surface. Each tool reports failure as text the agent can read and act on.
 #[tool_router]
 impl Sandbox {
-    #[tool(description = "List the sandbox templates that spawn_env accepts, and the budget they share.", annotations(read_only_hint = true))]
+    #[tool(
+        description = "List the sandbox templates that spawn_env accepts, and the budget they share.",
+        annotations(read_only_hint = true)
+    )]
     async fn list_templates(&self) -> String {
-        let Budget { max_sandboxes, max_cpus, max_memory_mib, max_disk_gib } = self.config.budget;
+        let Budget {
+            max_sandboxes,
+            max_cpus,
+            max_memory_mib,
+            max_disk_gib,
+        } = self.config.budget;
         let budget = format!(
             "All sandboxes together may use at most {max_sandboxes} sandboxes, {max_cpus} CPUs, {max_memory_mib} MiB memory and {max_disk_gib} GiB disk."
         );
@@ -153,7 +166,10 @@ impl Sandbox {
                 t.max_ttl_minutes
             )
         };
-        std::iter::once(budget).chain(self.config.templates().map(describe)).collect::<Vec<_>>().join("\n")
+        std::iter::once(budget)
+            .chain(self.config.templates().map(describe))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[tool(
@@ -170,25 +186,41 @@ impl Sandbox {
         report(self.run_command(request).await)
     }
 
-    #[tool(description = "Read a text file from a sandbox. Only the first 256 KiB are returned.", annotations(read_only_hint = true))]
+    #[tool(
+        description = "Read a text file from a sandbox. Only the first 256 KiB are returned.",
+        annotations(read_only_hint = true)
+    )]
     async fn read_file(&self, Parameters(ReadFile { env_id, path }): Parameters<ReadFile>) -> Result<String, String> {
         report(read(&env_id, &path).await)
     }
 
-    #[tool(description = "Create or overwrite a file in a sandbox with the given text. Missing parent directories are created.")]
-    async fn write_file(&self, Parameters(WriteFile { env_id, path, content }): Parameters<WriteFile>) -> Result<String, String> {
+    #[tool(
+        description = "Create or overwrite a file in a sandbox with the given text. Missing parent directories are created."
+    )]
+    async fn write_file(
+        &self,
+        Parameters(WriteFile { env_id, path, content }): Parameters<WriteFile>,
+    ) -> Result<String, String> {
         report(write(&env_id, &path, &content).await)
     }
 
-    #[tool(description = "Save the current disk state of a sandbox under a name, so that restore can return to it later.")]
-    async fn snapshot(&self, Parameters(SnapshotRef { env_id, name }): Parameters<SnapshotRef>) -> Result<String, String> {
+    #[tool(
+        description = "Save the current disk state of a sandbox under a name, so that restore can return to it later."
+    )]
+    async fn snapshot(
+        &self,
+        Parameters(SnapshotRef { env_id, name }): Parameters<SnapshotRef>,
+    ) -> Result<String, String> {
         report(self.save(&env_id, &name).await)
     }
 
     #[tool(
         description = "Roll a sandbox back to a snapshot. Every change made since the snapshot is lost and all running processes are stopped."
     )]
-    async fn restore(&self, Parameters(SnapshotRef { env_id, name }): Parameters<SnapshotRef>) -> Result<String, String> {
+    async fn restore(
+        &self,
+        Parameters(SnapshotRef { env_id, name }): Parameters<SnapshotRef>,
+    ) -> Result<String, String> {
         report(self.rollback(&env_id, &name).await)
     }
 
@@ -214,11 +246,22 @@ impl Sandbox {
 impl ServerHandler for Sandbox {
     /// Puts every tool call in the action log: once before it runs, once when it ends.
     /// A call that cannot be logged is refused.
-    async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
         let tool = request.name.to_string();
-        let client = context.peer.peer_info().map(|info| format!("{} {}", info.client_info.name, info.client_info.version));
-        let env_id_argument =
-            request.arguments.as_ref().and_then(|arguments| arguments.get("env_id")).and_then(|id| id.as_str()).map(str::to_owned);
+        let client = context
+            .peer
+            .peer_info()
+            .map(|info| format!("{} {}", info.client_info.name, info.client_info.version));
+        let env_id_argument = request
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("env_id"))
+            .and_then(|id| id.as_str())
+            .map(str::to_owned);
         let call_id = match audit::call(&self.session, client.as_deref(), &tool, request.arguments.as_ref()) {
             Ok(call_id) => call_id,
             Err(error) => {
@@ -228,18 +271,28 @@ impl ServerHandler for Sandbox {
         };
 
         let started = Instant::now();
-        let outcome = self.tool_router.call(ToolCallContext::new(self, request, context)).await;
+        let outcome = self
+            .tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await;
         let (ok, text) = match &outcome {
             Ok(CallToolResponse::Complete(result)) => {
                 let text = result.content.iter().find_map(|block| block.as_text());
-                (result.is_error != Some(true), text.map_or("", |text| text.text.as_str()))
+                (
+                    result.is_error != Some(true),
+                    text.map_or("", |text| text.text.as_str()),
+                )
             }
             Ok(_) => (true, ""),
             Err(error) => (false, error.message.as_ref()),
         };
         let first_line = text.lines().next().unwrap_or("");
         // A new sandbox is named only in the reply.
-        let spawned = if ok && tool == "spawn_env" { first_line.strip_prefix(ENV_ID_LABEL) } else { None };
+        let spawned = if ok && tool == "spawn_env" {
+            first_line.strip_prefix(ENV_ID_LABEL)
+        } else {
+            None
+        };
         let env_id = env_id_argument.as_deref().or(spawned);
         let millis = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
         // Errors are kept whole. Of a success only the first line, and of a file nothing but its size.
@@ -270,7 +323,13 @@ async fn check_budget(budget: &Budget, template: &Template) -> Result<()> {
     let rows = [
         ("sandboxes", used.sandboxes, 1, budget.max_sandboxes, ""),
         ("CPUs", used.cpus, template.cpus, budget.max_cpus, ""),
-        ("memory", used.memory_mib, template.memory_mib, budget.max_memory_mib, " MiB"),
+        (
+            "memory",
+            used.memory_mib,
+            template.memory_mib,
+            budget.max_memory_mib,
+            " MiB",
+        ),
         ("disk", used.disk_gib, template.disk_gib, budget.max_disk_gib, " GiB"),
     ];
     for (what, used, needed, max, unit) in rows {
@@ -297,7 +356,10 @@ impl Sandbox {
             template.max_ttl_minutes
         );
         let internet = request.network == Network::Internet;
-        ensure!(!internet || template.internet, "template {name} does not allow internet access");
+        ensure!(
+            !internet || template.internet,
+            "template {name} does not allow internet access"
+        );
         if let Some(task) = &request.task {
             ensure!(
                 task.chars().count() <= MAX_TASK_CHARS && !task.chars().any(char::is_control),
@@ -329,26 +391,49 @@ impl Sandbox {
     }
 
     async fn run_command(&self, request: Exec) -> Result<String> {
-        let Exec { env_id, command, cwd, timeout_secs } = request;
+        let Exec {
+            env_id,
+            command,
+            cwd,
+            timeout_secs,
+        } = request;
         ensure!(!command.trim().is_empty(), "command is empty");
-        ensure!(command.len() <= MAX_COMMAND_BYTES && !command.contains('\0'), "command is too long or contains a NUL byte");
+        ensure!(
+            command.len() <= MAX_COMMAND_BYTES && !command.contains('\0'),
+            "command is too long or contains a NUL byte"
+        );
         if let Some(cwd) = &cwd {
             check_path(cwd)?;
         }
         let secs = timeout_secs.unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
-        ensure!((1..=MAX_EXEC_TIMEOUT_SECS).contains(&secs), "timeout_secs must be between 1 and {MAX_EXEC_TIMEOUT_SECS}");
+        ensure!(
+            (1..=MAX_EXEC_TIMEOUT_SECS).contains(&secs),
+            "timeout_secs must be between 1 and {MAX_EXEC_TIMEOUT_SECS}"
+        );
 
         let instance = incus::instance(&env_id).await?;
-        ensure!(instance.is_running(), "sandbox {env_id} is not running (status: {})", instance.status);
+        ensure!(
+            instance.is_running(),
+            "sandbox {env_id} is not running (status: {})",
+            instance.status
+        );
         let template = self.template_of(&instance)?;
         let limit = Duration::from_secs(secs.into());
 
         let started = Instant::now();
-        let out = incus::exec(&env_id, &template.command_line(command, secs), cwd.as_deref(), limit + EXEC_GRACE).await?;
+        let out = incus::exec(
+            &env_id,
+            &template.command_line(command, secs),
+            cwd.as_deref(),
+            limit + EXEC_GRACE,
+        )
+        .await?;
         // `timeout` exits with 124, or 137 when it had to use SIGKILL.
         let killed_in_sandbox = matches!(out.code, Some(124 | 137)) && started.elapsed() >= limit;
         let mut text = match out.code {
-            _ if out.deadline_hit => format!("timed out after {secs}s; the command could not be stopped and may still be running in the sandbox"),
+            _ if out.deadline_hit => format!(
+                "timed out after {secs}s; the command could not be stopped and may still be running in the sandbox"
+            ),
             _ if killed_in_sandbox => format!("timed out after {secs}s; the command was killed"),
             Some(code) => format!("exit code: {code}"),
             None => "the Incus client was killed before the command finished".to_owned(),
@@ -366,8 +451,17 @@ impl Sandbox {
         let instance = incus::instance(env_id).await?;
         let template = self.template_of(&instance)?;
         if let Some(flush) = template.before_snapshot.as_ref().filter(|_| instance.is_running()) {
-            let out = incus::exec(env_id, &template.command_line(flush.clone(), 60), None, Duration::from_secs(60) + EXEC_GRACE).await?;
-            ensure!(out.code == Some(0), "could not get the sandbox ready for a snapshot: `{flush}` failed in it");
+            let out = incus::exec(
+                env_id,
+                &template.command_line(flush.clone(), 60),
+                None,
+                Duration::from_secs(60) + EXEC_GRACE,
+            )
+            .await?;
+            ensure!(
+                out.code == Some(0),
+                "could not get the sandbox ready for a snapshot: `{flush}` failed in it"
+            );
         }
         incus::snapshot_create(env_id, name).await?;
         Ok(format!("created snapshot {name} of {env_id}"))
@@ -386,17 +480,27 @@ impl Sandbox {
     }
 
     fn template_of(&self, instance: &incus::Instance) -> Result<&Template> {
-        let name = instance.template().with_context(|| format!("{} was not created by spawn_env", instance.name))?;
-        self.config
-            .template(name)
-            .with_context(|| format!("template {name} no longer exists; destroy {} and spawn a new sandbox", instance.name))
+        let name = instance
+            .template()
+            .with_context(|| format!("{} was not created by spawn_env", instance.name))?;
+        self.config.template(name).with_context(|| {
+            format!(
+                "template {name} no longer exists; destroy {} and spawn a new sandbox",
+                instance.name
+            )
+        })
     }
 
     async fn describe_envs(&self) -> Result<String> {
         if !incus::project_exists().await? {
             return Ok("no sandboxes".to_owned());
         }
-        let Budget { max_sandboxes, max_cpus, max_memory_mib, max_disk_gib } = self.config.budget;
+        let Budget {
+            max_sandboxes,
+            max_cpus,
+            max_memory_mib,
+            max_disk_gib,
+        } = self.config.budget;
         let used = incus::usage().await?;
         let budget = format!(
             "budget in use: {} of {max_sandboxes} sandboxes, {} of {max_cpus} CPUs, {} of {max_memory_mib} MiB memory, {} of {max_disk_gib} GiB disk",
@@ -426,7 +530,11 @@ impl Sandbox {
             line
         };
         let instances = incus::list().await?;
-        let lines: Vec<String> = if instances.is_empty() { vec!["no sandboxes".to_owned()] } else { instances.iter().map(describe).collect() };
+        let lines: Vec<String> = if instances.is_empty() {
+            vec!["no sandboxes".to_owned()]
+        } else {
+            instances.iter().map(describe).collect()
+        };
         Ok(format!("{budget}\n{}", lines.join("\n")))
     }
 }
@@ -443,7 +551,10 @@ async fn read(env_id: &str, path: &str) -> Result<String> {
 async fn write(env_id: &str, path: &str, content: &str) -> Result<String> {
     check_path(path)?;
     ensure!(!path.ends_with('/'), "path must name a file, not a directory");
-    ensure!(content.len() <= MAX_WRITE_BYTES, "content is larger than 1 MiB; write it in parts with exec");
+    ensure!(
+        content.len() <= MAX_WRITE_BYTES,
+        "content is larger than 1 MiB; write it in parts with exec"
+    );
     incus::file_push(env_id, path, content.as_bytes()).await?;
     Ok(format!("wrote {} bytes to {path}", content.len()))
 }

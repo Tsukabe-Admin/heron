@@ -26,8 +26,16 @@ pub const GOOD: Color = color!(0x75d78d);
 pub const WARN: Color = color!(0xeeb154);
 pub const BAD: Color = color!(0xfda297);
 
-pub const MONO: Font = Font { family: Family::Name("JetBrains Mono"), weight: Weight::Normal, ..Font::DEFAULT };
-pub const MONO_STRONG: Font = Font { family: Family::Name("JetBrains Mono"), weight: Weight::Semibold, ..Font::DEFAULT };
+pub const MONO: Font = Font {
+    family: Family::Name("JetBrains Mono"),
+    weight: Weight::Normal,
+    ..Font::DEFAULT
+};
+pub const MONO_STRONG: Font = Font {
+    family: Family::Name("JetBrains Mono"),
+    weight: Weight::Semibold,
+    ..Font::DEFAULT
+};
 
 pub const SIZE: f32 = 13.0;
 pub const LINE: f32 = 18.0;
@@ -37,7 +45,11 @@ pub const GAP: f32 = 12.0;
 
 /// One line of text that is cut off, never wrapped: every row of the wall is one line tall.
 pub fn line<'a>(words: impl text::IntoFragment<'a>, tone: Color) -> Text<'a> {
-    iced::widget::text(words).size(SIZE).line_height(LineHeight::Absolute(LINE.into())).color(tone).wrapping(Wrapping::None)
+    iced::widget::text(words)
+        .size(SIZE)
+        .line_height(LineHeight::Absolute(LINE.into()))
+        .color(tone)
+        .wrapping(Wrapping::None)
 }
 
 pub fn strong<'a>(words: impl text::IntoFragment<'a>, tone: Color) -> Text<'a> {
@@ -88,15 +100,26 @@ pub fn nearest_cells(used: u64, limit: u64) -> usize {
 }
 
 fn square(colour: Color) -> Border {
-    Border { color: colour, width: 1.0, radius: 0.0.into() }
+    Border {
+        color: colour,
+        width: 1.0,
+        radius: 0.0.into(),
+    }
 }
 
 pub fn framed(_: &Theme) -> container::Style {
-    container::Style { background: Some(PAPER.into()), border: square(FRAME), ..Default::default() }
+    container::Style {
+        background: Some(PAPER.into()),
+        border: square(FRAME),
+        ..Default::default()
+    }
 }
 
 pub fn rule(_: &Theme) -> container::Style {
-    container::Style { background: Some(FRAME.into()), ..Default::default() }
+    container::Style {
+        background: Some(FRAME.into()),
+        ..Default::default()
+    }
 }
 
 /// A sandbox tile. `working`: an AI is running something in it right now.
@@ -120,13 +143,21 @@ pub fn tile(working: bool, chosen: bool) -> impl Fn(&Theme, button::Status) -> b
 /// An entry of the history that can be clicked: it lights up under the pointer.
 pub fn entry(_: &Theme, status: button::Status) -> button::Style {
     let lit = matches!(status, button::Status::Hovered | button::Status::Pressed);
-    button::Style { background: lit.then(|| PAPER_LIT.into()), text_color: INK, ..Default::default() }
+    button::Style {
+        background: lit.then(|| PAPER_LIT.into()),
+        text_color: INK,
+        ..Default::default()
+    }
 }
 
 /// A `[ label ]` button.
 pub fn bracket(_: &Theme, status: button::Status) -> button::Style {
     let lit = matches!(status, button::Status::Hovered | button::Status::Pressed);
-    button::Style { background: None, text_color: if lit { INK } else { INK_2 }, ..Default::default() }
+    button::Style {
+        background: None,
+        text_color: if lit { INK } else { INK_2 },
+        ..Default::default()
+    }
 }
 
 /// Width a list gives up to its scroll bar: the bar itself and the gap beside it.

@@ -46,7 +46,11 @@ impl Action {
     pub fn verdict(&self, now: SystemTime) -> Verdict<'_> {
         let Some(outcome) = &self.result else {
             let age = now.duration_since(self.at).unwrap_or_default();
-            return if age > NEVER_ANSWERED { Verdict::Lost } else { Verdict::Running(age) };
+            return if age > NEVER_ANSWERED {
+                Verdict::Lost
+            } else {
+                Verdict::Running(age)
+            };
         };
         if !outcome.ok {
             return Verdict::Failed(&outcome.summary);
@@ -74,7 +78,10 @@ impl Action {
 pub enum Item {
     Action(Action),
     /// The timer deleted a sandbox whose time limit had passed.
-    Reaped { at: SystemTime, env_id: String },
+    Reaped {
+        at: SystemTime,
+        env_id: String,
+    },
 }
 
 impl Item {
@@ -96,12 +103,33 @@ impl History {
     pub fn absorb(&mut self, entries: Vec<Entry>) {
         for Entry { time, event } in entries {
             match event {
-                Event::Call { call_id, client, tool, arguments, .. } => {
+                Event::Call {
+                    call_id,
+                    client,
+                    tool,
+                    arguments,
+                    ..
+                } => {
                     let env_id = arguments.get("env_id").and_then(Value::as_str).map(str::to_owned);
                     let (what, whole) = (describe(&tool, &arguments), whole_command(&tool, &arguments));
-                    self.items.push(Item::Action(Action { call_id, at: time, client, tool, env_id, what, whole, result: None }));
+                    self.items.push(Item::Action(Action {
+                        call_id,
+                        at: time,
+                        client,
+                        tool,
+                        env_id,
+                        what,
+                        whole,
+                        result: None,
+                    }));
                 }
-                Event::Result { call_id, env_id, ok, summary, .. } => {
+                Event::Result {
+                    call_id,
+                    env_id,
+                    ok,
+                    summary,
+                    ..
+                } => {
                     let asked = self.items.iter_mut().rev().find_map(|item| match item {
                         Item::Action(action) if action.call_id == call_id => Some(action),
                         _ => None,
@@ -121,7 +149,10 @@ impl History {
 
     /// What happened, newest first, without the look-ups.
     pub fn newest_first(&self) -> impl Iterator<Item = &Item> {
-        self.items.iter().rev().filter(|item| !matches!(item, Item::Action(action) if action.is_listing()))
+        self.items
+            .iter()
+            .rev()
+            .filter(|item| !matches!(item, Item::Action(action) if action.is_listing()))
     }
 
     /// What was done in one sandbox, newest first.
@@ -138,7 +169,8 @@ impl History {
     }
 
     pub fn anything_running(&self, now: SystemTime) -> bool {
-        self.newest_first().any(|item| matches!(item, Item::Action(action) if action.is_running(now)))
+        self.newest_first()
+            .any(|item| matches!(item, Item::Action(action) if action.is_running(now)))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -161,7 +193,11 @@ fn describe(tool: &str, arguments: &Value) -> String {
             format!("$ {first}{}", if lines.next().is_some() { " …" } else { "" })
         }
         "spawn_env" => {
-            let internet = if word("network") == "internet" { " with internet" } else { "" };
+            let internet = if word("network") == "internet" {
+                " with internet"
+            } else {
+                ""
+            };
             format!("new sandbox from {}{internet}", word("template"))
         }
         "destroy" => "delete the sandbox".to_owned(),
@@ -204,19 +240,26 @@ mod tests {
             entry(4, json!({"event": "call", "call_id": "c", "session": "s", "client": "omp 1", "tool": "exec", "arguments": {"env_id": "debian-13-abc123", "command": "make -j8\nmake test"}})),
         ]);
 
-        let seen: Vec<&str> = history.of("debian-13-abc123").map(|item| match item {
-            Item::Action(action) => action.what.as_str(),
-            Item::Reaped { .. } => "reaped",
-        }).collect();
+        let seen: Vec<&str> = history
+            .of("debian-13-abc123")
+            .map(|item| match item {
+                Item::Action(action) => action.what.as_str(),
+                Item::Reaped { .. } => "reaped",
+            })
+            .collect();
         assert_eq!(seen, ["$ make -j8 …", "new sandbox from debian-13 with internet"]);
         assert_eq!(history.newest_first().count(), 2, "the look-up is left out");
 
-        let running = history.running_in("debian-13-abc123", at(30)).expect("the command has no result yet");
+        let running = history
+            .running_in("debian-13-abc123", at(30))
+            .expect("the command has no result yet");
         assert!(matches!(running.verdict(at(30)), Verdict::Running(age) if age == Duration::from_secs(26)));
 
         history.absorb(vec![entry(40, json!({"event": "result", "call_id": "c", "tool": "exec", "env_id": "debian-13-abc123", "ok": true, "ms": 36000, "summary": "exit code: 2"}))]);
         assert!(history.running_in("debian-13-abc123", at(41)).is_none());
-        let Some(Item::Action(finished)) = history.of("debian-13-abc123").next() else { panic!("the command is still the newest item") };
+        let Some(Item::Action(finished)) = history.of("debian-13-abc123").next() else {
+            panic!("the command is still the newest item")
+        };
         assert!(matches!(finished.verdict(at(41)), Verdict::ExitCode("2")));
     }
 
@@ -224,9 +267,17 @@ mod tests {
     fn a_call_nobody_answered_is_not_shown_as_running_for_ever() {
         let mut history = History::default();
         history.absorb(vec![entry(1, json!({"event": "call", "call_id": "a", "session": "s", "client": null, "tool": "exec", "arguments": {"env_id": "e", "command": "sleep 30"}}))]);
-        let Some(Item::Action(action)) = history.newest_first().next() else { panic!() };
-        assert!(matches!(action.verdict(action.at + Duration::from_secs(60)), Verdict::Running(_)));
-        assert!(matches!(action.verdict(action.at + Duration::from_secs(2 * 3600)), Verdict::Lost));
+        let Some(Item::Action(action)) = history.newest_first().next() else {
+            panic!()
+        };
+        assert!(matches!(
+            action.verdict(action.at + Duration::from_secs(60)),
+            Verdict::Running(_)
+        ));
+        assert!(matches!(
+            action.verdict(action.at + Duration::from_secs(2 * 3600)),
+            Verdict::Lost
+        ));
         assert!(!history.anything_running(action.at + Duration::from_secs(2 * 3600)));
     }
 }

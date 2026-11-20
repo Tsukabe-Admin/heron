@@ -64,7 +64,11 @@ pub fn start(_: &()) -> mpsc::UnboundedReceiver<Update> {
 
 fn run(sender: &mpsc::UnboundedSender<Update>) {
     let setup = || -> anyhow::Result<_> {
-        Ok((tokio::runtime::Builder::new_current_thread().enable_all().build()?, Config::load()?, audit::Tail::of_log(BACKLOG_BYTES)?))
+        Ok((
+            tokio::runtime::Builder::new_current_thread().enable_all().build()?,
+            Config::load()?,
+            audit::Tail::of_log(BACKLOG_BYTES)?,
+        ))
     };
     let (runtime, config, mut tail) = match setup() {
         Ok(parts) => parts,
@@ -85,7 +89,9 @@ fn run(sender: &mpsc::UnboundedSender<Update>) {
             return;
         }
         if something_happened || Instant::now() >= look_at {
-            let fleet = runtime.block_on(look(&config, &mut seen)).map_err(|error| format!("{error:#}"));
+            let fleet = runtime
+                .block_on(look(&config, &mut seen))
+                .map_err(|error| format!("{error:#}"));
             let busy = fleet.as_ref().is_ok_and(|fleet| !fleet.sandboxes.is_empty());
             look_at = Instant::now() + if busy { LOOK_BUSY } else { LOOK_IDLE };
             if shown.as_ref() != Some(&fleet) {
@@ -118,7 +124,11 @@ async fn look(config: &Config, seen: &mut Seen) -> anyhow::Result<Fleet> {
     };
     let names: Vec<String> = instances.iter().map(|instance| instance.name.clone()).collect();
     if names != seen.names {
-        seen.usage = if names.is_empty() { Usage::default() } else { incus::usage().await? };
+        seen.usage = if names.is_empty() {
+            Usage::default()
+        } else {
+            incus::usage().await?
+        };
         seen.names = names;
     }
     let now = Instant::now();
@@ -134,7 +144,10 @@ async fn look(config: &Config, seen: &mut Seen) -> anyhow::Result<Fleet> {
                 }
                 _ => None,
             };
-            let memory_cells = instance.memory_bytes().zip(limits).map(|(bytes, limits)| look::cells(bytes >> 20, limits.memory_mib.into()));
+            let memory_cells = instance
+                .memory_bytes()
+                .zip(limits)
+                .map(|(bytes, limits)| look::cells(bytes >> 20, limits.memory_mib.into()));
             Sandbox {
                 name: instance.name.clone(),
                 template: instance.template().map(str::to_owned),
@@ -149,6 +162,12 @@ async fn look(config: &Config, seen: &mut Seen) -> anyhow::Result<Fleet> {
             }
         })
         .collect();
-    seen.cpu = instances.iter().filter_map(|instance| Some((instance.name.clone(), (instance.cpu_nanos()?, now)))).collect();
-    Ok(Fleet { sandboxes, usage: seen.usage.clone() })
+    seen.cpu = instances
+        .iter()
+        .filter_map(|instance| Some((instance.name.clone(), (instance.cpu_nanos()?, now))))
+        .collect();
+    Ok(Fleet {
+        sandboxes,
+        usage: seen.usage.clone(),
+    })
 }

@@ -23,7 +23,9 @@ async fn reap() -> Result<()> {
     let now = incus::now();
     let mut failures = 0;
     for instance in incus::list().await? {
-        let Some(expires_at) = instance.expires_at().filter(|&at| at <= now) else { continue };
+        let Some(expires_at) = instance.expires_at().filter(|&at| at <= now) else {
+            continue;
+        };
         let overdue_secs = now - expires_at;
         match incus::delete(&instance.name).await {
             Ok(()) => {

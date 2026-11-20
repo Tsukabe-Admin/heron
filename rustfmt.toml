@@ -1,0 +1,2 @@
+# Lines up to 120 characters, as in init-native: the screen code is chains of short calls.
+max_width = 120

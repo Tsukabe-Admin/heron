@@ -15,7 +15,10 @@ fn main() -> iced::Result {
     let open = std::env::args().nth(1);
     iced::application(move || app::App::new(open.clone()), app::App::update, app::App::view)
         .title("AI sandboxes")
-        .settings(iced::Settings { default_text_size: look::SIZE.into(), ..Default::default() })
+        .settings(iced::Settings {
+            default_text_size: look::SIZE.into(),
+            ..Default::default()
+        })
         .window(window::Settings {
             size: Size::new(1280.0, 800.0),
             min_size: Some(Size::new(900.0, 560.0)),
@@ -28,7 +31,10 @@ fn main() -> iced::Result {
         .font(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/JetBrainsMono-SemiBold.ttf").as_slice())
         .default_font(look::MONO)
-        .style(|_, _| iced::theme::Style { background_color: look::GROUND, text_color: look::INK })
+        .style(|_, _| iced::theme::Style {
+            background_color: look::GROUND,
+            text_color: look::INK,
+        })
         .subscription(app::App::subscription)
         .run()
 }

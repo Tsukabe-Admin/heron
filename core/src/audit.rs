@@ -37,7 +37,11 @@ fn open(path: &Path) -> Result<File> {
     let file = match open() {
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let dir = path.parent().context("the action log path has no directory")?;
-            DirBuilder::new().recursive(true).mode(0o700).create(dir).with_context(|| format!("could not create {}", dir.display()))?;
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| format!("could not create {}", dir.display()))?;
             open()
         }
         other => other,
@@ -85,7 +89,9 @@ fn append_to(path: &Path, event: &str, fields: impl Serialize) -> Result<()> {
     let time = humantime::format_rfc3339_millis(SystemTime::now()).to_string();
     let mut line = serde_json::to_vec(&Record { time, event, fields })?;
     line.push(b'\n');
-    open(path)?.write_all(&line).context("could not write to the action log")
+    open(path)?
+        .write_all(&line)
+        .context("could not write to the action log")
 }
 
 fn append(event: &str, fields: impl Serialize) -> Result<()> {
@@ -111,19 +117,41 @@ fn shorten_strings(value: &Value) -> Value {
 }
 
 fn shorten_strings_in(map: &Map<String, Value>) -> Value {
-    map.iter().map(|(key, value)| (key.clone(), shorten_strings(value))).collect::<Map<_, _>>().into()
+    map.iter()
+        .map(|(key, value)| (key.clone(), shorten_strings(value)))
+        .collect::<Map<_, _>>()
+        .into()
 }
 
 /// Record that a tool call is about to run. Returns the id that links it to its result.
 pub fn call(session: &str, client: Option<&str>, tool: &str, arguments: Option<&Map<String, Value>>) -> Result<String> {
     let call_id = crate::random_hex(12)?;
     let arguments = arguments.map_or(Value::Null, shorten_strings_in);
-    append("call", Call { call_id: &call_id, session, client, tool, arguments })?;
+    append(
+        "call",
+        Call {
+            call_id: &call_id,
+            session,
+            client,
+            tool,
+            arguments,
+        },
+    )?;
     Ok(call_id)
 }
 
 pub fn result(call_id: &str, tool: &str, env_id: Option<&str>, ok: bool, millis: u64, summary: &str) -> Result<()> {
-    append("result", Outcome { call_id, tool, env_id, ok, ms: millis, summary: shorten(summary, MAX_SUMMARY_CHARS) })
+    append(
+        "result",
+        Outcome {
+            call_id,
+            tool,
+            env_id,
+            ok,
+            ms: millis,
+            summary: shorten(summary, MAX_SUMMARY_CHARS),
+        },
+    )
 }
 
 pub fn reaped(env_id: &str, overdue_secs: u64) -> Result<()> {
@@ -142,9 +170,25 @@ pub struct Entry {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase")]
 pub enum Event {
-    Call { call_id: String, session: String, client: Option<String>, tool: String, arguments: Value },
-    Result { call_id: String, tool: String, env_id: Option<String>, ok: bool, ms: u64, summary: String },
-    Reaped { env_id: String, overdue_secs: u64 },
+    Call {
+        call_id: String,
+        session: String,
+        client: Option<String>,
+        tool: String,
+        arguments: Value,
+    },
+    Result {
+        call_id: String,
+        tool: String,
+        env_id: Option<String>,
+        ok: bool,
+        ms: u64,
+        summary: String,
+    },
+    Reaped {
+        env_id: String,
+        overdue_secs: u64,
+    },
 }
 
 fn rfc3339<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<SystemTime, D::Error> {
@@ -168,7 +212,11 @@ impl Tail {
     }
 
     fn at(path: PathBuf, backlog: u64) -> Self {
-        Self { path, offset: None, backlog }
+        Self {
+            path,
+            offset: None,
+            backlog,
+        }
     }
 
     pub fn read_new(&mut self) -> Result<Vec<Entry>> {
@@ -192,7 +240,10 @@ impl Tail {
         self.offset = Some(from + complete as u64);
         // A line that does not parse is the cut-off first line of the backlog, or an event
         // written by a newer version.
-        Ok(bytes[..complete].split(|&byte| byte == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect())
+        Ok(bytes[..complete]
+            .split(|&byte| byte == b'\n')
+            .filter_map(|line| serde_json::from_slice(line).ok())
+            .collect())
     }
 }
 
@@ -224,22 +275,89 @@ mod tests {
     fn the_reader_understands_what_the_writer_writes() {
         let path = std::env::temp_dir().join(format!("acs-audit-test-{}", crate::random_hex(12).unwrap()));
         let mut tail = Tail::at(path.clone(), u64::MAX);
-        assert!(tail.read_new().unwrap().is_empty(), "a log that does not exist yet has no lines");
+        assert!(
+            tail.read_new().unwrap().is_empty(),
+            "a log that does not exist yet has no lines"
+        );
 
         let arguments = json!({ "env_id": "debian-13-abc123", "command": "ls" });
-        append_to(&path, "call", Call { call_id: "c1", session: "s1", client: Some("omp 1.0"), tool: "exec", arguments }).unwrap();
-        let outcome = Outcome { call_id: "c1", tool: "exec", env_id: Some("debian-13-abc123"), ok: true, ms: 42, summary: "exit code: 0".into() };
+        append_to(
+            &path,
+            "call",
+            Call {
+                call_id: "c1",
+                session: "s1",
+                client: Some("omp 1.0"),
+                tool: "exec",
+                arguments,
+            },
+        )
+        .unwrap();
+        let outcome = Outcome {
+            call_id: "c1",
+            tool: "exec",
+            env_id: Some("debian-13-abc123"),
+            ok: true,
+            ms: 42,
+            summary: "exit code: 0".into(),
+        };
         append_to(&path, "result", outcome).unwrap();
         let first = tail.read_new().unwrap();
-        append_to(&path, "reaped", Reaped { env_id: "debian-13-abc123", overdue_secs: 5 }).unwrap();
+        append_to(
+            &path,
+            "reaped",
+            Reaped {
+                env_id: "debian-13-abc123",
+                overdue_secs: 5,
+            },
+        )
+        .unwrap();
         let second = tail.read_new().unwrap();
         std::fs::remove_file(&path).unwrap();
 
-        let [Entry { event: Event::Call { call_id, client, arguments, .. }, .. }, Entry { event: Event::Result { env_id, ok, ms, summary, .. }, .. }] = &first[..] else {
+        let [
+            Entry {
+                event:
+                    Event::Call {
+                        call_id,
+                        client,
+                        arguments,
+                        ..
+                    },
+                ..
+            },
+            Entry {
+                event:
+                    Event::Result {
+                        env_id,
+                        ok,
+                        ms,
+                        summary,
+                        ..
+                    },
+                ..
+            },
+        ] = &first[..]
+        else {
             panic!("expected a call and its result, got {first:?}");
         };
-        assert_eq!((call_id.as_str(), client.as_deref(), &arguments["command"]), ("c1", Some("omp 1.0"), &json!("ls")));
-        assert_eq!((env_id.as_deref(), *ok, *ms, summary.as_str()), (Some("debian-13-abc123"), true, 42, "exit code: 0"));
-        assert!(matches!(&second[..], [Entry { event: Event::Reaped { overdue_secs: 5, .. }, .. }]), "only the new line, got {second:?}");
+        assert_eq!(
+            (call_id.as_str(), client.as_deref(), &arguments["command"]),
+            ("c1", Some("omp 1.0"), &json!("ls"))
+        );
+        assert_eq!(
+            (env_id.as_deref(), *ok, *ms, summary.as_str()),
+            (Some("debian-13-abc123"), true, 42, "exit code: 0")
+        );
+        assert!(
+            matches!(
+                &second[..],
+                [Entry {
+                    event: Event::Reaped { overdue_secs: 5, .. },
+                    ..
+                }]
+            ),
+            "only the new line, got {second:?}"
+        );
     }
 }

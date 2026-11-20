@@ -52,8 +52,16 @@ pub struct App {
 impl App {
     /// `open`: a sandbox whose story the side panel tells from the start.
     pub fn new(open: Option<String>) -> Self {
-        let budget = Config::load().expect("config.toml is compiled in and checked by the server's start").budget;
-        Self { budget, fleet: None, history: History::default(), open, now: SystemTime::now() }
+        let budget = Config::load()
+            .expect("config.toml is compiled in and checked by the server's start")
+            .budget;
+        Self {
+            budget,
+            fleet: None,
+            history: History::default(),
+            open,
+            now: SystemTime::now(),
+        }
     }
 
     pub fn update(&mut self, message: Message) {
@@ -70,7 +78,9 @@ impl App {
     pub fn subscription(&self) -> Subscription<Message> {
         let watcher = Subscription::run_with((), watch::start).map(Message::Watch);
         match self.clock_period() {
-            Some(millis) => Subscription::batch([watcher, Subscription::run_with(millis, every).map(|()| Message::Tick)]),
+            Some(millis) => {
+                Subscription::batch([watcher, Subscription::run_with(millis, every).map(|()| Message::Tick)])
+            }
             None => watcher,
         }
     }
@@ -81,7 +91,10 @@ impl App {
         let sandboxes = self.sandboxes();
         if self.history.anything_running(self.now) {
             Some(500)
-        } else if sandboxes.iter().any(|sandbox| self.seconds_left(sandbox).is_some_and(|left| left <= LAST_STRETCH)) {
+        } else if sandboxes
+            .iter()
+            .any(|sandbox| self.seconds_left(sandbox).is_some_and(|left| left <= LAST_STRETCH))
+        {
             Some(1000)
         } else if !sandboxes.is_empty() {
             Some(15_000)
@@ -110,33 +123,60 @@ impl App {
     }
 
     fn header(&self) -> Element<'_, Message> {
-        let working = self.sandboxes().iter().filter(|sandbox| self.history.running_in(&sandbox.name, self.now).is_some()).count();
+        let working = self
+            .sandboxes()
+            .iter()
+            .filter(|sandbox| self.history.running_in(&sandbox.name, self.now).is_some())
+            .count();
         let (summary, tone) = match &self.fleet {
             None => ("Asking Incus what is running".to_owned(), INK_3),
             Some(Err(_)) => ("Incus cannot be reached".to_owned(), BAD),
             Some(Ok(fleet)) => match (fleet.sandboxes.len(), working) {
                 (0, _) => ("No sandboxes right now".to_owned(), INK_2),
-                (count, 0) => (format!("{count} {}, no AI at work", plural(count, "sandbox", "sandboxes")), INK_2),
-                (count, busy) => (format!("{count} {}, an AI is working in {busy}", plural(count, "sandbox", "sandboxes")), FROST),
+                (count, 0) => (
+                    format!("{count} {}, no AI at work", plural(count, "sandbox", "sandboxes")),
+                    INK_2,
+                ),
+                (count, busy) => (
+                    format!(
+                        "{count} {}, an AI is working in {busy}",
+                        plural(count, "sandbox", "sandboxes")
+                    ),
+                    FROST,
+                ),
             },
         };
         let title = column![strong("AI sandboxes", INK), line(summary, tone)];
 
         // Without an answer from Incus nothing is known about the budget, so no meters are drawn.
         let Some(Ok(Fleet { usage: used, .. })) = &self.fleet else {
-            return container(row![title, space().width(Fill)]).padding([8.0, TILE_PAD]).style(look::framed).into();
+            return container(row![title, space().width(Fill)])
+                .padding([8.0, TILE_PAD])
+                .style(look::framed)
+                .into();
         };
-        let Budget { max_sandboxes, max_cpus, max_memory_mib, max_disk_gib } = self.budget;
+        let Budget {
+            max_sandboxes,
+            max_cpus,
+            max_memory_mib,
+            max_disk_gib,
+        } = self.budget;
         // Two columns, so the meters line up whatever their numbers are.
         let meters = row![
-            column![budget_meter("sandboxes", used.sandboxes, max_sandboxes.into(), ""), budget_meter("CPUs", used.cpus, max_cpus.into(), "")],
+            column![
+                budget_meter("sandboxes", used.sandboxes, max_sandboxes.into(), ""),
+                budget_meter("CPUs", used.cpus, max_cpus.into(), "")
+            ],
             column![
                 budget_meter("memory", used.memory_mib >> 10, u64::from(max_memory_mib) >> 10, " GiB"),
                 budget_meter("disk", used.disk_gib, max_disk_gib.into(), " GiB")
             ],
         ]
         .spacing(GAP * 2.0);
-        container(row![title, space().width(Fill), meters]).padding([8.0, TILE_PAD]).style(look::framed).into()
+        container(row![title, space().width(Fill), meters])
+            .padding([8.0, TILE_PAD])
+            .style(look::framed)
+            .into()
     }
 
     fn wall(&self) -> Element<'_, Message> {
@@ -146,13 +186,19 @@ impl App {
                 strong("Incus cannot be reached", BAD),
                 wrapped(why.as_str(), INK_2),
                 space().height(LINE),
-                wrapped("The sandboxes run in Incus. Check that it is up with: systemctl status incus", INK_3),
+                wrapped(
+                    "The sandboxes run in Incus. Check that it is up with: systemctl status incus",
+                    INK_3
+                ),
             ]
             .max_width(640)
             .into(),
             Some(Ok(fleet)) if fleet.sandboxes.is_empty() => column![
                 strong("No sandboxes right now", INK_2),
-                wrapped("An agent makes one with the spawn_env tool. It appears here as soon as it starts.", INK_3),
+                wrapped(
+                    "An agent makes one with the spawn_env tool. It appears here as soon as it starts.",
+                    INK_3
+                ),
             ]
             .max_width(640)
             .into(),
@@ -180,7 +226,10 @@ impl App {
         };
         let name_room = TILE_CHARS - time_left.chars().count() - 1;
         let title = row![
-            strong(look::cut(&sandbox.name, name_room), if working.is_some() { FROST } else { INK }),
+            strong(
+                look::cut(&sandbox.name, name_room),
+                if working.is_some() { FROST } else { INK }
+            ),
             space().width(Fill),
             line(time_left, time_tone)
         ];
@@ -199,7 +248,10 @@ impl App {
             None => line("no task was given", INK_3),
         };
         let who = match working {
-            Some(action) => line(look::cut(&format!("> {} is working here", agent(action)), TILE_CHARS), FROST),
+            Some(action) => line(
+                look::cut(&format!("> {} is working here", agent(action)), TILE_CHARS),
+                FROST,
+            ),
             None => line(self.quiet_for(&sandbox.name), INK_3),
         };
 
@@ -216,8 +268,23 @@ impl App {
         feed.reverse();
         feed.resize_with(TILE_FEED, || line("", INK_3).into());
 
-        let meters = row![tile_meter("cpu", sandbox.cpu_cells), space().width(Fill), tile_meter("mem", sandbox.memory_cells)];
-        let content = column![title, state, task, who, divider(), Column::with_children(feed), divider(), meters].spacing(2).padding(TILE_PAD);
+        let meters = row![
+            tile_meter("cpu", sandbox.cpu_cells),
+            space().width(Fill),
+            tile_meter("mem", sandbox.memory_cells)
+        ];
+        let content = column![
+            title,
+            state,
+            task,
+            who,
+            divider(),
+            Column::with_children(feed),
+            divider(),
+            meters
+        ]
+        .spacing(2)
+        .padding(TILE_PAD);
         button(content)
             .padding(0)
             .width(TILE_WIDTH)
@@ -248,7 +315,12 @@ impl App {
     fn feed_line<'a>(&self, action: &'a Action, chars: usize) -> Element<'a, Message> {
         let (ending, ending_tone, what_tone) = self.ending(action);
         let room = chars.saturating_sub(ending.chars().count() + 2);
-        row![line(look::cut(&action.what, room), what_tone), space().width(Fill), line(ending, ending_tone)].into()
+        row![
+            line(look::cut(&action.what, room), what_tone),
+            space().width(Fill),
+            line(ending, ending_tone)
+        ]
+        .into()
     }
 
     /// "quiet for 3 min": how long ago the last thing was done in a sandbox.
@@ -268,29 +340,53 @@ impl App {
             Some(name) => (self.story_heading(name), self.story(name)),
             None => (strong("Everything that happened", INK).into(), self.everything()),
         };
-        let list = scrollable(body).direction(look::scrollbar()).width(Fill).height(Fill).style(look::scroll);
+        let list = scrollable(body)
+            .direction(look::scrollbar())
+            .width(Fill)
+            .height(Fill)
+            .style(look::scroll);
         let content = column![heading, divider(), list].spacing(8).padding(TILE_PAD);
-        container(content).width(PANEL_WIDTH).height(Fill).style(look::framed).into()
+        container(content)
+            .width(PANEL_WIDTH)
+            .height(Fill)
+            .style(look::framed)
+            .into()
     }
 
     fn everything(&self) -> Element<'_, Message> {
         let chars = PANEL_CHARS;
-        let rows: Vec<Element<'_, Message>> = self.history.newest_first().take(200).map(|item| self.happening(item, chars, true)).collect();
+        let rows: Vec<Element<'_, Message>> = self
+            .history
+            .newest_first()
+            .take(200)
+            .map(|item| self.happening(item, chars, true))
+            .collect();
         if rows.is_empty() {
-            return wrapped("Nothing yet. Every tool call an agent makes is listed here, newest first.", INK_3).into();
+            return wrapped(
+                "Nothing yet. Every tool call an agent makes is listed here, newest first.",
+                INK_3,
+            )
+            .into();
         }
         Column::with_children(rows).spacing(8).into()
     }
 
     fn story_heading<'a>(&'a self, name: &'a str) -> Element<'a, Message> {
-        let back = button(line("[ all ]", INK_2)).padding(0).style(look::bracket).on_press(Message::Close);
+        let back = button(line("[ all ]", INK_2))
+            .padding(0)
+            .style(look::bracket)
+            .on_press(Message::Close);
         let mut heading = column![row![strong(name, INK), space().width(Fill), back]];
         match self.sandboxes().iter().find(|sandbox| sandbox.name == name) {
             Some(sandbox) => {
                 if let Some(task) = &sandbox.task {
                     heading = heading.push(wrapped(task.as_str(), INK_2));
                 }
-                let snapshots = if sandbox.snapshots.is_empty() { "none".to_owned() } else { sandbox.snapshots.join(", ") };
+                let snapshots = if sandbox.snapshots.is_empty() {
+                    "none".to_owned()
+                } else {
+                    sandbox.snapshots.join(", ")
+                };
                 heading = heading.push(wrapped(format!("snapshots: {snapshots}"), INK_3));
             }
             None => heading = heading.push(line("this sandbox no longer exists", INK_3)),
@@ -300,7 +396,11 @@ impl App {
 
     fn story<'a>(&'a self, name: &'a str) -> Element<'a, Message> {
         let chars = PANEL_CHARS;
-        let rows: Vec<Element<'_, Message>> = self.history.of(name).map(|item| self.happening(item, chars, false)).collect();
+        let rows: Vec<Element<'_, Message>> = self
+            .history
+            .of(name)
+            .map(|item| self.happening(item, chars, false))
+            .collect();
         if rows.is_empty() {
             return wrapped("Nothing has been done in this sandbox yet.", INK_3).into();
         }
@@ -328,7 +428,10 @@ impl App {
                 } else {
                     let (ending, ending_tone, _) = self.ending(action);
                     let whole = action.whole.as_deref().unwrap_or(&action.what);
-                    column![row![when, space().width(Fill), line(ending, ending_tone)], wrapped(whole, INK)]
+                    column![
+                        row![when, space().width(Fill), line(ending, ending_tone)],
+                        wrapped(whole, INK)
+                    ]
                 };
                 match action.verdict(self.now) {
                     Verdict::Failed(why) => entry.push(wrapped(why, BAD)),
@@ -337,9 +440,12 @@ impl App {
             }
         };
         match sandbox {
-            Some(sandbox) if everything => {
-                button(entry).padding(0).width(Fill).style(look::entry).on_press(Message::Open(sandbox.to_owned())).into()
-            }
+            Some(sandbox) if everything => button(entry)
+                .padding(0)
+                .width(Fill)
+                .style(look::entry)
+                .on_press(Message::Open(sandbox.to_owned()))
+                .into(),
             _ => entry.into(),
         }
     }
@@ -351,7 +457,11 @@ fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
 
 /// Who asked: the name the MCP client gave, without its version.
 fn agent(action: &Action) -> &str {
-    action.client.as_deref().and_then(|client| client.split(' ').next()).unwrap_or("an agent")
+    action
+        .client
+        .as_deref()
+        .and_then(|client| client.split(' ').next())
+        .unwrap_or("an agent")
 }
 
 /// How long ago, in steps coarse enough that the window need not redraw every second.
@@ -370,13 +480,26 @@ fn divider<'a>() -> Element<'a, Message> {
 
 fn meter_row<'a>(label: String, filled: usize, fill_tone: Color, value: String) -> Row<'a, Message> {
     let (used, free) = look::meter(filled);
-    row![line(label, INK_2), line("[", INK_3), line(used, fill_tone), line(free, INK_3), line("]", INK_3), line(value, INK_2)]
+    row![
+        line(label, INK_2),
+        line("[", INK_3),
+        line(used, fill_tone),
+        line(free, INK_3),
+        line("]", INK_3),
+        line(value, INK_2)
+    ]
 }
 
 fn budget_meter<'a>(label: &str, used: u64, limit: u64, unit: &str) -> Element<'a, Message> {
     let filled = look::cells(used, limit);
     let tone = if used >= limit { WARN } else { INK };
-    meter_row(format!("{label:<10}"), filled, tone, format!(" {used:>3} of {limit}{unit}")).into()
+    meter_row(
+        format!("{label:<10}"),
+        filled,
+        tone,
+        format!(" {used:>3} of {limit}{unit}"),
+    )
+    .into()
 }
 
 fn tile_meter<'a>(label: &str, cells: Option<usize>) -> Element<'a, Message> {
@@ -409,7 +532,9 @@ mod tests {
 
     fn clicks(app: &App, on: &str) -> Vec<Message> {
         let mut window = iced_test::simulator(app.view());
-        window.click(on).unwrap_or_else(|error| panic!("nothing to click that says {on:?}: {error:?}"));
+        window
+            .click(on)
+            .unwrap_or_else(|error| panic!("nothing to click that says {on:?}: {error:?}"));
         window.into_messages().collect()
     }
 
@@ -428,7 +553,10 @@ mod tests {
             cpu_cells: None,
             memory_cells: None,
         };
-        app.update(Message::Watch(Update::Fleet(Ok(Fleet { sandboxes: vec![sandbox], usage: Default::default() }))));
+        app.update(Message::Watch(Update::Fleet(Ok(Fleet {
+            sandboxes: vec![sandbox],
+            usage: Default::default(),
+        }))));
         // A sandbox that is gone has no tile, only its lines in the history.
         let gone = json!({"time": "2026-11-20T21:00:00.000Z", "event": "call", "call_id": "a", "session": "s", "client": "omp 1",
             "tool": "exec", "arguments": {"env_id": "debian-13-gone00", "command": "uname -r"}});
