@@ -1,0 +1,19 @@
+# Sandbox templates. An AI agent picks one of these by name and cannot change the values.
+# This file is compiled into the program: after editing it, run ./install.sh
+
+[debian-13]
+description = "Debian 13 Linux container, root shell. Starts in about 2 seconds."
+image = "images:debian/13"
+# The command string from the AI is appended as the last argument.
+shell = ["bash", "-lc"]
+# Put in front of the shell so the time limit is enforced inside the sandbox;
+# {secs} is replaced by the limit. Stopping the Incus client alone leaves the command running.
+timeout = ["timeout", "--kill-after=5", "{secs}"]
+cpus = 2
+memory_mib = 2048
+disk_gib = 10
+# May the AI ask for internet access? The default is always no network.
+internet = true
+default_ttl_minutes = 30
+max_ttl_minutes = 240
+boot_timeout_secs = 60

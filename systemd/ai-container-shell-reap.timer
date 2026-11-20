@@ -1,0 +1,10 @@
+[Unit]
+Description=Check every minute for AI sandboxes past their time limit
+
+[Timer]
+OnStartupSec=30s
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,6 @@
+[Unit]
+Description=Delete AI sandboxes whose time limit has passed
+
+[Service]
+Type=oneshot
+ExecStart=%h/.cargo/bin/ai-container-shell reap

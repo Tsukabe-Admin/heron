@@ -1,0 +1,432 @@
+//! Thin wrapper around the `incus` command line client.
+//!
+//! Every call is confined to one Incus project, so this program can never see or touch
+//! instances outside it. Arguments are always passed as a list, never through a shell.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ffi::OsStr,
+    process::Stdio,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
+
+use crate::catalog::Template;
+
+pub const PROJECT: &str = "ai-sandbox";
+const INTERNET_PROFILE: &str = "internet";
+
+const KEY_TEMPLATE: &str = "user.acs.template";
+const KEY_EXPIRES_AT: &str = "user.acs.expires_at";
+const KEY_NETWORK: &str = "user.acs.network";
+const KEY_TASK: &str = "user.acs.task";
+
+/// Profiles are rewritten from these on every spawn, so this file is their single source.
+/// A sandbox gets `default` only (no network card at all) unless internet was requested.
+const DEFAULT_PROFILE_YAML: &str = "\
+description: Managed by ai-container-shell. Root disk only, no network.
+devices:
+  root:
+    path: /
+    pool: default
+    type: disk
+";
+const INTERNET_PROFILE_YAML: &str = "\
+description: Managed by ai-container-shell. Internet only; the LAN and other sandboxes are blocked.
+devices:
+  eth0:
+    name: eth0
+    network: incusbr0
+    type: nic
+    security.port_isolation: \"true\"
+";
+
+const SHORT: Duration = Duration::from_secs(60);
+/// The first launch of a template downloads its image.
+const LAUNCH: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy)]
+struct Limits {
+    head: usize,
+    tail: usize,
+    /// Stop reading stdout once it exceeds `head + tail`, which ends the command.
+    stop_when_full: bool,
+}
+
+/// Management commands print little, except `list` whose JSON must arrive whole.
+const ADMIN: Limits = Limits { head: 16 * 1024 * 1024, tail: 0, stop_when_full: false };
+/// Build logs put the error at the end, so most of the budget goes to the tail.
+const EXEC: Limits = Limits { head: 16 * 1024, tail: 48 * 1024, stop_when_full: false };
+
+/// Output of a command with a size cap: the first `head` bytes and the last `tail` bytes.
+pub struct Capped {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    limits: Limits,
+    total: u64,
+}
+
+impl Capped {
+    fn new(limits: Limits) -> Self {
+        Self { head: Vec::new(), tail: VecDeque::new(), limits, total: 0 }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        self.total += chunk.len() as u64;
+        let room = self.limits.head - self.head.len();
+        let (for_head, rest) = chunk.split_at(room.min(chunk.len()));
+        self.head.extend_from_slice(for_head);
+        if rest.len() >= self.limits.tail {
+            self.tail.clear();
+            self.tail.extend(&rest[rest.len() - self.limits.tail..]);
+        } else {
+            let overflow = (self.tail.len() + rest.len()).saturating_sub(self.limits.tail);
+            self.tail.drain(..overflow);
+            self.tail.extend(rest);
+        }
+    }
+
+    fn omitted(&self) -> u64 {
+        self.total - (self.head.len() + self.tail.len()) as u64
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    pub fn into_text(mut self) -> String {
+        let omitted = self.omitted();
+        if omitted == 0 {
+            // Join before decoding: a character may straddle the head/tail boundary.
+            self.head.extend(self.tail);
+            return String::from_utf8_lossy(&self.head).into_owned();
+        }
+        format!(
+            "{}\n[... {omitted} bytes omitted ...]\n{}",
+            String::from_utf8_lossy(&self.head),
+            String::from_utf8_lossy(self.tail.make_contiguous())
+        )
+    }
+}
+
+pub struct Output {
+    /// `None` when the client was killed by a signal.
+    pub code: Option<i32>,
+    pub stdout: Capped,
+    pub stderr: Capped,
+    /// The client was still running at the deadline and was killed.
+    pub deadline_hit: bool,
+}
+
+async fn collect(pipe: Option<impl AsyncRead + Unpin>, limits: Limits) -> Capped {
+    let mut out = Capped::new(limits);
+    let Some(mut pipe) = pipe else { return out };
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        match pipe.read(&mut buf).await {
+            Ok(0) | Err(_) => return out,
+            Ok(n) => out.push(&buf[..n]),
+        }
+        if limits.stop_when_full && out.omitted() > 0 {
+            return out;
+        }
+    }
+}
+
+async fn run<S: AsRef<OsStr>>(args: &[S], stdin: Option<&[u8]>, deadline: Duration, limits: Limits) -> Result<Output> {
+    let mut child = Command::new("incus")
+        .arg("--project")
+        .arg(PROJECT)
+        .args(args)
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("could not run the `incus` command; is Incus installed?")?;
+
+    let (stdin_pipe, stdout_pipe, stderr_pipe) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let feed = async {
+        if let (Some(mut pipe), Some(data)) = (stdin_pipe, stdin) {
+            // A failed write means the client already exited; its exit code tells the story.
+            let _ = pipe.write_all(data).await;
+        }
+    };
+    let io = async { tokio::join!(feed, collect(stdout_pipe, limits), collect(stderr_pipe, Limits { stop_when_full: false, ..limits })) };
+    tokio::pin!(io);
+    let (deadline_hit, (_, stdout, stderr)) = match tokio::time::timeout(deadline, &mut io).await {
+        Ok(done) => (false, done),
+        Err(_) => {
+            // Killing the client closes its pipes, so the readers finish with what arrived so far.
+            let _ = child.start_kill();
+            (true, io.await)
+        }
+    };
+    // Both pipes are closed, so the client is exiting; the timeout covers one that closed them early.
+    let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(status) => status,
+        Err(_) => {
+            let _ = child.start_kill();
+            child.wait().await
+        }
+    }
+    .context("could not wait for the `incus` command")?;
+    Ok(Output { code: status.code(), stdout, stderr, deadline_hit })
+}
+
+fn failure(out: Output, what: &str) -> anyhow::Error {
+    if out.deadline_hit {
+        return anyhow::anyhow!("{what}: Incus did not answer in time");
+    }
+    let message = out.stderr.into_text();
+    anyhow::anyhow!("{what}: {}", message.trim().trim_start_matches("Error: "))
+}
+
+/// Run a management command; its stdout on success, Incus's own error message otherwise.
+async fn admin<S: AsRef<OsStr>>(args: &[S], stdin: Option<&[u8]>, deadline: Duration, what: &str) -> Result<String> {
+    let out = run(args, stdin, deadline, ADMIN).await?;
+    if out.code != Some(0) || out.deadline_hit {
+        return Err(failure(out, what));
+    }
+    Ok(out.stdout.into_text())
+}
+
+#[derive(Deserialize)]
+struct Named {
+    name: String,
+}
+
+async fn names(kind: &str) -> Result<Vec<String>> {
+    let json = admin(&[kind, "list", "--format", "json"], None, SHORT, "could not reach Incus").await?;
+    let items: Vec<Named> = serde_json::from_str(&json).with_context(|| format!("unexpected `incus {kind} list` output"))?;
+    Ok(items.into_iter().map(|item| item.name).collect())
+}
+
+pub async fn project_exists() -> Result<bool> {
+    Ok(names("project").await?.iter().any(|name| name == PROJECT))
+}
+
+/// Create the project and its two profiles if missing, and reset the profiles to the definitions above.
+pub async fn ensure_project() -> Result<()> {
+    if !project_exists().await? {
+        // Shares the image cache of the default project, but keeps its own profiles.
+        let args = ["project", "create", PROJECT, "--config", "features.images=false", "--config", "features.profiles=true"];
+        admin(&args, None, SHORT, "could not create the Incus project").await?;
+    }
+    if !names("profile").await?.iter().any(|name| name == INTERNET_PROFILE) {
+        admin(&["profile", "create", INTERNET_PROFILE], None, SHORT, "could not create the internet profile").await?;
+    }
+    for (profile, yaml) in [("default", DEFAULT_PROFILE_YAML), (INTERNET_PROFILE, INTERNET_PROFILE_YAML)] {
+        admin(&["profile", "edit", profile], Some(yaml.as_bytes()), SHORT, "could not configure a profile").await?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct Instance {
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    config: BTreeMap<String, String>,
+    state: Option<State>,
+    snapshots: Option<Vec<Named>>,
+}
+
+#[derive(Deserialize)]
+struct State {
+    network: Option<BTreeMap<String, Nic>>,
+}
+
+#[derive(Deserialize)]
+struct Nic {
+    #[serde(default)]
+    addresses: Vec<Address>,
+}
+
+#[derive(Deserialize)]
+struct Address {
+    family: String,
+    scope: String,
+}
+
+impl Instance {
+    pub fn template(&self) -> Option<&str> {
+        self.config.get(KEY_TEMPLATE).map(String::as_str)
+    }
+
+    /// Unix time after which the reaper deletes this sandbox; `None` for instances made by hand.
+    pub fn expires_at(&self) -> Option<u64> {
+        self.config.get(KEY_EXPIRES_AT)?.parse().ok()
+    }
+
+    pub fn internet(&self) -> bool {
+        self.config.get(KEY_NETWORK).is_some_and(|network| network == "internet")
+    }
+
+    pub fn task(&self) -> Option<&str> {
+        self.config.get(KEY_TASK).map(String::as_str)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.status == "Running"
+    }
+
+    pub fn snapshots(&self) -> impl Iterator<Item = &str> {
+        self.snapshots.iter().flatten().map(|snapshot| snapshot.name.as_str())
+    }
+
+    fn has_ipv4(&self) -> bool {
+        let nics = self.state.as_ref().and_then(|state| state.network.as_ref());
+        nics.into_iter().flatten().any(|(name, nic)| {
+            name != "lo" && nic.addresses.iter().any(|address| address.family == "inet" && address.scope == "global")
+        })
+    }
+}
+
+pub async fn list() -> Result<Vec<Instance>> {
+    let json = admin(&["list", "--format", "json"], None, SHORT, "could not list sandboxes").await?;
+    serde_json::from_str(&json).context("unexpected `incus list` output")
+}
+
+/// An env_id is used as a command line argument and as the start of `name/path` file targets,
+/// so only names this program could have generated are accepted.
+fn check_env_id(id: &str) -> Result<()> {
+    let valid = id.len() <= 63
+        && id.starts_with(|c: char| c.is_ascii_lowercase())
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    ensure!(valid, "{id:?} is not a valid env_id");
+    Ok(())
+}
+
+pub async fn instance(id: &str) -> Result<Instance> {
+    check_env_id(id)?;
+    let found = list().await?.into_iter().find(|instance| instance.name == id);
+    found.with_context(|| format!("no sandbox named {id}; it may have expired (see list_envs)"))
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
+
+pub fn new_env_id(template_name: &str) -> Result<String> {
+    let uuid = std::fs::read_to_string("/proc/sys/kernel/random/uuid").context("could not get random bytes from the kernel")?;
+    Ok(format!("{template_name}-{}", &uuid[..6]))
+}
+
+pub async fn launch(id: &str, template_name: &str, template: &Template, internet: bool, expires_at: u64, task: Option<&str>) -> Result<()> {
+    let mut args: Vec<String> = ["launch", &template.image, id, "--quiet", "--profile", "default"].map(String::from).to_vec();
+    if internet {
+        args.extend(["--profile".into(), INTERNET_PROFILE.into()]);
+    }
+    let config = [
+        ("limits.cpu", template.cpus.to_string()),
+        ("limits.memory", format!("{}MiB", template.memory_mib)),
+        (KEY_TEMPLATE, template_name.to_owned()),
+        (KEY_EXPIRES_AT, expires_at.to_string()),
+        (KEY_NETWORK, if internet { "internet" } else { "none" }.to_owned()),
+    ];
+    for (key, value) in config.iter().map(|(key, value)| (*key, value.as_str())).chain(task.map(|task| (KEY_TASK, task))) {
+        args.extend(["--config".into(), format!("{key}={value}")]);
+    }
+    args.extend(["--device".into(), format!("root,size={}GiB", template.disk_gib)]);
+    admin(&args, None, LAUNCH, "could not start the sandbox").await?;
+    Ok(())
+}
+
+/// Wait until the template's shell answers and, if internet was requested, an IPv4 address is assigned.
+pub async fn wait_ready(id: &str, template: &Template, internet: bool) -> Result<()> {
+    let give_up = Instant::now() + Duration::from_secs(template.boot_timeout_secs);
+    let probe = template.command_line("exit 0".into(), 10);
+    loop {
+        let shell_answers = exec(id, &probe, None, Duration::from_secs(15)).await.is_ok_and(|out| out.code == Some(0));
+        if shell_answers && (!internet || instance(id).await?.has_ipv4()) {
+            return Ok(());
+        }
+        ensure!(Instant::now() < give_up, "the sandbox was not ready after {}s", template.boot_timeout_secs);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Run `argv` inside the sandbox. `deadline` only stops the local client: the command itself
+/// keeps running in the sandbox unless `argv` enforces its own limit (see `Template::command_line`).
+pub async fn exec(id: &str, argv: &[String], cwd: Option<&str>, deadline: Duration) -> Result<Output> {
+    check_env_id(id)?;
+    let mut args = vec!["exec", id, "--force-noninteractive", "--disable-stdin"];
+    if let Some(cwd) = cwd {
+        args.extend(["--cwd", cwd]);
+    }
+    args.push("--");
+    args.extend(argv.iter().map(String::as_str));
+    run(&args, None, deadline, EXEC).await
+}
+
+/// Up to `max_bytes` of a file as text, and whether the file was longer than that.
+pub async fn file_pull(id: &str, path: &str, max_bytes: usize) -> Result<(String, bool)> {
+    check_env_id(id)?;
+    let limits = Limits { head: max_bytes, tail: 0, stop_when_full: true };
+    let out = run(&["file", "pull", "--quiet", &format!("{id}{path}"), "-"], None, SHORT, limits).await?;
+    let truncated = out.stdout.omitted() > 0;
+    // Cutting a long file short kills the client, so its exit code only counts for whole files.
+    if !truncated && (out.code != Some(0) || out.deadline_hit) {
+        return Err(failure(out, "could not read the file"));
+    }
+    Ok((String::from_utf8_lossy(&out.stdout.head).into_owned(), truncated))
+}
+
+pub async fn file_push(id: &str, path: &str, content: &[u8]) -> Result<()> {
+    check_env_id(id)?;
+    let args = ["file", "push", "--quiet", "--create-dirs", "-", &format!("{id}{path}")];
+    admin(&args, Some(content), SHORT, "could not write the file").await?;
+    Ok(())
+}
+
+pub async fn snapshot_create(id: &str, name: &str) -> Result<()> {
+    check_env_id(id)?;
+    admin(&["snapshot", "create", id, name], None, SHORT, "could not create the snapshot").await?;
+    Ok(())
+}
+
+pub async fn snapshot_restore(id: &str, name: &str) -> Result<()> {
+    check_env_id(id)?;
+    admin(&["snapshot", "restore", id, name], None, SHORT, "could not restore the snapshot").await?;
+    Ok(())
+}
+
+pub async fn delete(id: &str) -> Result<()> {
+    check_env_id(id)?;
+    admin(&["delete", "--force", id], None, SHORT, "could not delete the sandbox").await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capped(head: usize, tail: usize, chunks: &[&str]) -> String {
+        let mut out = Capped::new(Limits { head, tail, stop_when_full: false });
+        for chunk in chunks {
+            out.push(chunk.as_bytes());
+        }
+        out.into_text()
+    }
+
+    #[test]
+    fn output_within_the_cap_is_returned_whole() {
+        assert_eq!(capped(4, 4, &["abc", "def", "gh"]), "abcdefgh");
+        // "é" is two bytes and lands across the head/tail boundary.
+        assert_eq!(capped(4, 4, &["abcé", "x"]), "abcéx");
+    }
+
+    #[test]
+    fn long_output_keeps_the_start_and_the_end() {
+        assert_eq!(capped(4, 4, &["abcdef", "ghij", "klmnopqrstuvwxyz"]), "abcd\n[... 18 bytes omitted ...]\nwxyz");
+        assert_eq!(capped(4, 4, &["abcdefghijklmnopqrstuvwxy", "z"]), "abcd\n[... 18 bytes omitted ...]\nwxyz");
+        assert_eq!(capped(4, 0, &["abcdef", "gh"]), "abcd\n[... 4 bytes omitted ...]\n");
+    }
+}
