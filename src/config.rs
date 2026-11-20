@@ -1,4 +1,4 @@
-//! Sandbox templates, compiled in from `templates.toml`.
+//! Budget and sandbox templates, compiled in from `config.toml`.
 
 use std::collections::BTreeMap;
 
@@ -8,6 +8,16 @@ use serde::Deserialize;
 /// Longest template name: leaves room for the `-xxxxxx` suffix inside Incus's 63-character
 /// instance name limit.
 const MAX_NAME_LEN: usize = 40;
+
+/// What all sandboxes together may be allowed to use.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Budget {
+    pub max_sandboxes: u32,
+    pub max_cpus: u32,
+    pub max_memory_mib: u32,
+    pub max_disk_gib: u32,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,13 +47,18 @@ impl Template {
     }
 }
 
-pub struct Catalog(BTreeMap<String, Template>);
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub budget: Budget,
+    templates: BTreeMap<String, Template>,
+}
 
-impl Catalog {
+impl Config {
     pub fn load() -> Result<Self> {
-        let templates: BTreeMap<String, Template> =
-            toml::from_str(include_str!("../templates.toml")).context("templates.toml is invalid")?;
-        for (name, template) in &templates {
+        let config: Self = toml::from_str(include_str!("../config.toml")).context("config.toml is invalid")?;
+        let budget = &config.budget;
+        for (name, template) in &config.templates {
             let valid_name = name.len() <= MAX_NAME_LEN
                 && name.starts_with(|c: char| c.is_ascii_lowercase())
                 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
@@ -61,19 +76,26 @@ impl Catalog {
                 (1..=template.max_ttl_minutes).contains(&template.default_ttl_minutes),
                 "template {name}: default_ttl_minutes must be between 1 and max_ttl_minutes"
             );
+            ensure!(
+                budget.max_sandboxes > 0
+                    && template.cpus <= budget.max_cpus
+                    && template.memory_mib <= budget.max_memory_mib
+                    && template.disk_gib <= budget.max_disk_gib,
+                "template {name} is larger than the whole budget, so it could never start"
+            );
         }
-        Ok(Self(templates))
+        Ok(config)
     }
 
-    pub fn get(&self, name: &str) -> Option<&Template> {
-        self.0.get(name)
+    pub fn template(&self, name: &str) -> Option<&Template> {
+        self.templates.get(name)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &Template)> {
-        self.0.iter()
+    pub fn templates(&self) -> impl Iterator<Item = (&String, &Template)> {
+        self.templates.iter()
     }
 
-    pub fn names(&self) -> String {
-        self.0.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
+    pub fn template_names(&self) -> String {
+        self.templates.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
     }
 }

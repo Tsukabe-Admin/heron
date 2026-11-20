@@ -1,7 +1,15 @@
-# Sandbox templates. An AI agent picks one of these by name and cannot change the values.
-# This file is compiled into the program: after editing it, run ./install.sh
+# Sandbox settings. This file is compiled into the program: after editing it, run ./install.sh
 
-[debian-13]
+# Ceiling for all sandboxes together, so they can never starve the desktop.
+# Incus itself enforces these numbers; they count what each sandbox is allowed to use.
+[budget]
+max_sandboxes = 6
+max_cpus = 8
+max_memory_mib = 12288
+max_disk_gib = 120
+
+# Templates. An AI agent picks one of these by name and cannot change the values.
+[templates.debian-13]
 description = "Debian 13 Linux container, root shell. Starts in about 2 seconds."
 image = "images:debian/13"
 # The command string from the AI is appended as the last argument.

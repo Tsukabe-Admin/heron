@@ -17,7 +17,7 @@ use tokio::{
     process::Command,
 };
 
-use crate::catalog::Template;
+use crate::config::{Budget, Template};
 
 pub const PROJECT: &str = "ai-sandbox";
 const INTERNET_PROFILE: &str = "internet";
@@ -212,13 +212,24 @@ pub async fn project_exists() -> Result<bool> {
     Ok(names("project").await?.iter().any(|name| name == PROJECT))
 }
 
-/// Create the project and its two profiles if missing, and reset the profiles to the definitions above.
-pub async fn ensure_project() -> Result<()> {
+/// Create the project and its two profiles if missing, and reset the project's limits and the
+/// profiles to what this program defines.
+pub async fn ensure_project(budget: &Budget) -> Result<()> {
     if !project_exists().await? {
         // Shares the image cache of the default project, but keeps its own profiles.
         let args = ["project", "create", PROJECT, "--config", "features.images=false", "--config", "features.profiles=true"];
         admin(&args, None, SHORT, "could not create the Incus project").await?;
     }
+    // Incus adds up what each instance is allowed to use and refuses a launch that would pass these.
+    let limits = [
+        format!("limits.instances={}", budget.max_sandboxes),
+        format!("limits.cpu={}", budget.max_cpus),
+        format!("limits.memory={}MiB", budget.max_memory_mib),
+        format!("limits.disk={}GiB", budget.max_disk_gib),
+    ];
+    let mut args = vec!["project", "set", PROJECT];
+    args.extend(limits.iter().map(String::as_str));
+    admin(&args, None, SHORT, "could not apply the budget to the Incus project").await?;
     if !names("profile").await?.iter().any(|name| name == INTERNET_PROFILE) {
         admin(&["profile", "create", INTERNET_PROFILE], None, SHORT, "could not create the internet profile").await?;
     }
@@ -226,6 +237,41 @@ pub async fn ensure_project() -> Result<()> {
         admin(&["profile", "edit", profile], Some(yaml.as_bytes()), SHORT, "could not configure a profile").await?;
     }
     Ok(())
+}
+
+/// What the sandboxes that exist are allowed to use, as counted by Incus.
+pub struct Usage {
+    pub sandboxes: u64,
+    pub cpus: u64,
+    pub memory_mib: u64,
+    pub disk_gib: u64,
+}
+
+pub async fn usage() -> Result<Usage> {
+    #[derive(Deserialize)]
+    struct Info {
+        resources: Resources,
+    }
+    #[derive(Deserialize)]
+    struct Resources {
+        instances: Counter,
+        cpu: Counter,
+        memory: Counter,
+        disk: Counter,
+    }
+    #[derive(Deserialize)]
+    struct Counter {
+        #[serde(rename = "Usage")]
+        usage: u64,
+    }
+    let json = admin(&["project", "info", PROJECT, "--format", "json"], None, SHORT, "could not read the budget in use").await?;
+    let Info { resources } = serde_json::from_str(&json).context("unexpected `incus project info` output")?;
+    Ok(Usage {
+        sandboxes: resources.instances.usage,
+        cpus: resources.cpu.usage,
+        memory_mib: resources.memory.usage >> 20,
+        disk_gib: resources.disk.usage >> 30,
+    })
 }
 
 #[derive(Deserialize)]
@@ -315,8 +361,7 @@ pub fn now() -> u64 {
 }
 
 pub fn new_env_id(template_name: &str) -> Result<String> {
-    let uuid = std::fs::read_to_string("/proc/sys/kernel/random/uuid").context("could not get random bytes from the kernel")?;
-    Ok(format!("{template_name}-{}", &uuid[..6]))
+    Ok(format!("{template_name}-{}", crate::random_hex(6)?))
 }
 
 pub async fn launch(id: &str, template_name: &str, template: &Template, internet: bool, expires_at: u64, task: Option<&str>) -> Result<()> {

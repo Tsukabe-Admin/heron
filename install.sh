@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build and install the server, plus the timer that deletes expired sandboxes. No sudo needed.
-# Run it again after changing the code or templates.toml.
+# Run it again after changing the code or config.toml.
 # The machine itself is prepared once by setup-incus.sh (that one needs sudo).
 set -euo pipefail
 cd "$(dirname "$0")"
