@@ -240,6 +240,7 @@ pub async fn ensure_project(budget: &Budget) -> Result<()> {
 }
 
 /// What the sandboxes that exist are allowed to use, as counted by Incus.
+#[derive(Clone, PartialEq, Default)]
 pub struct Usage {
     pub sandboxes: u64,
     pub cpus: u64,
@@ -287,6 +288,14 @@ pub struct Instance {
 #[derive(Deserialize)]
 struct State {
     network: Option<BTreeMap<String, Nic>>,
+    cpu: Option<Counter>,
+    memory: Option<Counter>,
+}
+
+#[derive(Deserialize)]
+struct Counter {
+    /// Incus reports a negative number when it does not know.
+    usage: i64,
 }
 
 #[derive(Deserialize)]
@@ -325,6 +334,15 @@ impl Instance {
 
     pub fn snapshots(&self) -> impl Iterator<Item = &str> {
         self.snapshots.iter().flatten().map(|snapshot| snapshot.name.as_str())
+    }
+
+    /// CPU time used since the sandbox started, in nanoseconds.
+    pub fn cpu_nanos(&self) -> Option<u64> {
+        self.state.as_ref()?.cpu.as_ref()?.usage.try_into().ok()
+    }
+
+    pub fn memory_bytes(&self) -> Option<u64> {
+        self.state.as_ref()?.memory.as_ref()?.usage.try_into().ok()
     }
 
     fn has_ipv4(&self) -> bool {

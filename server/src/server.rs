@@ -17,7 +17,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 
-use crate::{
+use acs_core::{
     audit,
     config::{Budget, Config, Template},
     incus,
@@ -452,7 +452,7 @@ pub async fn serve() -> Result<()> {
     let sandbox = Sandbox {
         config: Config::load()?,
         tool_router: Sandbox::tool_router(),
-        session: crate::random_hex(8)?,
+        session: acs_core::random_hex(8)?,
         spawning: tokio::sync::Mutex::new(()),
     };
     let service = sandbox.serve(stdio()).await.context("MCP handshake failed")?;

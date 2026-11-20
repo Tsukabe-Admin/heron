@@ -1,0 +1,15 @@
+[Desktop Entry]
+# Installed by install.sh, which puts the real path in place of @BIN@.
+Type=Application
+Version=1.5
+Name=AI Sandboxes
+GenericName=Sandbox Monitor
+Comment=Watch the sandboxes AI agents are working in
+Exec=@BIN@
+TryExec=@BIN@
+Icon=ai-container-shell-dashboard
+Terminal=false
+Categories=System;Monitor;
+Keywords=sandbox;incus;container;agent;ai;
+StartupNotify=true
+StartupWMClass=ai-container-shell-dashboard

@@ -79,7 +79,7 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Result<Self> {
-        let config: Self = toml::from_str(include_str!("../config.toml")).context("config.toml is invalid")?;
+        let config: Self = toml::from_str(include_str!("../../config.toml")).context("config.toml is invalid")?;
         let budget = &config.budget;
         for (name, template) in &config.templates {
             let valid_name = name.len() <= MAX_NAME_LEN

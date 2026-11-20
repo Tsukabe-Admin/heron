@@ -1,0 +1,30 @@
+[package]
+name = "acs-dashboard"
+description = "A window that shows the AI sandboxes and what is being done in them"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ai-container-shell-dashboard"
+path = "src/main.rs"
+
+[dependencies]
+acs-core.workspace = true
+anyhow.workspace = true
+# The same Iced build as ~/Projects/init-native, minus what only that app needs.
+iced = { version = "=0.14.0", default-features = false, features = [
+    "wgpu-bare",   # the GPU renderer, without choosing its back-ends (see `wgpu` below)
+    "wayland",     # niri and Hyprland are Wayland compositors
+    "web-colors",  # blend colours the way browsers do
+    "crisp",       # snap shapes and text to whole pixels
+    "thread-pool", # Iced's default runner for background work
+] }
+# Vulkan only, so no OpenGL driver is loaded at start.
+wgpu = { version = "27", default-features = false, features = ["std", "wgsl", "vulkan"] }
+serde_json.workspace = true
+# Only inside the watcher thread, to run the shared Incus code.
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+iced_test = "=0.14.0"
