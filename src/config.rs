@@ -19,14 +19,37 @@ pub struct Budget {
     pub max_disk_gib: u32,
 }
 
+/// A container shares the host's kernel and starts in a second or two. A virtual machine runs
+/// its own kernel behind the hypervisor and takes its whole memory when it starts.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Container,
+    Vm,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Container => "container",
+            Self::Vm => "virtual machine",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Template {
     pub description: String,
+    pub kind: Kind,
     pub image: String,
     pub shell: Vec<String>,
     #[serde(default)]
     pub timeout: Vec<String>,
+    /// Shell command that succeeds once the system has finished starting.
+    pub ready: String,
+    /// Shell command run in a running sandbox right before a snapshot is taken.
+    pub before_snapshot: Option<String>,
     pub cpus: u32,
     pub memory_mib: u32,
     pub disk_gib: u32,
@@ -67,7 +90,7 @@ impl Config {
                 "template name {name:?} must be lowercase letters, digits and hyphens, start with a letter, \
                  and be at most {MAX_NAME_LEN} characters"
             );
-            ensure!(!template.shell.is_empty(), "template {name}: shell must not be empty");
+            ensure!(!template.shell.is_empty() && !template.ready.trim().is_empty(), "template {name}: shell and ready must not be empty");
             ensure!(
                 template.cpus > 0 && template.memory_mib > 0 && template.disk_gib > 0,
                 "template {name}: cpus, memory_mib and disk_gib must be above zero"

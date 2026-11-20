@@ -17,7 +17,7 @@ use tokio::{
     process::Command,
 };
 
-use crate::config::{Budget, Template};
+use crate::config::{Budget, Kind, Template};
 
 pub const PROJECT: &str = "ai-sandbox";
 const INTERNET_PROFILE: &str = "internet";
@@ -366,6 +366,10 @@ pub fn new_env_id(template_name: &str) -> Result<String> {
 
 pub async fn launch(id: &str, template_name: &str, template: &Template, internet: bool, expires_at: u64, task: Option<&str>) -> Result<()> {
     let mut args: Vec<String> = ["launch", &template.image, id, "--quiet", "--profile", "default"].map(String::from).to_vec();
+    if template.kind == Kind::Vm {
+        // Arch ships no firmware variables with Microsoft's keys enrolled, so no VM can start with Secure Boot on.
+        args.extend(["--vm".into(), "--config".into(), "security.secureboot=false".into()]);
+    }
     if internet {
         args.extend(["--profile".into(), INTERNET_PROFILE.into()]);
     }
@@ -384,13 +388,15 @@ pub async fn launch(id: &str, template_name: &str, template: &Template, internet
     Ok(())
 }
 
-/// Wait until the template's shell answers and, if internet was requested, an IPv4 address is assigned.
+/// Wait until the template's `ready` command succeeds and, if internet was requested, an IPv4
+/// address is assigned. The shell answering is not enough: a VM's agent is up seconds before
+/// start-up jobs such as growing the root disk have finished.
 pub async fn wait_ready(id: &str, template: &Template, internet: bool) -> Result<()> {
     let give_up = Instant::now() + Duration::from_secs(template.boot_timeout_secs);
-    let probe = template.command_line("exit 0".into(), 10);
+    let probe = template.command_line(template.ready.clone(), 10);
     loop {
-        let shell_answers = exec(id, &probe, None, Duration::from_secs(15)).await.is_ok_and(|out| out.code == Some(0));
-        if shell_answers && (!internet || instance(id).await?.has_ipv4()) {
+        let started = exec(id, &probe, None, Duration::from_secs(15)).await.is_ok_and(|out| out.code == Some(0));
+        if started && (!internet || instance(id).await?.has_ipv4()) {
             return Ok(());
         }
         ensure!(Instant::now() < give_up, "the sandbox was not ready after {}s", template.boot_timeout_secs);

@@ -10,13 +10,16 @@ max_disk_gib = 120
 
 # Templates. An AI agent picks one of these by name and cannot change the values.
 [templates.debian-13]
-description = "Debian 13 Linux container, root shell. Starts in about 2 seconds."
+description = "Debian 13 Linux, root shell. Starts in about 2 seconds. The usual choice."
+kind = "container"
 image = "images:debian/13"
 # The command string from the AI is appended as the last argument.
 shell = ["bash", "-lc"]
 # Put in front of the shell so the time limit is enforced inside the sandbox;
 # {secs} is replaced by the limit. Stopping the Incus client alone leaves the command running.
 timeout = ["timeout", "--kill-after=5", "{secs}"]
+# Run by the shell until it succeeds: tells when the system has finished starting.
+ready = 'state=$(systemctl is-system-running --wait 2>/dev/null); [ "$state" = running ] || [ "$state" = degraded ]'
 cpus = 2
 memory_mib = 2048
 disk_gib = 10
@@ -25,3 +28,21 @@ internet = true
 default_ttl_minutes = 30
 max_ttl_minutes = 240
 boot_timeout_secs = 60
+
+[templates.debian-13-vm]
+description = "Debian 13 Linux with its own kernel, root shell. For Docker, kernel modules, or code you trust least. Starts in about 10 seconds."
+kind = "vm"
+image = "images:debian/13"
+shell = ["bash", "-lc"]
+timeout = ["timeout", "--kill-after=5", "{secs}"]
+ready = 'state=$(systemctl is-system-running --wait 2>/dev/null); [ "$state" = running ] || [ "$state" = degraded ]'
+# Run right before a snapshot. A VM snapshot copies the virtual disk as it is at that moment,
+# so anything the guest has not written out yet would be missing from it.
+before_snapshot = "sync"
+cpus = 2
+memory_mib = 2048
+disk_gib = 10
+internet = true
+default_ttl_minutes = 30
+max_ttl_minutes = 240
+boot_timeout_secs = 120

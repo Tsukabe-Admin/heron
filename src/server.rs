@@ -142,7 +142,8 @@ impl Sandbox {
         );
         let describe = |(name, t): (&String, &Template)| {
             format!(
-                "{name}: {}\n  {} CPUs, {} MiB memory, {} GiB disk; internet {}; lives {} minutes by default, {} at most",
+                "{name} ({}): {}\n  {} CPUs, {} MiB memory, {} GiB disk; internet {}; lives {} minutes by default, {} at most",
+                t.kind.label(),
                 t.description,
                 t.cpus,
                 t.memory_mib,
@@ -181,7 +182,7 @@ impl Sandbox {
 
     #[tool(description = "Save the current disk state of a sandbox under a name, so that restore can return to it later.")]
     async fn snapshot(&self, Parameters(SnapshotRef { env_id, name }): Parameters<SnapshotRef>) -> Result<String, String> {
-        report(snapshot(&env_id, &name).await)
+        report(self.save(&env_id, &name).await)
     }
 
     #[tool(
@@ -360,6 +361,18 @@ impl Sandbox {
         Ok(text)
     }
 
+    async fn save(&self, env_id: &str, name: &str) -> Result<String> {
+        check_snapshot_name(name)?;
+        let instance = incus::instance(env_id).await?;
+        let template = self.template_of(&instance)?;
+        if let Some(flush) = template.before_snapshot.as_ref().filter(|_| instance.is_running()) {
+            let out = incus::exec(env_id, &template.command_line(flush.clone(), 60), None, Duration::from_secs(60) + EXEC_GRACE).await?;
+            ensure!(out.code == Some(0), "could not get the sandbox ready for a snapshot: `{flush}` failed in it");
+        }
+        incus::snapshot_create(env_id, name).await?;
+        Ok(format!("created snapshot {name} of {env_id}"))
+    }
+
     async fn rollback(&self, env_id: &str, name: &str) -> Result<String> {
         check_snapshot_name(name)?;
         let instance = incus::instance(env_id).await?;
@@ -433,12 +446,6 @@ async fn write(env_id: &str, path: &str, content: &str) -> Result<String> {
     ensure!(content.len() <= MAX_WRITE_BYTES, "content is larger than 1 MiB; write it in parts with exec");
     incus::file_push(env_id, path, content.as_bytes()).await?;
     Ok(format!("wrote {} bytes to {path}", content.len()))
-}
-
-async fn snapshot(env_id: &str, name: &str) -> Result<String> {
-    check_snapshot_name(name)?;
-    incus::snapshot_create(env_id, name).await?;
-    Ok(format!("created snapshot {name} of {env_id}"))
 }
 
 pub async fn serve() -> Result<()> {
