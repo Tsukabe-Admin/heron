@@ -60,8 +60,6 @@ storage_pools:
     size: 200GiB
 profiles:
 - name: default
-  config:
-    security.secureboot: "false"
   devices:
     root:
       path: /

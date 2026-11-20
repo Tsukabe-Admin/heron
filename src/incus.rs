@@ -367,8 +367,7 @@ pub fn new_env_id(template_name: &str) -> Result<String> {
 pub async fn launch(id: &str, template_name: &str, template: &Template, internet: bool, expires_at: u64, task: Option<&str>) -> Result<()> {
     let mut args: Vec<String> = ["launch", &template.image, id, "--quiet", "--profile", "default"].map(String::from).to_vec();
     if template.kind == Kind::Vm {
-        // Arch ships no firmware variables with Microsoft's keys enrolled, so no VM can start with Secure Boot on.
-        args.extend(["--vm".into(), "--config".into(), "security.secureboot=false".into()]);
+        args.push("--vm".into());
     }
     if internet {
         args.extend(["--profile".into(), INTERNET_PROFILE.into()]);
