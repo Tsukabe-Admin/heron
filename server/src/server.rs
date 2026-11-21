@@ -135,6 +135,8 @@ pub struct Sandbox {
     tool_router: ToolRouter<Self>,
     /// Names this server process in the action log.
     session: String,
+    /// Which agent this server works for; written on every sandbox it makes.
+    origin: incus::Origin,
     /// Spawns run one at a time, so two of them cannot both pass the budget check.
     spawning: tokio::sync::Mutex<()>,
 }
@@ -376,7 +378,8 @@ impl Sandbox {
             let _one_at_a_time = self.spawning.lock().await;
             incus::ensure_project(&self.config.budget).await?;
             check_budget(&self.config.budget, template).await?;
-            incus::launch(&id, name, template, internet, expires_at, request.task.as_deref()).await
+            let task = request.task.as_deref();
+            incus::launch(&id, name, template, internet, expires_at, task, &self.origin).await
         };
         let ready = match launched {
             Ok(()) => incus::wait_ready(&id, template, internet).await,
@@ -567,6 +570,7 @@ pub async fn serve() -> Result<()> {
         config: Config::load()?,
         tool_router: Sandbox::tool_router(),
         session: acs_core::random_hex(8)?,
+        origin: incus::Origin::of_this_process(),
         spawning: tokio::sync::Mutex::new(()),
     };
     let service = sandbox.serve(stdio()).await.context("MCP handshake failed")?;

@@ -1,7 +1,8 @@
 //! Thin wrapper around the `incus` command line client.
 //!
-//! Every call is confined to one Incus project, so this program can never see or touch
-//! instances outside it. Arguments are always passed as a list, never through a shell.
+//! Everything that makes or changes something is confined to one Incus project, so this
+//! program can never touch instances outside it. Only `list_everything` looks further, to
+//! read. Arguments are always passed as a list, never through a shell.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -27,6 +28,8 @@ const KEY_TEMPLATE: &str = "user.acs.template";
 const KEY_EXPIRES_AT: &str = "user.acs.expires_at";
 const KEY_NETWORK: &str = "user.acs.network";
 const KEY_TASK: &str = "user.acs.task";
+const KEY_STARTED_BY: &str = "user.acs.started_by";
+const KEY_TERN_PANE: &str = "user.acs.tern_pane";
 
 /// Profiles are rewritten from these on every spawn, so this file is their single source.
 /// A sandbox gets `default` only (no network card at all) unless internet was requested,
@@ -167,9 +170,19 @@ async fn collect(pipe: Option<impl AsyncRead + Unpin>, limits: Limits) -> Capped
 }
 
 async fn run<S: AsRef<OsStr>>(args: &[S], stdin: Option<&[u8]>, deadline: Duration, limits: Limits) -> Result<Output> {
+    run_in(&["--project", PROJECT], args, stdin, deadline, limits).await
+}
+
+/// `scope`: the client's own arguments that say which project the command works in.
+async fn run_in<S: AsRef<OsStr>>(
+    scope: &[&str],
+    args: &[S],
+    stdin: Option<&[u8]>,
+    deadline: Duration,
+    limits: Limits,
+) -> Result<Output> {
     let mut child = Command::new("incus")
-        .arg("--project")
-        .arg(PROJECT)
+        .args(scope)
         .args(args)
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -312,7 +325,7 @@ pub async fn ensure_project(budget: &Budget) -> Result<()> {
 }
 
 /// What the sandboxes that exist are allowed to use, as counted by Incus.
-#[derive(Clone, PartialEq, Default)]
+#[derive(Clone, PartialEq, Default, Debug, serde::Serialize)]
 pub struct Usage {
     pub sandboxes: u64,
     pub cpus: u64,
@@ -357,6 +370,10 @@ pub async fn usage() -> Result<Usage> {
 pub struct Instance {
     pub name: String,
     pub status: String,
+    #[serde(default)]
+    pub project: String,
+    #[serde(rename = "type", default)]
+    kind: String,
     #[serde(default)]
     config: BTreeMap<String, String>,
     state: Option<State>,
@@ -435,11 +452,77 @@ impl Instance {
                     .any(|address| address.family == "inet" && address.scope == "global")
         })
     }
+
+    pub fn is_vm(&self) -> bool {
+        self.kind == "virtual-machine"
+    }
+
+    /// The programs that were above the server when it made this sandbox, nearest first.
+    pub fn started_by(&self) -> impl Iterator<Item = (u32, &str)> {
+        let entries = self.config.get(KEY_STARTED_BY).into_iter().flat_map(|list| list.split(','));
+        entries.filter_map(|entry| {
+            let (pid, name) = entry.split_once(':')?;
+            Some((pid.parse().ok()?, name))
+        })
+    }
+
+    /// The Tern pane the server that made this sandbox ran in.
+    pub fn tern_pane(&self) -> Option<u64> {
+        self.config.get(KEY_TERN_PANE)?.parse().ok()
+    }
 }
 
 pub async fn list() -> Result<Vec<Instance>> {
     let json = admin(&["list", "--format", "json"], None, SHORT, "could not list sandboxes").await?;
     serde_json::from_str(&json).context("unexpected `incus list` output")
+}
+
+/// Every instance in every Incus project, for the dashboard. Read only.
+pub async fn list_everything() -> Result<Vec<Instance>> {
+    let out = run_in(&[], &["list", "--all-projects", "--format", "json"], None, SHORT, ADMIN).await?;
+    if out.code != Some(0) || out.deadline_hit {
+        return Err(failure(out, "could not list the Incus instances"));
+    }
+    serde_json::from_str(&out.stdout.into_text()).context("unexpected `incus list` output")
+}
+
+/// Where a request for a sandbox comes from, as far as this process can tell: the programs
+/// above it (the nearest is usually the agent's harness) and the Tern pane it runs in.
+/// Kept on the sandbox, so that the dashboard can say which agent made it.
+pub struct Origin {
+    ancestors: String,
+    tern_pane: Option<String>,
+}
+
+impl Origin {
+    /// How many programs above this one are remembered: enough to get past wrappers such as
+    /// a shell or `npx` between the harness and the server.
+    const DEPTH: usize = 6;
+
+    pub fn of_this_process() -> Self {
+        let mut ancestors = Vec::new();
+        let mut pid = std::os::unix::process::parent_id();
+        while pid > 1 && ancestors.len() < Self::DEPTH {
+            let Some((name, parent)) = name_and_parent(pid) else { break };
+            ancestors.push(format!("{pid}:{name}"));
+            pid = parent;
+        }
+        let tern_pane = std::env::var("TERN_PANE").ok();
+        Self {
+            ancestors: ancestors.join(","),
+            tern_pane: tern_pane.filter(|pane| !pane.is_empty() && pane.bytes().all(|byte| byte.is_ascii_digit())),
+        }
+    }
+}
+
+/// A process's name and its parent, from `/proc/<pid>/stat`: "pid (name) state parent …".
+fn name_and_parent(pid: u32) -> Option<(String, u32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name may itself hold spaces and brackets, so it ends at the last bracket.
+    let (head, tail) = stat.rsplit_once(')')?;
+    let name = head.split_once('(')?.1.replace([',', ':'], "_");
+    let parent = tail.split_whitespace().nth(1)?.parse().ok()?;
+    Some((name, parent))
 }
 
 /// An env_id is used as a command line argument and as the start of `name/path` file targets,
@@ -477,6 +560,7 @@ pub async fn launch(
     internet: bool,
     expires_at: u64,
     task: Option<&str>,
+    origin: &Origin,
 ) -> Result<()> {
     let mut args: Vec<String> = ["launch", &template.image, id, "--quiet", "--profile", "default"]
         .map(String::from)
@@ -497,11 +581,13 @@ pub async fn launch(
         (KEY_EXPIRES_AT, expires_at.to_string()),
         (KEY_NETWORK, if internet { "internet" } else { "none" }.to_owned()),
     ];
-    for (key, value) in config
-        .iter()
-        .map(|(key, value)| (*key, value.as_str()))
-        .chain(task.map(|task| (KEY_TASK, task)))
-    {
+    let optional = [
+        (KEY_STARTED_BY, Some(origin.ancestors.as_str()).filter(|list| !list.is_empty())),
+        (KEY_TERN_PANE, origin.tern_pane.as_deref()),
+        (KEY_TASK, task),
+    ];
+    let config = config.iter().map(|(key, value)| (*key, value.as_str()));
+    for (key, value) in config.chain(optional.into_iter().filter_map(|(key, value)| Some((key, value?)))) {
         args.extend(["--config".into(), format!("{key}={value}")]);
     }
     args.extend(["--device".into(), format!("root,size={}GiB", template.disk_gib)]);
