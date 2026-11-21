@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use acs_core::incus::Instance;
+use heron_core::incus::Instance;
 
 use crate::{
     model::{Detail, Isolation, Item, Kind, Loaded, Source, Uses, plain, two_digits},
@@ -284,7 +284,7 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                 (Some((.., name)), ..) => name.clone(),
                 (None, Some(harness), _) => format!("a session of {harness} that has ended"),
                 (None, None, Some(_)) => "the sandbox server".to_owned(),
-                (None, None, None) => "made by hand".to_owned(),
+                (None, None, None) => "incus launch".to_owned(),
             },
             owner: owner.map(|(_, _, id, _)| id.clone()),
             uses: Uses {
@@ -431,9 +431,9 @@ mod tests {
                 (
                     21,
                     20,
-                    "ai-container-sh",
+                    "heron-server",
                     false,
-                    about("/home/u/.cargo/bin/ai-container-shell", scope, Some(7)),
+                    about("/home/u/.cargo/bin/heron-server", scope, Some(7)),
                 ),
                 (
                     30,
@@ -543,7 +543,7 @@ mod tests {
         let Detail::Agent { helpers, folder, .. } = &waiting.detail else {
             panic!()
         };
-        assert_eq!(helpers, &["/home/u/.cargo/bin/ai-container-shell"]);
+        assert_eq!(helpers, &["/home/u/.cargo/bin/heron-server"]);
         assert_eq!(folder.as_deref(), Some("/home/u/project"));
         assert!(named(&items, "TRAIN: sixth run").active);
 
@@ -577,24 +577,24 @@ mod tests {
             // Made by the server under the agent in pane 7.
             sandbox(
                 "by-pane",
-                serde_json::json!({"user.acs.template": "debian-13", "user.acs.network": "none",
-                "user.acs.tern_pane": "7", "user.acs.started_by": "999:sh,20:omp"}),
+                serde_json::json!({"user.heron.template": "debian-13", "user.heron.network": "none",
+                "user.heron.tern_pane": "7", "user.heron.started_by": "999:sh,20:omp"}),
             ),
             // No pane recorded (not in Tern): the harness above the server tells.
             sandbox(
                 "by-parent",
-                serde_json::json!({"user.acs.template": "debian-13", "user.acs.started_by": "5:sh,30:omp,10:tern"}),
+                serde_json::json!({"user.heron.template": "debian-13", "user.heron.started_by": "5:sh,30:omp,10:tern"}),
             ),
             // Its agent is gone, and process 20 is now something else's number.
             sandbox(
                 "orphan",
-                serde_json::json!({"user.acs.template": "debian-13", "user.acs.started_by": "4444:claude,1:systemd"}),
+                serde_json::json!({"user.heron.template": "debian-13", "user.heron.started_by": "4444:claude,1:systemd"}),
             ),
             sandbox("by-hand", serde_json::json!({})),
         ]);
         facts.instances.as_mut().unwrap().push(instance(
             serde_json::json!({"name": "win", "status": "Stopped", "project": "ai-sandbox", "type": "virtual-machine",
-                "config": {"user.acs.template": "windows-11", "user.acs.network": "internet"}}),
+                "config": {"user.heron.template": "windows-11", "user.heron.network": "internet"}}),
         ));
         let items = assemble(&facts);
 
@@ -612,7 +612,7 @@ mod tests {
                 named(&items, "by-hand").started_by.as_str(),
                 named(&items, "by-hand").uses.network
             ),
-            ("made by hand", None)
+            ("incus launch", None)
         );
         let vm = named(&items, "win");
         assert_eq!(

@@ -1,4 +1,4 @@
-# C:\acs\agent-on-one-cpu.ps1
+# C:\heron\agent-on-one-cpu.ps1
 #
 # A workaround for a bug in viosock, the driver the Incus agent is reached through, as
 # shipped in virtio-win 0.1.302. When two processors run the driver's code at the same
@@ -12,7 +12,7 @@
 # (a registry setting) and the agent (the loop at the end). Either one alone was not
 # enough. Commands are not held back: run.ps1 gives each one every processor.
 #
-# acs-setup.ps1 calls this once with -Install, which also makes Windows start it at
+# heron-setup.ps1 calls this once with -Install, which also makes Windows start it at
 # every boot. With a fixed driver, delete this file, that call, and the two affinity
 # lines in run.ps1.
 param([switch]$Install)
@@ -31,7 +31,7 @@ if ($missing) {
 if ($Install) {
     $action = New-ScheduledTaskAction -Execute powershell.exe -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    Register-ScheduledTask -TaskName 'ACS agent on one processor' -User SYSTEM -RunLevel Highest -Force `
+    Register-ScheduledTask -TaskName 'Heron agent on one processor' -User SYSTEM -RunLevel Highest -Force `
         -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings | Out-Null
     return
 }

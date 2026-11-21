@@ -17,7 +17,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 
-use acs_core::{
+use heron_core::{
     audit,
     config::{Budget, Config, Template},
     incus,
@@ -245,7 +245,7 @@ impl Sandbox {
 
 #[tool_handler(
     router = self.tool_router,
-    name = "ai-container-shell",
+    name = "heron",
     instructions = "Disposable sandboxes for running commands that should not touch the user's real machine. Typical flow: list_templates, spawn_env, then exec / read_file / write_file, and destroy when done. A sandbox has no network unless spawn_env is called with network=\"internet\", and it is deleted automatically when its time limit passes. All sandboxes share one budget, so destroy those you no longer need."
 )]
 impl ServerHandler for Sandbox {
@@ -569,7 +569,7 @@ pub async fn serve() -> Result<()> {
     let sandbox = Sandbox {
         config: Config::load()?,
         tool_router: Sandbox::tool_router(),
-        session: acs_core::random_hex(8)?,
+        session: heron_core::random_hex(8)?,
         origin: incus::Origin::of_this_process(),
         spawning: tokio::sync::Mutex::new(()),
     };

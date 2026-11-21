@@ -7,19 +7,19 @@
 # replaces the image.
 #
 # How it works: an empty VM boots Microsoft's ISO. autounattend.xml answers the installer.
-# At the first log-on acs-setup.ps1 sets the clock, installs the drivers and the Incus agent
-# and powers the machine off. Its disk is then published as the Incus image "acs-win11".
+# At the first log-on heron-setup.ps1 sets the clock, installs the drivers and the Incus agent
+# and powers the machine off. Its disk is then published as the Incus image "heron-win11".
 #
 # Run it again after moving this machine to another time zone: Windows gets the zone of the
 # machine it is built on, and with the wrong one the Incus agent cannot be reached.
 #
-# To watch: incus console acs-win11-build --type=vga
+# To watch: incus console heron-win11-build --type=vga
 set -euo pipefail
 
 ISO=${1:?usage: build-image.sh <Windows 11 ISO> [<virtio-win ISO>]}
 VIRTIO=${2:-$(dirname "$ISO")/virtio-win.iso}
-VM=acs-win11-build
-ALIAS=acs-win11
+VM=heron-win11-build
+ALIAS=heron-win11
 here=$(cd "$(dirname "$0")" && pwd)
 step() { printf '\n==> %s  [%s]\n' "$*" "$(date +%T)"; }
 state() { incus list --format csv --columns ns | awk -F, -v vm="$VM" '$1 == vm { print $2 }'; }
@@ -41,8 +41,8 @@ done
 step "1. Answer disc: the answer file, the scripts, and this machine's time zone"
 work=$(mktemp -d)
 timedatectl show --property Timezone --value >"$work/host-timezone.txt"
-xorriso -as mkisofs -quiet -J -r -V ACS-ANSWER -o "$work/answer.iso" \
-  "$here/autounattend.xml" "$here/acs-setup.ps1" "$here/run.ps1" "$here/agent-on-one-cpu.ps1" \
+xorriso -as mkisofs -quiet -J -r -V HERON-ANSWER -o "$work/answer.iso" \
+  "$here/autounattend.xml" "$here/heron-setup.ps1" "$here/run.ps1" "$here/agent-on-one-cpu.ps1" \
   "$work/host-timezone.txt"
 
 step "2. An empty machine with the discs in it"
@@ -84,8 +84,8 @@ for ((waited = 0; waited < 600; waited += 5)); do
 done
 incus exec "$VM" -- cmd.exe /c ver
 encoded() { printf '%s' "$1" | iconv --to-code UTF-16LE | base64 --wrap 0; }
-incus exec "$VM" -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\acs\run.ps1' 60 \
-  "$(encoded 'Get-Content C:\acs\setup.log | Select-Object -Last 12')"
+incus exec "$VM" -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\heron\run.ps1' 60 \
+  "$(encoded 'Get-Content C:\heron\setup.log | Select-Object -Last 12')"
 # Commands arriving side by side made the agent go deaf before agent-on-one-cpu.ps1.
 for _ in $(seq 10); do
   for _ in 1 2 3 4; do incus exec "$VM" -- cmd.exe /c exit 0 & done
@@ -94,7 +94,7 @@ done
 incus exec "$VM" -- cmd.exe /c echo the agent still answers
 # Windows compiles parts of .NET in the background after an installation. Finish that now,
 # or every sandbox would spend its first minutes on it.
-incus exec "$VM" -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\acs\run.ps1' 1800 \
+incus exec "$VM" -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\heron\run.ps1' 1800 \
   "$(encoded '& "$env:windir\Microsoft.NET\Framework64\v4.0.30319\ngen.exe" executeQueuedItems | Select-Object -Last 2')"
 incus exec "$VM" -- shutdown.exe /s /t 0 /f
 for ((waited = 0; waited < 300; waited += 5)); do

@@ -1,5 +1,5 @@
 [package]
-name = "acs-core"
+name = "heron-core"
 description = "What the server and the dashboard share: settings, the Incus wrapper and the action log"
 version.workspace = true
 edition.workspace = true

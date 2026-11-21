@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use acs_core::config::{Budget, Config};
+use heron_core::config::{Budget, Config};
 use iced::{
     Color, Element, Fill, Padding, Size, Subscription,
     futures::channel::mpsc,

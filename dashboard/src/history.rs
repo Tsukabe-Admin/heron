@@ -2,7 +2,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use acs_core::audit::{Entry, Event};
+use heron_core::audit::{Entry, Event};
 use serde_json::Value;
 
 /// How many past events are kept in memory.

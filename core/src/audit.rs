@@ -28,7 +28,7 @@ pub fn path() -> Result<PathBuf> {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".local/state"),
     };
-    Ok(state_dir.join("ai-container-shell/actions.jsonl"))
+    Ok(state_dir.join("heron/actions.jsonl"))
 }
 
 fn open(path: &Path) -> Result<File> {
@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn the_reader_understands_what_the_writer_writes() {
-        let path = std::env::temp_dir().join(format!("acs-audit-test-{}", crate::random_hex(12).unwrap()));
+        let path = std::env::temp_dir().join(format!("heron-audit-test-{}", crate::random_hex(12).unwrap()));
         let mut tail = Tail::at(path.clone(), u64::MAX);
         assert!(
             tail.read_new().unwrap().is_empty(),

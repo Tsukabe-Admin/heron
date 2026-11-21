@@ -8,7 +8,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-acs-core = { path = "core" }
+heron-core = { path = "core" }
 anyhow = "1.0.104"
 base64 = "0.22"
 humantime = "2.4.0"

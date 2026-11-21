@@ -24,18 +24,18 @@ pub const PROJECT: &str = "ai-sandbox";
 const INTERNET_PROFILE: &str = "internet";
 const AGENT_DISC_PROFILE: &str = "agent-disc";
 
-const KEY_TEMPLATE: &str = "user.acs.template";
-const KEY_EXPIRES_AT: &str = "user.acs.expires_at";
-const KEY_NETWORK: &str = "user.acs.network";
-const KEY_TASK: &str = "user.acs.task";
-const KEY_STARTED_BY: &str = "user.acs.started_by";
-const KEY_TERN_PANE: &str = "user.acs.tern_pane";
+const KEY_TEMPLATE: &str = "user.heron.template";
+const KEY_EXPIRES_AT: &str = "user.heron.expires_at";
+const KEY_NETWORK: &str = "user.heron.network";
+const KEY_TASK: &str = "user.heron.task";
+const KEY_STARTED_BY: &str = "user.heron.started_by";
+const KEY_TERN_PANE: &str = "user.heron.tern_pane";
 
 /// Profiles are rewritten from these on every spawn, so this file is their single source.
 /// A sandbox gets `default` only (no network card at all) unless internet was requested,
 /// and `agent-disc` when its template says the guest takes the Incus agent from a disc.
 const DEFAULT_PROFILE_YAML: &str = "\
-description: Managed by ai-container-shell. Root disk only, no network.
+description: Managed by Heron. Root disk only, no network.
 devices:
   root:
     path: /
@@ -43,7 +43,7 @@ devices:
     type: disk
 ";
 const INTERNET_PROFILE_YAML: &str = "\
-description: Managed by ai-container-shell. Internet only; the LAN and other sandboxes are blocked.
+description: Managed by Heron. Internet only; the LAN and other sandboxes are blocked.
 devices:
   eth0:
     name: eth0
@@ -52,7 +52,7 @@ devices:
     security.port_isolation: \"true\"
 ";
 const AGENT_DISC_PROFILE_YAML: &str = "\
-description: Managed by ai-container-shell. The disc a Windows guest loads the Incus agent from at every start.
+description: Managed by Heron. The disc a Windows guest loads the Incus agent from at every start.
 devices:
   agent:
     source: agent:config

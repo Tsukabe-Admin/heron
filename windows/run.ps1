@@ -1,4 +1,4 @@
-# C:\acs\run.ps1 <seconds> <command>
+# C:\heron\run.ps1 <seconds> <command>
 #
 # Runs one PowerShell command with a time limit, for the sandbox server.
 # <command> is the text of the command as base64 of UTF-16: quotes and line breaks in it
@@ -28,7 +28,7 @@ if (`$?) { exit 0 } elseif (`$LASTEXITCODE) { exit `$LASTEXITCODE } else { exit 
 "@
 # The command is run from a file. Handed over on the command line instead, PowerShell would
 # write its error messages as XML.
-$file = Join-Path ([IO.Path]::GetTempPath()) "acs-command-$PID.ps1"
+$file = Join-Path ([IO.Path]::GetTempPath()) "heron-command-$PID.ps1"
 [IO.File]::WriteAllText($file, $script, (New-Object Text.UTF8Encoding $true))
 
 $arguments = '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $file

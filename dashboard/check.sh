@@ -14,10 +14,10 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build --quiet -p acs-dashboard -p ai-container-shell || exit 1
-dashboard=target/debug/ai-container-shell-dashboard
-server=target/debug/ai-container-shell
-container=acs-check-$$
+cargo build --quiet -p heron -p heron-server || exit 1
+dashboard=target/debug/heron
+server=target/debug/heron-server
+container=heron-check-$$
 failures=0
 sandboxes=()
 

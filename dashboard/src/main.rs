@@ -42,7 +42,7 @@ fn main() -> iced::Result {
         None => None,
     };
     iced::application(move || app::App::new(open.clone()), app::App::update, app::App::view)
-        .title("AI on this PC")
+        .title("Heron")
         .settings(iced::Settings {
             default_text_size: look::SMALL.into(),
             ..Default::default()
@@ -51,7 +51,7 @@ fn main() -> iced::Result {
             size: Size::new(1280.0, 800.0),
             min_size: Some(Size::new(900.0, 560.0)),
             platform_specific: window::settings::PlatformSpecific {
-                application_id: "ai-container-shell-dashboard".into(),
+                application_id: "heron".into(),
                 ..Default::default()
             },
             ..Default::default()

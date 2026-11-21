@@ -1,12 +1,12 @@
 [package]
-name = "ai-container-shell"
+name = "heron-server"
 description = "MCP server that gives an AI agent disposable Incus sandboxes"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-acs-core.workspace = true
+heron-core.workspace = true
 anyhow.workspace = true
 rmcp = { version = "3.11.0", features = ["server", "transport-io", "macros"] }
 serde.workspace = true

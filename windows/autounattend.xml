@@ -2,7 +2,7 @@
 <!--
   Answers every question Windows 11 Setup would ask, so the installation runs with nobody at
   the keyboard. Setup finds this file by its name on any disc attached to the machine.
-  build-image.sh puts it on a small disc together with acs-setup.ps1 and run.ps1.
+  build-image.sh puts it on a small disc together with heron-setup.ps1 and run.ps1.
 -->
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
 
@@ -106,9 +106,9 @@
   <settings pass="specialize">
     <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
       <!-- Must differ from the account name below. With the same name the account was made
-           but was no administrator, and the first log-on never ran acs-setup.ps1. -->
+           but was no administrator, and the first log-on never ran heron-setup.ps1. -->
       <ComputerName>WIN11-SANDBOX</ComputerName>
-      <!-- Only for the installation. acs-setup.ps1 switches to the host's zone, which needs
+      <!-- Only for the installation. heron-setup.ps1 switches to the host's zone, which needs
            a translation of the zone's name that only the installed Windows can do. -->
       <TimeZone>UTC</TimeZone>
     </component>
@@ -169,7 +169,7 @@
         <!-- The answer disc's drive letter is not known in advance, so look for the script on each. -->
         <SynchronousCommand wcm:action="add">
           <Order>1</Order>
-          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-PSDrive -PSProvider FileSystem | ForEach-Object { $script = $_.Root + 'acs-setup.ps1'; if (Test-Path $script) { &amp; $script } }"</CommandLine>
+          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-PSDrive -PSProvider FileSystem | ForEach-Object { $script = $_.Root + 'heron-setup.ps1'; if (Test-Path $script) { &amp; $script } }"</CommandLine>
         </SynchronousCommand>
       </FirstLogonCommands>
     </component>

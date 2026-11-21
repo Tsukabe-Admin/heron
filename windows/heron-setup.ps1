@@ -2,11 +2,11 @@
 # from the answer disc. Sets the clock, installs the drivers and the Incus agent, applies a
 # few settings, and powers the machine off. build-image.sh waits for that power-off.
 #
-# Everything it prints goes to C:\acs\setup.log.
+# Everything it prints goes to C:\heron\setup.log.
 
 $ErrorActionPreference = 'Continue'
-New-Item -ItemType Directory -Force -Path C:\acs | Out-Null
-Start-Transcript -Path C:\acs\setup.log -Force | Out-Null
+New-Item -ItemType Directory -Force -Path C:\heron | Out-Null
+Start-Transcript -Path C:\heron\setup.log -Force | Out-Null
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 function Find-Disc([string]$File) {
@@ -21,13 +21,13 @@ function Find-Disc([string]$File) {
 #    clock is hours off, and the agent then rejects the host's certificate as "not valid
 #    yet". Windows names zones differently; its own copy of the ICU library translates.
 $hostZone = (Get-Content "$here\host-timezone.txt").Trim()
-Add-Type -Namespace Acs -Name Icu -MemberDefinition @'
+Add-Type -Namespace Heron -Name Icu -MemberDefinition @'
 [DllImport("icu.dll", CharSet = CharSet.Unicode)]
 public static extern int ucal_getWindowsTimeZoneID(string id, int length, System.Text.StringBuilder windowsId, int capacity, ref int status);
 '@
 $zone = New-Object Text.StringBuilder 128
 $status = 0
-[Acs.Icu]::ucal_getWindowsTimeZoneID($hostZone, -1, $zone, $zone.Capacity, [ref]$status) | Out-Null
+[Heron.Icu]::ucal_getWindowsTimeZoneID($hostZone, -1, $zone, $zone.Capacity, [ref]$status) | Out-Null
 Write-Host "time zone: $hostZone is '$zone' here"
 # Until now the zone was UTC, so the time on the wall is already the host's: keep it.
 $wallClock = Get-Date
@@ -72,8 +72,8 @@ Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\
 
 # 5. The script every command from the server is run through, and the workaround that keeps
 #    the agent reachable (agent-on-one-cpu.ps1 explains it).
-Copy-Item -Path "$here\run.ps1", "$here\agent-on-one-cpu.ps1" -Destination C:\acs -Force
-& C:\acs\agent-on-one-cpu.ps1 -Install
+Copy-Item -Path "$here\run.ps1", "$here\agent-on-one-cpu.ps1" -Destination C:\heron -Force
+& C:\heron\agent-on-one-cpu.ps1 -Install
 
 Get-Service VirtioSocketWSP, Incus-Agent | Format-Table Name, Status, StartType
 Stop-Transcript | Out-Null

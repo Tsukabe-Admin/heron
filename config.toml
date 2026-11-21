@@ -49,10 +49,10 @@ boot_timeout_secs = 120
 description = "Windows 11 Pro, PowerShell 5.1 with full rights (the SYSTEM account). For Windows builds and tests. Starts in about 30 seconds."
 kind = "vm"
 # Not downloaded: built on this machine by windows/build-image.sh from Microsoft's ISO.
-image = "acs-win11"
-# C:\acs\run.ps1 is part of the image. It runs the command in PowerShell and kills it, with
+image = "heron-win11"
+# C:\heron\run.ps1 is part of the image. It runs the command in PowerShell and kills it, with
 # everything it started, when the time is up.
-shell = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", 'C:\acs\run.ps1', "{secs}"]
+shell = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", 'C:\heron\run.ps1', "{secs}"]
 # Quotes do not survive a Windows command line, so the command travels encoded.
 command_as = "powershell-base64"
 ready = "Get-CimInstance Win32_ComputerSystem | Out-Null"

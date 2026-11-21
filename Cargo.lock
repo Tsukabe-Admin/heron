@@ -19,35 +19,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
-name = "acs-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "humantime",
- "serde",
- "serde_json",
- "tokio",
- "toml",
-]
-
-[[package]]
-name = "acs-dashboard"
-version = "0.1.0"
-dependencies = [
- "acs-core",
- "anyhow",
- "iced",
- "iced_test",
- "image",
- "libc",
- "serde",
- "serde_json",
- "tokio",
- "wgpu",
-]
-
-[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -64,17 +35,6 @@ dependencies = [
  "once_cell",
  "version_check",
  "zerocopy",
-]
-
-[[package]]
-name = "ai-container-shell"
-version = "0.1.0"
-dependencies = [
- "acs-core",
- "anyhow",
- "rmcp",
- "serde",
- "tokio",
 ]
 
 [[package]]
@@ -1043,6 +1003,46 @@ name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
+
+[[package]]
+name = "heron"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "heron-core",
+ "iced",
+ "iced_test",
+ "image",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wgpu",
+]
+
+[[package]]
+name = "heron-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "humantime",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "heron-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "heron-core",
+ "rmcp",
+ "serde",
+ "tokio",
+]
 
 [[package]]
 name = "hexf-parse"

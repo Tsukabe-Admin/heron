@@ -11,15 +11,14 @@ cargo install --path dashboard --locked
 
 units=~/.config/systemd/user
 mkdir -p "$units"
-cp systemd/ai-container-shell-reap.service systemd/ai-container-shell-reap.timer "$units/"
+cp systemd/heron-reap.service systemd/heron-reap.timer "$units/"
 systemctl --user daemon-reload
-systemctl --user enable --now ai-container-shell-reap.timer
+systemctl --user enable --now heron-reap.timer
 
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 mkdir -p "$data/applications" "$data/icons/hicolor/scalable/apps"
-cp dashboard/assets/ai-container-shell-dashboard.svg "$data/icons/hicolor/scalable/apps/"
-sed "s|@BIN@|$HOME/.cargo/bin/ai-container-shell-dashboard|" dashboard/assets/ai-container-shell-dashboard.desktop \
-  > "$data/applications/ai-container-shell-dashboard.desktop"
+cp dashboard/assets/heron.svg "$data/icons/hicolor/scalable/apps/"
+sed "s|@BIN@|$HOME/.cargo/bin/heron|" dashboard/assets/heron.desktop > "$data/applications/heron.desktop"
 
-echo "Installed ~/.cargo/bin/ai-container-shell; expired sandboxes are checked every minute."
-echo "Installed the dashboard: \"AI on this PC\" in the launcher, or ~/.cargo/bin/ai-container-shell-dashboard"
+echo "Installed ~/.cargo/bin/heron-server; expired sandboxes are checked every minute."
+echo "Installed the dashboard: \"Heron\" in the launcher, or ~/.cargo/bin/heron"

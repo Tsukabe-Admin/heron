@@ -2,14 +2,14 @@
 # Installed by install.sh, which puts the real path in place of @BIN@.
 Type=Application
 Version=1.5
-Name=AI on this PC
+Name=Heron
 GenericName=AI Monitor
 Comment=See the agents, model runtimes, containers and virtual machines on this PC
 Exec=@BIN@
 TryExec=@BIN@
-Icon=ai-container-shell-dashboard
+Icon=heron
 Terminal=false
 Categories=System;Monitor;
 Keywords=sandbox;incus;docker;container;agent;ai;ollama;model;
 StartupNotify=true
-StartupWMClass=ai-container-shell-dashboard
+StartupWMClass=heron

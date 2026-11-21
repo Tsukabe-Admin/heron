@@ -1,4 +1,4 @@
-# The look of the dashboard
+# The look of Heron's window
 
 The window shows what runs AI on this PC, and it is looked at for a second at a time. The look
 follows Japanese minimalism in what it leaves out, not in what it pictures: the page is mostly
@@ -34,7 +34,8 @@ empty, a few things sit on it exactly, and nothing is there for decoration.
 
 ## The look that was chosen: "Three depths"
 
-Picked by the user from three studies on 2026-11-21. The values live in `src/look.rs`.
+Picked by the user from three studies on 2026-11-21 (`pictures/studies/`). The values live in
+`src/look.rs`.
 
 - **Layout:** three columns, one for each way a thing can be kept apart from the rest of
   the PC: on this PC, in a container, in a virtual machine. Further right means further
@@ -54,4 +55,4 @@ Picked by the user from three studies on 2026-11-21. The values live in `src/loo
 `dashboard/measure-look.py picture.png …` measures pictures of the window against rules 1
 to 4: papers, empty area, strengths of ink, accents, the weakest contrast and the number of
 text sizes. It fails when one is broken. The pictures are taken of the real window with
-init-native's `tools/shot.py`.
+init-native's `tools/shot.py`. The ones it last passed on are in `pictures/`.
