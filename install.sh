@@ -22,4 +22,4 @@ sed "s|@BIN@|$HOME/.cargo/bin/ai-container-shell-dashboard|" dashboard/assets/ai
   > "$data/applications/ai-container-shell-dashboard.desktop"
 
 echo "Installed ~/.cargo/bin/ai-container-shell; expired sandboxes are checked every minute."
-echo "Installed the dashboard: \"AI Sandboxes\" in the launcher, or ~/.cargo/bin/ai-container-shell-dashboard"
+echo "Installed the dashboard: \"AI on this PC\" in the launcher, or ~/.cargo/bin/ai-container-shell-dashboard"

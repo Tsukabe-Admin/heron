@@ -1,0 +1,672 @@
+//! Puts what the sources say together into one list of items: who is an agent, what runs
+//! language models, which containers and virtual machines exist, and who started what.
+
+use std::collections::{HashMap, HashSet};
+
+use acs_core::incus::Instance;
+
+use crate::{
+    model::{Detail, Isolation, Item, Kind, Loaded, Source, Uses, plain, two_digits},
+    sources::{
+        docker::{self, Container},
+        gpu,
+        omp::Deed,
+        procs::{Proc, Procs, ticks_per_second},
+        tern::Pane,
+    },
+};
+
+/// Programs that are an agent's own harness. A session of one is an agent when it runs in
+/// a terminal; their background helpers do not.
+const HARNESSES: [&str; 4] = ["omp", "claude", "codex", "opencode"];
+/// Programs that run language models, and what to call them. Anything else that only
+/// computes on a graphics card is taken for one as well.
+const RUNTIMES: [(&str, &str); 4] = [
+    ("ollama", "Ollama"),
+    ("llama-server", "llama.cpp"),
+    ("llmster", "LM Studio"),
+    ("lm-studio", "LM Studio"),
+];
+/// A model runtime that uses at least this much of one core is answering right now.
+const BUSY_PERCENT: u32 = 5;
+
+/// How busy and how big a container or a virtual machine is.
+#[derive(Clone, Copy, Default)]
+pub struct Load {
+    pub cpu_percent: Option<u32>,
+    pub memory_mib: Option<u64>,
+}
+
+/// What the sources said the last time each was asked. A source that could not answer
+/// holds the reason instead.
+pub struct Facts {
+    pub procs: Procs,
+    pub panes: Result<Vec<Pane>, String>,
+    pub instances: Result<Vec<Instance>, String>,
+    pub containers: Result<Vec<Container>, String>,
+    pub loaded: Result<Vec<Loaded>, String>,
+    pub gpu: Result<Vec<gpu::App>, String>,
+    /// By item id, for Incus instances and Docker containers.
+    pub load: HashMap<String, Load>,
+    /// The last thing each OMP session did, by session file.
+    pub deeds: HashMap<String, Deed>,
+}
+
+impl Default for Facts {
+    fn default() -> Self {
+        fn not_asked<T>() -> Result<T, String> {
+            Err("not asked yet".to_owned())
+        }
+        Self {
+            procs: Procs::default(),
+            panes: not_asked(),
+            instances: not_asked(),
+            containers: not_asked(),
+            loaded: not_asked(),
+            gpu: not_asked(),
+            load: HashMap::new(),
+            deeds: HashMap::new(),
+        }
+    }
+}
+
+fn answer<T>(source: &Result<Vec<T>, String>) -> &[T] {
+    source.as_deref().unwrap_or(&[])
+}
+
+pub fn incus_id(instance: &Instance) -> String {
+    format!("incus:{}/{}", instance.project, instance.name)
+}
+
+pub fn docker_id(container: &Container) -> String {
+    format!("docker:{}", container.name)
+}
+
+/// The processes that run language models: each is the topmost of its family, so that
+/// `ollama serve` and the `llama-server` it starts are one runtime.
+pub fn runtime_roots(procs: &Procs, gpu: &[gpu::App]) -> Vec<u32> {
+    let computing: HashSet<u32> = gpu.iter().filter(|app| app.computes_only).map(|app| app.pid).collect();
+    let is_runtime = |proc: &Proc| {
+        (RUNTIMES.iter().any(|(name, _)| *name == proc.name) || computing.contains(&proc.pid)) && !is_agent(proc)
+    };
+    let mut roots: Vec<u32> = procs
+        .all()
+        .filter(|proc| is_runtime(proc) && !procs.ancestors(proc.pid).any(is_runtime))
+        .map(|proc| proc.pid)
+        .collect();
+    roots.sort_unstable();
+    roots
+}
+
+fn is_agent(proc: &Proc) -> bool {
+    proc.has_terminal && HARNESSES.contains(&proc.name.as_str())
+}
+
+pub fn assemble(facts: &Facts) -> Vec<Item> {
+    let procs = &facts.procs;
+    let panes = answer(&facts.panes);
+    let containers = answer(&facts.containers);
+    let gpu_of = |tree: &[&Proc]| {
+        let apps = answer(&facts.gpu).iter().filter(|app| app.computes_only);
+        let held: u64 = apps
+            .filter(|app| tree.iter().any(|proc| proc.pid == app.pid))
+            .map(|app| app.mib)
+            .sum();
+        (held > 0).then(|| two_digits(held))
+    };
+    let uses_of = |tree: &[&Proc], network: bool| Uses {
+        cpu_percent: procs.interval.map(|seconds| {
+            let ticks: u64 = tree.iter().map(|proc| proc.cpu_ticks).sum();
+            rounded_percent((ticks as f64 * 100.0 / (ticks_per_second() as f64 * seconds)) as u32)
+        }),
+        memory_mib: Some(two_digits(tree.iter().map(|proc| proc.memory_kib).sum::<u64>() >> 10)),
+        gpu_mib: gpu_of(tree),
+        network: Some(network),
+    };
+
+    let mut items = Vec::new();
+
+    // Agents first: the other items are told which of them started them.
+    let mut agent_procs: Vec<&Proc> = procs.all().filter(|proc| is_agent(proc)).collect();
+    agent_procs.sort_unstable_by_key(|proc| proc.pid);
+    for proc in agent_procs {
+        let about = procs.about(proc.pid);
+        let pane = about.pane.and_then(|id| panes.iter().find(|pane| pane.id == id));
+        let folder = pane
+            .map(|pane| pane.folder.clone())
+            .filter(|folder| !folder.is_empty())
+            .or(about.folder);
+        let title = pane.map(|pane| plain(&pane.title)).filter(|title| !title.is_empty());
+        let session_file = pane.and_then(|pane| pane.session_file.clone()).or_else(|| {
+            let restored = about.command.iter().skip_while(|word| *word != "--restore").nth(1);
+            restored.cloned()
+        });
+        let tree = procs.tree(proc.pid);
+        let deed = session_file.as_ref().and_then(|file| facts.deeds.get(file));
+        let uses = uses_of(&tree, true);
+        // Outside Tern nobody says whether the agent is at work; a busy processor has to do.
+        let active = pane.map_or(
+            uses.cpu_percent.is_some_and(|percent| percent >= BUSY_PERCENT),
+            |pane| pane.working,
+        );
+        let helpers = procs.children(proc.pid).map(|child| {
+            let command = procs.about(child.pid).command.join(" ");
+            if command.is_empty() {
+                child.name.clone()
+            } else {
+                command
+            }
+        });
+        items.push(Item {
+            id: format!("process:{}", proc.pid),
+            source: Source::Process,
+            kind: Kind::Agent,
+            isolation: Isolation::Process,
+            name: title.unwrap_or_else(|| match &folder {
+                Some(folder) => format!("{} in {}", proc.name, last_part(folder)),
+                None => proc.name.clone(),
+            }),
+            running: true,
+            started_by: match pane {
+                Some(Pane { tab: Some(tab), .. }) => format!("Tern, tab {tab}"),
+                Some(_) => "Tern".to_owned(),
+                None => "a terminal".to_owned(),
+            },
+            owner: None,
+            uses,
+            now: match (active, pane) {
+                (true, _) => "working".to_owned(),
+                (false, Some(_)) => "waiting for you".to_owned(),
+                (false, None) => "quiet".to_owned(),
+            },
+            active,
+            since: pane.map(|pane| pane.last_output).or(deed.map(|deed| deed.at)),
+            detail: Detail::Agent {
+                harness: proc.name.clone(),
+                pid: proc.pid,
+                folder,
+                pane: pane.map(|pane| pane.id),
+                session_file,
+                last_deed: deed.map(|deed| format!("{} {}", deed.tool, deed.what)),
+                helpers: helpers.collect(),
+            },
+        });
+    }
+    let agents: Vec<(u32, Option<u64>, String, String)> = items
+        .iter()
+        .filter_map(|item| match &item.detail {
+            Detail::Agent { pid, pane, .. } => Some((*pid, *pane, item.id.clone(), item.name.clone())),
+            _ => None,
+        })
+        .collect();
+
+    for root in runtime_roots(procs, answer(&facts.gpu)) {
+        let Some(proc) = procs.get(root) else { continue };
+        let about = procs.about(root);
+        let tree = procs.tree(root);
+        let known = RUNTIMES
+            .iter()
+            .find(|(name, _)| *name == proc.name)
+            .map(|(_, label)| *label);
+        let loaded = if proc.name == "ollama" {
+            answer(&facts.loaded).to_vec()
+        } else {
+            Vec::new()
+        };
+        let container = docker::container_of(&about.cgroup, containers);
+        let owner = procs
+            .ancestors(root)
+            .find_map(|above| agents.iter().find(|(pid, ..)| *pid == above.pid));
+        let uses = uses_of(&tree, container.is_none_or(Container::has_network));
+        items.push(Item {
+            id: format!("process:{root}"),
+            source: Source::Process,
+            kind: Kind::Model,
+            isolation: if container.is_some() || about.cgroup.contains("lxc.payload") {
+                Isolation::Container
+            } else {
+                Isolation::Process
+            },
+            name: known.map_or_else(|| program_name(&about.command, &proc.name), str::to_owned),
+            running: true,
+            started_by: match (owner, container) {
+                (Some((.., name)), _) => name.clone(),
+                (None, Some(container)) => format!("Docker container {}", container.name),
+                (None, None) => starter(&about.cgroup, about.pane, panes),
+            },
+            owner: owner.map(|(_, _, id, _)| id.clone()),
+            now: match (loaded.as_slice(), uses.gpu_mib) {
+                ([], Some(_)) => "holds memory on a graphics card".to_owned(),
+                ([], None) => "no model loaded".to_owned(),
+                ([one], _) => format!("{} loaded", one.name),
+                (many, _) => format!("{} models loaded", many.len()),
+            },
+            active: uses.cpu_percent.is_some_and(|percent| percent >= BUSY_PERCENT),
+            uses,
+            since: None,
+            detail: Detail::Model {
+                runtime: known.map_or_else(|| proc.name.clone(), |label| label.to_lowercase().replace(' ', "-")),
+                pid: root,
+                loaded,
+            },
+        });
+    }
+
+    for instance in answer(&facts.instances) {
+        let id = incus_id(instance);
+        let load = facts.load.get(&id).copied().unwrap_or_default();
+        let by_pane = instance
+            .tern_pane()
+            .and_then(|pane| agents.iter().find(|(_, of, ..)| *of == Some(pane)));
+        let owner = by_pane.or_else(|| {
+            let mut above = instance.started_by();
+            above.find_map(|(pid, name)| {
+                agents
+                    .iter()
+                    .find(|(agent, ..)| *agent == pid && HARNESSES.contains(&name))
+            })
+        });
+        let harness = instance
+            .started_by()
+            .map(|(_, name)| name)
+            .find(|name| HARNESSES.contains(name));
+        items.push(Item {
+            source: Source::Incus,
+            kind: Kind::Machine,
+            isolation: if instance.is_vm() {
+                Isolation::Vm
+            } else {
+                Isolation::Container
+            },
+            name: instance.name.clone(),
+            running: instance.is_running(),
+            started_by: match (owner, harness, instance.template()) {
+                (Some((.., name)), ..) => name.clone(),
+                (None, Some(harness), _) => format!("a session of {harness} that has ended"),
+                (None, None, Some(_)) => "the sandbox server".to_owned(),
+                (None, None, None) => "made by hand".to_owned(),
+            },
+            owner: owner.map(|(_, _, id, _)| id.clone()),
+            uses: Uses {
+                cpu_percent: load.cpu_percent.map(rounded_percent),
+                memory_mib: load.memory_mib.map(two_digits),
+                gpu_mib: None,
+                network: instance.template().map(|_| instance.internet()),
+            },
+            now: instance.status.to_lowercase(),
+            active: false,
+            since: None,
+            detail: Detail::Incus {
+                project: instance.project.clone(),
+                template: instance.template().map(str::to_owned),
+                task: instance.task().map(str::to_owned),
+                expires_at: instance.expires_at(),
+                snapshots: instance.snapshots().map(str::to_owned).collect(),
+            },
+            id,
+        });
+    }
+
+    for container in containers {
+        let id = docker_id(container);
+        let load = facts.load.get(&id).copied().unwrap_or_default();
+        items.push(Item {
+            source: Source::Docker,
+            kind: Kind::Machine,
+            isolation: Isolation::Container,
+            name: container.name.clone(),
+            running: container.is_running(),
+            started_by: match container.compose_project() {
+                Some(project) => format!("docker compose, project {project}"),
+                None => "docker run".to_owned(),
+            },
+            owner: None,
+            uses: Uses {
+                cpu_percent: load.cpu_percent.map(rounded_percent),
+                memory_mib: load.memory_mib.map(two_digits),
+                gpu_mib: None,
+                network: Some(container.has_network()),
+            },
+            now: container.status.clone(),
+            active: false,
+            since: None,
+            detail: Detail::Docker {
+                container_id: container.id.clone(),
+                image: container.image.clone(),
+                ports: container.ports.clone(),
+            },
+            id,
+        });
+    }
+
+    // The order of the wall: least kept apart first; in each group what runs before what
+    // does not, agents before models before machines.
+    items.sort_by(|a, b| (a.isolation, !a.running, a.kind, &a.name).cmp(&(b.isolation, !b.running, b.kind, &b.name)));
+    items
+}
+
+/// Small loads are shown as they are; large ones in steps, so that the last digit of a busy
+/// program does not redraw the window every few seconds.
+fn rounded_percent(percent: u32) -> u32 {
+    match percent {
+        0..10 => percent,
+        10..100 => (percent + 2) / 5 * 5,
+        _ => (percent + 5) / 10 * 10,
+    }
+}
+
+fn last_part(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+}
+
+/// What to call a program nobody has a name for: the script an interpreter runs, with the
+/// folder it is in ("notes-rerank/serve.py"), else the program's own name.
+fn program_name(command: &[String], fallback: &str) -> String {
+    let script = command
+        .iter()
+        .skip(1)
+        .find(|word| !word.starts_with('-') && word.contains('.'));
+    match (command.first(), script) {
+        (Some(program), Some(script)) if last_part(program).starts_with("python") || last_part(program) == "node" => {
+            let mut parts = script.rsplit('/');
+            match (parts.next(), parts.next()) {
+                (Some(file), Some(folder)) if !folder.is_empty() => format!("{folder}/{file}"),
+                _ => script.clone(),
+            }
+        }
+        _ => fallback.to_owned(),
+    }
+}
+
+/// Who started a program that no agent started, from the group the system files it under
+/// ("/system.slice/ollama.service") or from the terminal pane it runs in.
+fn starter(cgroup: &str, pane: Option<u64>, panes: &[Pane]) -> String {
+    let unit = last_part(cgroup).strip_suffix(".service");
+    match (unit, pane.and_then(|id| panes.iter().find(|pane| pane.id == id))) {
+        (Some(unit), _) if cgroup.contains("/user@") => format!("your systemd service {unit}"),
+        (Some(unit), _) => format!("systemd service {unit}"),
+        (None, Some(Pane { tab: Some(tab), .. })) => format!("Tern, tab {tab}"),
+        (None, Some(_)) => "Tern".to_owned(),
+        (None, None) => "you, by hand".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sources::procs::About;
+
+    fn about(command: &str, cgroup: &str, pane: Option<u64>) -> About {
+        About {
+            command: command.split(' ').map(str::to_owned).collect(),
+            cgroup: cgroup.to_owned(),
+            pane,
+            folder: Some("/home/u/work".to_owned()),
+        }
+    }
+
+    fn pane(id: u64, tab: u32, title: &str, working: bool) -> Pane {
+        Pane {
+            id,
+            tab: Some(tab),
+            title: title.to_owned(),
+            folder: "/home/u/project".to_owned(),
+            session_file: Some(format!("/sessions/{id}.jsonl")),
+            working,
+            last_output: 910,
+        }
+    }
+
+    fn instance(json: serde_json::Value) -> Instance {
+        serde_json::from_value(json).unwrap()
+    }
+
+    /// Two agents in Tern, their helpers, Ollama with its worker, and a script on a card.
+    fn machine() -> Facts {
+        let scope = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-niri.scope";
+        Facts {
+            procs: Procs::told(vec![
+                (10, 1, "tern", false, About::default()),
+                (20, 10, "omp", true, about("omp", scope, Some(7))),
+                (
+                    21,
+                    20,
+                    "ai-container-sh",
+                    false,
+                    about("/home/u/.cargo/bin/ai-container-shell", scope, Some(7)),
+                ),
+                (
+                    30,
+                    10,
+                    "omp",
+                    true,
+                    about("omp --restore /sessions/old.jsonl", scope, Some(8)),
+                ),
+                (31, 30, "python3", false, about("python3 train.py", scope, Some(8))),
+                (
+                    40,
+                    1,
+                    "omp",
+                    false,
+                    about("omp daemon __omp_worker_daemon", scope, None),
+                ),
+                (
+                    50,
+                    1,
+                    "ollama",
+                    false,
+                    about("/usr/local/bin/ollama serve", "/system.slice/ollama.service", None),
+                ),
+                (
+                    51,
+                    50,
+                    "llama-server",
+                    false,
+                    about("llama-server --model x", "/system.slice/ollama.service", None),
+                ),
+                (
+                    60,
+                    1,
+                    "python",
+                    false,
+                    about(
+                        "/venv/bin/python /home/u/.local/share/notes-rerank/serve.py",
+                        "/user.slice/user-1000.slice/user@1000.service/app.slice/notes-rerank.service",
+                        None,
+                    ),
+                ),
+                (70, 10, "tern", false, About::default()),
+            ]),
+            panes: Ok(vec![
+                pane(7, 4, "\u{f03d7} MCP: Test the sandbox tools", false),
+                pane(8, 2, "TRAIN: sixth run", true),
+            ]),
+            instances: Ok(Vec::new()),
+            containers: Ok(Vec::new()),
+            loaded: Ok(vec![Loaded {
+                name: "bge-m3-vault".to_owned(),
+                memory_mib: 657,
+                gpu_mib: 657,
+                context: 4096,
+                unloads_at: None,
+            }]),
+            gpu: Ok(vec![
+                gpu::App {
+                    pid: 60,
+                    mib: 1296,
+                    computes_only: true,
+                },
+                gpu::App {
+                    pid: 51,
+                    mib: 868,
+                    computes_only: true,
+                },
+                gpu::App {
+                    pid: 70,
+                    mib: 696,
+                    computes_only: false,
+                },
+            ]),
+            load: HashMap::new(),
+            deeds: HashMap::new(),
+        }
+    }
+
+    fn named<'a>(items: &'a [Item], name: &str) -> &'a Item {
+        items
+            .iter()
+            .find(|item| item.name == name)
+            .unwrap_or_else(|| panic!("no item called {name}"))
+    }
+
+    #[test]
+    fn agents_and_model_runtimes_are_found_among_the_processes() {
+        let items = assemble(&machine());
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        // The worker daemon has no terminal, and Tern only draws with its card.
+        assert_eq!(
+            names,
+            [
+                "MCP: Test the sandbox tools",
+                "TRAIN: sixth run",
+                "Ollama",
+                "notes-rerank/serve.py"
+            ]
+        );
+
+        let waiting = named(&items, "MCP: Test the sandbox tools");
+        assert_eq!(
+            (waiting.kind, waiting.started_by.as_str(), waiting.active),
+            (Kind::Agent, "Tern, tab 4", false)
+        );
+        assert_eq!(waiting.since, Some(910));
+        let Detail::Agent { helpers, folder, .. } = &waiting.detail else {
+            panic!()
+        };
+        assert_eq!(helpers, &["/home/u/.cargo/bin/ai-container-shell"]);
+        assert_eq!(folder.as_deref(), Some("/home/u/project"));
+        assert!(named(&items, "TRAIN: sixth run").active);
+
+        let ollama = named(&items, "Ollama");
+        assert_eq!(
+            (ollama.kind, ollama.started_by.as_str()),
+            (Kind::Model, "systemd service ollama")
+        );
+        // Its worker's memory on the card counts as its own.
+        assert_eq!(
+            (ollama.uses.gpu_mib, ollama.now.as_str()),
+            (Some(870), "bge-m3-vault loaded")
+        );
+        let script = named(&items, "notes-rerank/serve.py");
+        assert_eq!(script.started_by, "your systemd service notes-rerank");
+        assert_eq!(
+            (script.uses.gpu_mib, script.now.as_str()),
+            (Some(1300), "holds memory on a graphics card")
+        );
+    }
+
+    #[test]
+    fn a_sandbox_names_the_agent_whose_server_made_it() {
+        let sandbox = |name: &str, config: serde_json::Value| {
+            instance(
+                serde_json::json!({"name": name, "status": "Running", "project": "ai-sandbox", "type": "container", "config": config}),
+            )
+        };
+        let mut facts = machine();
+        facts.instances = Ok(vec![
+            // Made by the server under the agent in pane 7.
+            sandbox(
+                "by-pane",
+                serde_json::json!({"user.acs.template": "debian-13", "user.acs.network": "none",
+                "user.acs.tern_pane": "7", "user.acs.started_by": "999:sh,20:omp"}),
+            ),
+            // No pane recorded (not in Tern): the harness above the server tells.
+            sandbox(
+                "by-parent",
+                serde_json::json!({"user.acs.template": "debian-13", "user.acs.started_by": "5:sh,30:omp,10:tern"}),
+            ),
+            // Its agent is gone, and process 20 is now something else's number.
+            sandbox(
+                "orphan",
+                serde_json::json!({"user.acs.template": "debian-13", "user.acs.started_by": "4444:claude,1:systemd"}),
+            ),
+            sandbox("by-hand", serde_json::json!({})),
+        ]);
+        facts.instances.as_mut().unwrap().push(instance(
+            serde_json::json!({"name": "win", "status": "Stopped", "project": "ai-sandbox", "type": "virtual-machine",
+                "config": {"user.acs.template": "windows-11", "user.acs.network": "internet"}}),
+        ));
+        let items = assemble(&facts);
+
+        let by_pane = named(&items, "by-pane");
+        assert_eq!(by_pane.started_by, "MCP: Test the sandbox tools");
+        assert_eq!(by_pane.owner.as_deref(), Some("process:20"));
+        assert_eq!(
+            (by_pane.isolation, by_pane.uses.network),
+            (Isolation::Container, Some(false))
+        );
+        assert_eq!(named(&items, "by-parent").owner.as_deref(), Some("process:30"));
+        assert_eq!(named(&items, "orphan").started_by, "a session of claude that has ended");
+        assert_eq!(
+            (
+                named(&items, "by-hand").started_by.as_str(),
+                named(&items, "by-hand").uses.network
+            ),
+            ("made by hand", None)
+        );
+        let vm = named(&items, "win");
+        assert_eq!(
+            (vm.isolation, vm.running, vm.started_by.as_str()),
+            (Isolation::Vm, false, "the sandbox server")
+        );
+        // Grouped by how far apart things are kept, and what runs comes before what does not.
+        let order: Vec<Isolation> = items.iter().map(|item| item.isolation).collect();
+        assert!(order.is_sorted());
+        assert_eq!(items.last().unwrap().name, "win");
+    }
+
+    #[test]
+    fn a_source_that_cannot_answer_leaves_only_its_own_part_empty() {
+        let mut facts = machine();
+        facts.panes = Err("could not run `tern`".to_owned());
+        facts.gpu = Err("no NVIDIA graphics card tool".to_owned());
+        facts.loaded = Err("Ollama does not answer".to_owned());
+        let items = assemble(&facts);
+        // Without Tern the agents have no titles, and without the card tool the script on
+        // the card is not known to be a runtime. Ollama is still known by its name.
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["omp in work", "omp in work", "Ollama"]);
+        assert_eq!(named(&items, "Ollama").now, "no model loaded");
+        assert_eq!(items[0].started_by, "a terminal");
+    }
+
+    #[test]
+    fn a_model_runtime_inside_a_container_is_shown_as_kept_apart() {
+        let mut facts = machine();
+        let container: Container = serde_json::from_value(
+            serde_json::json!({"ID": "abc123", "Names": "ollama", "Image": "ollama/ollama",
+            "State": "running", "Status": "Up 2 minutes", "Networks": "none"}),
+        )
+        .unwrap();
+        facts.procs = Procs::told(vec![(
+            80,
+            1,
+            "ollama",
+            false,
+            about("ollama serve", "/system.slice/docker-abc123.scope", None),
+        )]);
+        facts.containers = Ok(vec![container]);
+        let items = assemble(&facts);
+        let runtime = named(&items, "Ollama");
+        assert_eq!(
+            (runtime.isolation, runtime.started_by.as_str()),
+            (Isolation::Container, "Docker container ollama")
+        );
+        assert_eq!(runtime.uses.network, Some(false));
+        let machine = items.iter().find(|item| item.id == "docker:ollama").unwrap();
+        assert_eq!(
+            (machine.kind, machine.running, machine.started_by.as_str()),
+            (Kind::Machine, true, "docker run")
+        );
+    }
+}

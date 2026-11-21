@@ -459,7 +459,11 @@ impl Instance {
 
     /// The programs that were above the server when it made this sandbox, nearest first.
     pub fn started_by(&self) -> impl Iterator<Item = (u32, &str)> {
-        let entries = self.config.get(KEY_STARTED_BY).into_iter().flat_map(|list| list.split(','));
+        let entries = self
+            .config
+            .get(KEY_STARTED_BY)
+            .into_iter()
+            .flat_map(|list| list.split(','));
         entries.filter_map(|entry| {
             let (pid, name) = entry.split_once(':')?;
             Some((pid.parse().ok()?, name))
@@ -503,7 +507,9 @@ impl Origin {
         let mut ancestors = Vec::new();
         let mut pid = std::os::unix::process::parent_id();
         while pid > 1 && ancestors.len() < Self::DEPTH {
-            let Some((name, parent)) = name_and_parent(pid) else { break };
+            let Some((name, parent)) = name_and_parent(pid) else {
+                break;
+            };
             ancestors.push(format!("{pid}:{name}"));
             pid = parent;
         }
@@ -582,7 +588,10 @@ pub async fn launch(
         (KEY_NETWORK, if internet { "internet" } else { "none" }.to_owned()),
     ];
     let optional = [
-        (KEY_STARTED_BY, Some(origin.ancestors.as_str()).filter(|list| !list.is_empty())),
+        (
+            KEY_STARTED_BY,
+            Some(origin.ancestors.as_str()).filter(|list| !list.is_empty()),
+        ),
         (KEY_TERN_PANE, origin.tern_pane.as_deref()),
         (KEY_TASK, task),
     ];

@@ -19,9 +19,15 @@ iced = { version = "=0.14.0", default-features = false, features = [
     "web-colors",  # blend colours the way browsers do
     "crisp",       # snap shapes and text to whole pixels
     "thread-pool", # Iced's default runner for background work
+    "image-without-codecs", # pictures: a virtual machine's screen
 ] }
+# Incus hands a screen over as PNG; no other kind of picture is read.
+image = { version = "0.25", default-features = false, features = ["png"] }
 # Vulkan only, so no OpenGL driver is loaded at start.
 wgpu = { version = "27", default-features = false, features = ["std", "wgsl", "vulkan"] }
+# For one call each: ending the event feeds with the window, and reading two system numbers.
+libc = "0.2"
+serde.workspace = true
 serde_json.workspace = true
 # Only inside the watcher thread, to run the shared Incus code.
 tokio = { workspace = true, features = ["rt"] }

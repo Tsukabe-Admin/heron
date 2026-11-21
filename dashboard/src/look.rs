@@ -1,64 +1,177 @@
-//! The look: the ASCII style with the Nord palette, dark, as in ~/Projects/init-native.
-//!
-//! One typeface at one size. What matters more is said with weight and tone, not with size.
-//! Corners are square, surfaces are solid, and frames are one pixel wide. The frost colour is
-//! kept for one thing only: where an AI is working right now.
+//! The look: paper, ink and one accent. `LOOK.md` has the rules; this file is where they
+//! are kept, so that the rest of the window cannot break them by accident: every colour,
+//! size and typeface used anywhere is named here.
 
 use iced::{
-    Border, Color, Font, Theme, color,
+    Background, Border, Color, Element, Font, Length, Theme, color,
     font::{Family, Weight},
     widget::{
-        button, container, scrollable,
+        button, container, scrollable, space,
         text::{self, LineHeight, Text, Wrapping},
     },
 };
 
-pub const GROUND: Color = color!(0x0c0c0c);
-pub const PAPER: Color = color!(0x141414);
-pub const PAPER_LIT: Color = color!(0x1d1d1d);
-pub const FRAME: Color = color!(0x4a4a4a);
-pub const FRAME_LIT: Color = color!(0x8a8a8a);
-pub const INK: Color = color!(0xebebeb);
-pub const INK_2: Color = color!(0xb7b7b7);
-pub const INK_3: Color = color!(0x858585);
-pub const FROST: Color = color!(0x90c8d8);
-pub const GOOD: Color = color!(0x75d78d);
-pub const WARN: Color = color!(0xeeb154);
-pub const BAD: Color = color!(0xfda297);
+/// The ground everything lies on.
+pub const PAPER: Color = color!(0xeeefec);
+/// The one other surface: the open view, and the thing on the wall it belongs to.
+pub const SHEET: Color = color!(0xe2e4df);
+/// Names, and whatever is read first.
+pub const INK: Color = color!(0x1f2421);
+/// Facts.
+pub const INK_SOFT: Color = color!(0x434b46);
+/// What matters least: things that are not running, explanations. Only on `PAPER`: on
+/// `SHEET` thin letters in it fall under a contrast of 4.5 to 1.
+pub const INK_FAINT: Color = color!(0x515853);
+/// Something is at work right now. Nothing else is in this colour.
+pub const ACCENT: Color = color!(0x23603f);
 
-pub const MONO: Font = Font {
+/// The three sizes, far enough apart to be told from one another at a glance.
+pub const SMALL: f32 = 12.0;
+pub const BODY: f32 = 17.0;
+pub const LARGE: f32 = 24.0;
+
+const SANS: &str = "Zen Kaku Gothic New";
+const MONO: Font = Font {
     family: Family::Name("JetBrains Mono"),
-    weight: Weight::Normal,
     ..Font::DEFAULT
 };
-pub const MONO_STRONG: Font = Font {
-    family: Family::Name("JetBrains Mono"),
-    weight: Weight::Semibold,
+
+fn sans(weight: Weight) -> Font {
+    Font {
+        family: Family::Name(SANS),
+        weight,
+        ..Font::DEFAULT
+    }
+}
+
+/// The typeface the window falls back on for anything not styled here.
+pub const DEFAULT_FONT: Font = Font {
+    family: Family::Name(SANS),
     ..Font::DEFAULT
 };
 
-pub const SIZE: f32 = 13.0;
-pub const LINE: f32 = 18.0;
-/// How wide one character is: JetBrains Mono advances 0.6 of its size.
-pub const CHAR: f32 = SIZE * 0.6;
-pub const GAP: f32 = 12.0;
-
-/// One line of text that is cut off, never wrapped: every row of the wall is one line tall.
-pub fn line<'a>(words: impl text::IntoFragment<'a>, tone: Color) -> Text<'a> {
+fn words<'a>(words: impl text::IntoFragment<'a>, size: f32, line: f32, font: Font) -> Text<'a> {
     iced::widget::text(words)
-        .size(SIZE)
-        .line_height(LineHeight::Absolute(LINE.into()))
-        .color(tone)
+        .size(size)
+        .line_height(LineHeight::Absolute(line.into()))
+        .font(font)
         .wrapping(Wrapping::None)
 }
 
-pub fn strong<'a>(words: impl text::IntoFragment<'a>, tone: Color) -> Text<'a> {
-    line(words, tone).font(MONO_STRONG)
+/// A fact about something, in the small size.
+pub fn fact<'a>(text: impl text::IntoFragment<'a>, tone: Color) -> Text<'a> {
+    linked(text).color(tone)
 }
 
-/// Text that may run over several lines, for the side panel.
-pub fn wrapped<'a>(words: impl text::IntoFragment<'a>, tone: Color) -> Text<'a> {
-    line(words, tone).wrapping(Wrapping::WordOrGlyph)
+/// Words that can be clicked. They take their colour from `link`, which changes it under
+/// the pointer.
+pub fn linked<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
+    words(text, SMALL, 17.0, sans(Weight::Normal))
+}
+
+/// What something is called.
+pub fn name<'a>(text: impl text::IntoFragment<'a>, tone: Color) -> Text<'a> {
+    words(text, BODY, 24.0, sans(Weight::Medium)).color(tone)
+}
+
+/// The one name a part of the window is about.
+pub fn title<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
+    words(text, LARGE, 31.0, sans(Weight::Medium)).color(INK)
+}
+
+/// Something that is typed into a shell: a command, a path, a line a program printed.
+pub fn typed<'a>(text: impl text::IntoFragment<'a>, tone: Color) -> Text<'a> {
+    words(text, SMALL, 17.0, MONO).color(tone)
+}
+
+/// A filled circle for what runs, in the accent while it is at work; a ring for what does not.
+pub fn dot<'a, Message: 'a>(running: bool, at_work: bool) -> Element<'a, Message> {
+    let (fill, edge) = match (running, at_work) {
+        (true, true) => (Some(ACCENT), ACCENT),
+        (true, false) => (Some(INK_SOFT), INK_SOFT),
+        (false, _) => (None, INK_FAINT),
+    };
+    container(space())
+        .width(Length::Fixed(8.0))
+        .height(Length::Fixed(8.0))
+        .style(move |_: &Theme| container::Style {
+            background: fill.map(Background::Color),
+            border: Border {
+                color: edge,
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+pub fn sheet(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(SHEET.into()),
+        ..Default::default()
+    }
+}
+
+/// Something on the wall that can be opened. It lies on the sheet's tone while its view is
+/// open. Under the pointer nothing changes but the pointer itself: a tone there would put
+/// the faint ink on the sheet, where it cannot be read well enough.
+pub fn thing(open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, _| button::Style {
+        background: open.then(|| SHEET.into()),
+        text_color: INK,
+        ..Default::default()
+    }
+}
+
+/// Words that can be clicked: they get stronger under the pointer, and nothing else changes.
+pub fn link(_: &Theme, status: button::Status) -> button::Style {
+    let lit = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: None,
+        text_color: if lit { INK } else { INK_SOFT },
+        ..Default::default()
+    }
+}
+
+/// An entry on the sheet that can be clicked: under the pointer it lies on the paper's tone.
+pub fn entry(_: &Theme, status: button::Status) -> button::Style {
+    let lit = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: lit.then(|| PAPER.into()),
+        text_color: INK,
+        ..Default::default()
+    }
+}
+
+/// Width a list gives up to its scroll bar: the bar itself and the gap beside it.
+pub const SCROLLBAR_ROOM: f32 = 3.0 + 9.0;
+
+/// A thin bar beside the list, not on top of it.
+pub fn scrollbar() -> scrollable::Direction {
+    scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(3).scroller_width(3).spacing(9))
+}
+
+pub fn scroll(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let mut style = scrollable::default(theme, status);
+    style.container = container::Style::default();
+    for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
+        rail.background = None;
+        rail.border = Border::default();
+        rail.scroller.background = INK_FAINT.scale_alpha(0.5).into();
+        rail.scroller.border = Border::default();
+    }
+    style
+}
+
+/// How many characters of the proportional typeface fit in `width` at `size`, about.
+pub fn fits(width: f32, size: f32) -> usize {
+    (width / (size * 0.54)) as usize
+}
+
+/// How many characters of the mono typeface fit in `width` at the small size.
+pub fn fits_typed(width: f32) -> usize {
+    (width / (SMALL * 0.6)) as usize
 }
 
 /// `text` cut to `max` characters, ending in `…` when something was left out.
@@ -69,115 +182,30 @@ pub fn cut(text: &str, max: usize) -> String {
     }
 }
 
-pub const METER_CELLS: usize = 10;
-
-/// The two halves of a `[=====>....]` meter: what is used and what is free.
-pub fn meter(filled: usize) -> (String, String) {
-    let filled = filled.min(METER_CELLS);
-    let used = match filled {
-        0 => String::new(),
-        METER_CELLS => "=".repeat(METER_CELLS),
-        some => format!("{}>", "=".repeat(some - 1)),
-    };
-    (used, ".".repeat(METER_CELLS - filled))
-}
-
-/// How many meter cells `used` out of `limit` fills. Anything in use shows at least one cell.
-pub fn cells(used: u64, limit: u64) -> usize {
-    if used == 0 || limit == 0 {
-        return 0;
-    }
-    ((used * METER_CELLS as u64).div_ceil(limit) as usize).clamp(1, METER_CELLS)
-}
-
-/// How many meter cells `used` out of `limit` comes closest to. For CPU load, where a sandbox
-/// at rest should read as empty.
-pub fn nearest_cells(used: u64, limit: u64) -> usize {
-    if limit == 0 {
-        return 0;
-    }
-    (((used * METER_CELLS as u64 + limit / 2) / limit) as usize).min(METER_CELLS)
-}
-
-fn square(colour: Color) -> Border {
-    Border {
-        color: colour,
-        width: 1.0,
-        radius: 0.0.into(),
+/// An amount of memory, in the unit a person would say it in.
+pub fn memory(mib: u64) -> String {
+    match mib {
+        0..1000 => format!("{mib} MB"),
+        _ => format!("{:.1} GB", mib as f64 / 1024.0),
     }
 }
 
-pub fn framed(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(PAPER.into()),
-        border: square(FRAME),
-        ..Default::default()
+/// How long, in steps coarse enough that the window need not redraw every second.
+pub fn span(seconds: u64) -> String {
+    match seconds {
+        0..60 => "under a minute".to_owned(),
+        60..3600 => format!("{} min", seconds / 60),
+        3600..86_400 => format!("{} h", seconds / 3600),
+        _ => format!("{} d", seconds / 86_400),
     }
 }
 
-pub fn rule(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(FRAME.into()),
-        ..Default::default()
+/// The home folder is written `~`, as a shell shows it, wherever it stands in `text`.
+pub fn short_path(text: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if home.len() > 1 => text.replace(&home, "~"),
+        _ => text.to_owned(),
     }
-}
-
-/// A sandbox tile. `working`: an AI is running something in it right now.
-pub fn tile(working: bool, chosen: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        let frame = match (working, chosen || hovered) {
-            (true, _) => FROST,
-            (false, true) => FRAME_LIT,
-            (false, false) => FRAME,
-        };
-        button::Style {
-            background: Some(if hovered || chosen { PAPER_LIT } else { PAPER }.into()),
-            text_color: INK,
-            border: square(frame),
-            ..Default::default()
-        }
-    }
-}
-
-/// An entry of the history that can be clicked: it lights up under the pointer.
-pub fn entry(_: &Theme, status: button::Status) -> button::Style {
-    let lit = matches!(status, button::Status::Hovered | button::Status::Pressed);
-    button::Style {
-        background: lit.then(|| PAPER_LIT.into()),
-        text_color: INK,
-        ..Default::default()
-    }
-}
-
-/// A `[ label ]` button.
-pub fn bracket(_: &Theme, status: button::Status) -> button::Style {
-    let lit = matches!(status, button::Status::Hovered | button::Status::Pressed);
-    button::Style {
-        background: None,
-        text_color: if lit { INK } else { INK_2 },
-        ..Default::default()
-    }
-}
-
-/// Width a list gives up to its scroll bar: the bar itself and the gap beside it.
-pub const SCROLLBAR_ROOM: f32 = 4.0 + 8.0;
-
-/// A thin bar beside the list, not on top of it.
-pub fn scrollbar() -> scrollable::Direction {
-    scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4).spacing(8))
-}
-
-pub fn scroll(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
-    let mut style = scrollable::default(theme, status);
-    style.container = container::Style::default();
-    for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
-        rail.background = None;
-        rail.border = Border::default();
-        rail.scroller.background = FRAME.into();
-        rail.scroller.border = Border::default();
-    }
-    style
 }
 
 #[cfg(test)]
@@ -185,29 +213,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_meter_is_always_ten_cells_and_points_at_where_it_ends() {
-        assert_eq!(meter(0), (String::new(), "..........".to_owned()));
-        assert_eq!(meter(1), (">".to_owned(), ".........".to_owned()));
-        assert_eq!(meter(4), ("===>".to_owned(), "......".to_owned()));
-        assert_eq!(meter(10), ("==========".to_owned(), String::new()));
-        assert_eq!(meter(99), meter(10));
-    }
-
-    #[test]
-    fn a_little_use_still_shows_and_full_means_full() {
-        assert_eq!(cells(0, 8), 0);
-        assert_eq!(cells(1, 120), 1);
-        assert_eq!(cells(4, 8), 5);
-        assert_eq!(cells(8, 8), 10);
-        assert_eq!(cells(9, 8), 10);
-        assert_eq!(cells(3, 0), 0);
-    }
-
-    #[test]
     fn long_text_is_cut_to_fit_and_marked() {
         assert_eq!(cut("make", 10), "make");
         assert_eq!(cut("exactly 10", 10), "exactly 10");
         assert_eq!(cut("cargo build --release", 10), "cargo bui…");
         assert_eq!(cut("héllo wörld", 6), "héllo…");
+    }
+
+    #[test]
+    fn amounts_and_spans_are_said_the_way_a_person_would() {
+        assert_eq!(memory(78), "78 MB");
+        assert_eq!(memory(1300), "1.3 GB");
+        assert_eq!(memory(11264), "11.0 GB");
+        assert_eq!(span(59), "under a minute");
+        assert_eq!(span(60 * 59 + 59), "59 min");
+        assert_eq!(span(2 * 3600 + 5), "2 h");
+        assert_eq!(span(3 * 86_400), "3 d");
+    }
+
+    /// Rule 4 of LOOK.md, for the colours as they are asked for. `measure-look.py` checks
+    /// them again as they are drawn.
+    #[test]
+    fn every_ink_can_be_read_on_the_paper_it_is_used_on() {
+        fn luminance(colour: Color) -> f32 {
+            let linear = |c: f32| {
+                if c <= 0.03928 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(colour.r) + 0.7152 * linear(colour.g) + 0.0722 * linear(colour.b)
+        }
+        let contrast = |ink, paper| (luminance(paper) + 0.05) / (luminance(ink) + 0.05);
+        for (ink, paper) in [
+            (INK, PAPER),
+            (INK_SOFT, PAPER),
+            (INK_FAINT, PAPER),
+            (ACCENT, PAPER),
+            (INK, SHEET),
+            (INK_SOFT, SHEET),
+            (ACCENT, SHEET),
+        ] {
+            assert!(
+                contrast(ink, paper) >= 5.5,
+                "{ink:?} on {paper:?} is {}",
+                contrast(ink, paper)
+            );
+        }
     }
 }

@@ -14,8 +14,6 @@ const NEVER_ANSWERED: Duration = Duration::from_secs(3600 + 300);
 pub struct Action {
     call_id: String,
     pub at: SystemTime,
-    /// Name and version of the program that asked, as it introduced itself.
-    pub client: Option<String>,
     tool: String,
     /// The sandbox it was about. Unknown for a new sandbox until the result names it.
     pub env_id: Option<String>,
@@ -105,7 +103,6 @@ impl History {
             match event {
                 Event::Call {
                     call_id,
-                    client,
                     tool,
                     arguments,
                     ..
@@ -115,7 +112,6 @@ impl History {
                     self.items.push(Item::Action(Action {
                         call_id,
                         at: time,
-                        client,
                         tool,
                         env_id,
                         what,
