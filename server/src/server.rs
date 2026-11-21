@@ -66,7 +66,7 @@ struct Exec {
     env_id: String,
     /// Shell command line, run by the template's shell.
     command: String,
-    /// Absolute directory to run in. Defaults to /root.
+    /// Absolute directory to run in. Defaults to /root on Linux and C:\Windows\System32 on Windows.
     cwd: Option<String>,
     /// Seconds before the command is killed. Default 120, maximum 3600.
     timeout_secs: Option<u32>,
@@ -77,7 +77,7 @@ struct Exec {
 #[schemars(crate = "rmcp::schemars")]
 struct ReadFile {
     env_id: String,
-    /// Absolute path inside the sandbox.
+    /// Absolute path inside the sandbox, like /root/notes.txt or C:\notes.txt.
     path: String,
 }
 
@@ -86,7 +86,7 @@ struct ReadFile {
 #[schemars(crate = "rmcp::schemars")]
 struct WriteFile {
     env_id: String,
-    /// Absolute path inside the sandbox.
+    /// Absolute path inside the sandbox, like /root/notes.txt or C:\notes.txt.
     path: String,
     /// The complete new text of the file, at most 1 MiB.
     content: String,
@@ -109,7 +109,10 @@ struct EnvRef {
 }
 
 fn check_path(path: &str) -> Result<()> {
-    ensure!(path.starts_with('/'), "path must be absolute, e.g. /root/notes.txt");
+    ensure!(
+        incus::is_absolute(path),
+        "path must be absolute, like /root/notes.txt or C:\\notes.txt"
+    );
     ensure!(path.len() <= 4096 && !path.contains('\0'), "path is not valid");
     Ok(())
 }
@@ -550,7 +553,7 @@ async fn read(env_id: &str, path: &str) -> Result<String> {
 
 async fn write(env_id: &str, path: &str, content: &str) -> Result<String> {
     check_path(path)?;
-    ensure!(!path.ends_with('/'), "path must name a file, not a directory");
+    ensure!(!path.ends_with(['/', '\\']), "path must name a file, not a directory");
     ensure!(
         content.len() <= MAX_WRITE_BYTES,
         "content is larger than 1 MiB; write it in parts with exec"

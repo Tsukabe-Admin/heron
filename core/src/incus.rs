@@ -21,6 +21,7 @@ use crate::config::{Budget, Kind, Template};
 
 pub const PROJECT: &str = "ai-sandbox";
 const INTERNET_PROFILE: &str = "internet";
+const AGENT_DISC_PROFILE: &str = "agent-disc";
 
 const KEY_TEMPLATE: &str = "user.acs.template";
 const KEY_EXPIRES_AT: &str = "user.acs.expires_at";
@@ -28,7 +29,8 @@ const KEY_NETWORK: &str = "user.acs.network";
 const KEY_TASK: &str = "user.acs.task";
 
 /// Profiles are rewritten from these on every spawn, so this file is their single source.
-/// A sandbox gets `default` only (no network card at all) unless internet was requested.
+/// A sandbox gets `default` only (no network card at all) unless internet was requested,
+/// and `agent-disc` when its template says the guest takes the Incus agent from a disc.
 const DEFAULT_PROFILE_YAML: &str = "\
 description: Managed by ai-container-shell. Root disk only, no network.
 devices:
@@ -46,6 +48,18 @@ devices:
     type: nic
     security.port_isolation: \"true\"
 ";
+const AGENT_DISC_PROFILE_YAML: &str = "\
+description: Managed by ai-container-shell. The disc a Windows guest loads the Incus agent from at every start.
+devices:
+  agent:
+    source: agent:config
+    type: disk
+";
+const PROFILES: [(&str, &str); 3] = [
+    ("default", DEFAULT_PROFILE_YAML),
+    (INTERNET_PROFILE, INTERNET_PROFILE_YAML),
+    (AGENT_DISC_PROFILE, AGENT_DISC_PROFILE_YAML),
+];
 
 const SHORT: Duration = Duration::from_secs(60);
 /// The first launch of a template downloads its image.
@@ -275,19 +289,17 @@ pub async fn ensure_project(budget: &Budget) -> Result<()> {
     let mut args = vec!["project", "set", PROJECT];
     args.extend(limits.iter().map(String::as_str));
     admin(&args, None, SHORT, "could not apply the budget to the Incus project").await?;
-    if !names("profile").await?.iter().any(|name| name == INTERNET_PROFILE) {
-        admin(
-            &["profile", "create", INTERNET_PROFILE],
-            None,
-            SHORT,
-            "could not create the internet profile",
-        )
-        .await?;
-    }
-    for (profile, yaml) in [
-        ("default", DEFAULT_PROFILE_YAML),
-        (INTERNET_PROFILE, INTERNET_PROFILE_YAML),
-    ] {
+    let existing = names("profile").await?;
+    for (profile, yaml) in PROFILES {
+        if !existing.iter().any(|name| name == profile) {
+            admin(
+                &["profile", "create", profile],
+                None,
+                SHORT,
+                "could not create a profile",
+            )
+            .await?;
+        }
         admin(
             &["profile", "edit", profile],
             Some(yaml.as_bytes()),
@@ -472,6 +484,9 @@ pub async fn launch(
     if template.kind == Kind::Vm {
         args.push("--vm".into());
     }
+    if template.agent_disc {
+        args.extend(["--profile".into(), AGENT_DISC_PROFILE.into()]);
+    }
     if internet {
         args.extend(["--profile".into(), INTERNET_PROFILE.into()]);
     }
@@ -490,6 +505,9 @@ pub async fn launch(
         args.extend(["--config".into(), format!("{key}={value}")]);
     }
     args.extend(["--device".into(), format!("root,size={}GiB", template.disk_gib)]);
+    if let Some(bus) = &template.root_bus {
+        args.extend(["--device".into(), format!("root,io.bus={bus}")]);
+    }
     admin(&args, None, LAUNCH, "could not start the sandbox").await?;
     Ok(())
 }
@@ -529,21 +547,43 @@ pub async fn exec(id: &str, argv: &[String], cwd: Option<&str>, deadline: Durati
     run(&args, None, deadline, EXEC).await
 }
 
+/// Whether `path` is absolute for a Linux guest (`/root/notes`) or a Windows one (`C:\notes`).
+pub fn is_absolute(path: &str) -> bool {
+    path.starts_with('/') || is_drive_path(path)
+}
+
+fn is_drive_path(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+/// `<sandbox>/<path>`, the way `incus file` names a file. A Windows guest serves its drive
+/// C: as `/`, so `C:\notes\a.txt` is `<sandbox>/notes/a.txt`. Other drives are refused:
+/// Incus cannot create folders on them.
+fn file_target(id: &str, path: &str) -> Result<String> {
+    check_env_id(id)?;
+    ensure!(
+        is_absolute(path),
+        "path must be absolute, like /root/notes.txt or C:\\notes.txt"
+    );
+    if !is_drive_path(path) {
+        return Ok(format!("{id}{path}"));
+    }
+    ensure!(
+        path.starts_with(['C', 'c']),
+        "only drive C: of a Windows sandbox can be read and written"
+    );
+    Ok(format!("{id}{}", path[2..].replace('\\', "/")))
+}
+
 /// Up to `max_bytes` of a file as text, and whether the file was longer than that.
 pub async fn file_pull(id: &str, path: &str, max_bytes: usize) -> Result<(String, bool)> {
-    check_env_id(id)?;
+    let target = file_target(id, path)?;
     let limits = Limits {
         head: max_bytes,
         tail: 0,
         stop_when_full: true,
     };
-    let out = run(
-        &["file", "pull", "--quiet", &format!("{id}{path}"), "-"],
-        None,
-        SHORT,
-        limits,
-    )
-    .await?;
+    let out = run(&["file", "pull", "--quiet", &target, "-"], None, SHORT, limits).await?;
     let truncated = out.stdout.omitted() > 0;
     // Cutting a long file short kills the client, so its exit code only counts for whole files.
     if !truncated && (out.code != Some(0) || out.deadline_hit) {
@@ -553,8 +593,8 @@ pub async fn file_pull(id: &str, path: &str, max_bytes: usize) -> Result<(String
 }
 
 pub async fn file_push(id: &str, path: &str, content: &[u8]) -> Result<()> {
-    check_env_id(id)?;
-    let args = ["file", "push", "--quiet", "--create-dirs", "-", &format!("{id}{path}")];
+    let target = file_target(id, path)?;
+    let args = ["file", "push", "--quiet", "--create-dirs", "-", &target];
     admin(&args, Some(content), SHORT, "could not write the file").await?;
     Ok(())
 }
@@ -623,5 +663,17 @@ mod tests {
             "abcd\n[... 18 bytes omitted ...]\nwxyz"
         );
         assert_eq!(capped(4, 0, &["abcdef", "gh"]), "abcd\n[... 4 bytes omitted ...]\n");
+    }
+
+    #[test]
+    fn a_file_is_named_the_way_incus_reaches_it() {
+        let target = |path| file_target("win-1", path).map_err(|error| error.to_string());
+        assert_eq!(target("/root/a b.txt").unwrap(), "win-1/root/a b.txt");
+        assert_eq!(target(r"C:\work\deep\a.txt").unwrap(), "win-1/work/deep/a.txt");
+        assert_eq!(target("c:/work/a.txt").unwrap(), "win-1/work/a.txt");
+        // A backslash is an ordinary character in a Linux file name.
+        assert_eq!(target(r"/tmp/odd\name").unwrap(), r"win-1/tmp/odd\name");
+        assert!(target(r"D:\data\a.txt").unwrap_err().contains("only drive C:"));
+        assert!(target(r"work\a.txt").unwrap_err().contains("must be absolute"));
     }
 }

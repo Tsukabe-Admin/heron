@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde::Deserialize;
 
 /// Longest template name: leaves room for the `-xxxxxx` suffix inside Incus's 63-character
@@ -37,19 +38,41 @@ impl Kind {
     }
 }
 
+/// How the text of a command reaches the shell.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommandAs {
+    /// As the last argument, unchanged.
+    #[default]
+    Plain,
+    /// As base64 of UTF-16 text, the form PowerShell's `-EncodedCommand` takes. Quotes and
+    /// line breaks arrive untouched, which they do not on a Windows command line.
+    PowershellBase64,
+}
+
+/// Disk controllers a sandbox's own disk can sit on.
+const ROOT_BUSES: [&str; 3] = ["nvme", "virtio-blk", "virtio-scsi"];
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Template {
     pub description: String,
     pub kind: Kind,
     pub image: String,
+    /// The command line that runs one command with a time limit: `{secs}` becomes the limit
+    /// and the command is added as the last argument.
     pub shell: Vec<String>,
     #[serde(default)]
-    pub timeout: Vec<String>,
+    pub command_as: CommandAs,
     /// Shell command that succeeds once the system has finished starting.
     pub ready: String,
     /// Shell command run in a running sandbox right before a snapshot is taken.
     pub before_snapshot: Option<String>,
+    /// The guest gets the Incus agent from a disc that Incus attaches (Windows).
+    #[serde(default)]
+    pub agent_disc: bool,
+    /// Controller for the sandbox's disk, when the guest cannot start from Incus's default.
+    pub root_bus: Option<String>,
     pub cpus: u32,
     pub memory_mib: u32,
     pub disk_gib: u32,
@@ -63,9 +86,14 @@ impl Template {
     /// The full command line that runs `command` in this template's shell with a time limit.
     pub fn command_line(&self, command: String, timeout_secs: u32) -> Vec<String> {
         let secs = timeout_secs.to_string();
-        let mut argv: Vec<String> = self.timeout.iter().map(|arg| arg.replace("{secs}", &secs)).collect();
-        argv.extend(self.shell.iter().cloned());
-        argv.push(command);
+        let mut argv: Vec<String> = self.shell.iter().map(|arg| arg.replace("{secs}", &secs)).collect();
+        argv.push(match self.command_as {
+            CommandAs::Plain => command,
+            CommandAs::PowershellBase64 => {
+                let utf16: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                BASE64.encode(utf16)
+            }
+        });
         argv
     }
 }
@@ -93,8 +121,18 @@ impl Config {
                  and be at most {MAX_NAME_LEN} characters"
             );
             ensure!(
-                !template.shell.is_empty() && !template.ready.trim().is_empty(),
-                "template {name}: shell and ready must not be empty"
+                !template.ready.trim().is_empty(),
+                "template {name}: ready must not be empty"
+            );
+            // Stopping the Incus client does not stop a command in the guest, so the limit has to
+            // be part of what runs there.
+            ensure!(
+                template.shell.iter().any(|arg| arg.contains("{secs}")),
+                "template {name}: shell must enforce the time limit; put {{secs}} where the limit goes"
+            );
+            ensure!(
+                template.root_bus.as_deref().is_none_or(|bus| ROOT_BUSES.contains(&bus)),
+                "template {name}: root_bus must be one of {ROOT_BUSES:?}"
             );
             ensure!(
                 template.cpus > 0 && template.memory_mib > 0 && template.disk_gib > 0,
@@ -125,5 +163,36 @@ impl Config {
 
     pub fn template_names(&self) -> String {
         self.templates.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn template(name: &str) -> Template {
+        let mut config = Config::load().expect("config.toml is valid");
+        config
+            .templates
+            .remove(name)
+            .unwrap_or_else(|| panic!("config.toml has no template {name}"))
+    }
+
+    #[test]
+    fn the_time_limit_goes_where_the_template_says() {
+        let argv = template("debian-13").command_line("make test".to_owned(), 90);
+        assert_eq!(argv, ["timeout", "--kill-after=5", "90", "bash", "-lc", "make test"]);
+    }
+
+    #[test]
+    fn a_powershell_command_is_encoded_the_way_powershell_decodes_it() {
+        let mut windows = template("debian-13");
+        windows.command_as = CommandAs::PowershellBase64;
+        let argv = windows.command_line("Write-Output \"hé\"\n$x = 1".to_owned(), 5);
+        // From: printf 'Write-Output "hé"\n$x = 1' | iconv -t UTF-16LE | base64
+        assert_eq!(
+            argv.last().unwrap(),
+            "VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAiAGgA6QAiAAoAJAB4ACAAPQAgADEA"
+        );
     }
 }
