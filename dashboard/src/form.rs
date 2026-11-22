@@ -21,8 +21,6 @@ use crate::look::{self, ON_VIEW, ON_VIEW_SOFT};
 const GAP: f32 = 16.0;
 /// Space inside one field: between its label, its answers and what is wrong with it.
 const NEAR: f32 = 6.0;
-/// Room around the words inside a field.
-const PAD: f32 = 6.0;
 /// How far the items of a list stand in.
 const INDENT: f32 = 12.0;
 /// Space between the cells of a table row.
@@ -1188,7 +1186,7 @@ fn question<'a>(at: usize, field: &'a Field, given: &'a Given, problem: Option<&
                 pick_list(entries, chosen, move |entry: Entry<'a>| Change::Pick(at, entry.place))
                     .placeholder("Pick one")
                     .width(Fill)
-                    .padding(PAD)
+                    .padding(look::FIELD_PAD)
                     .text_size(look::SMALL)
                     .font(look::DEFAULT_FONT)
                     .style(look::list)
@@ -1236,7 +1234,7 @@ fn question<'a>(at: usize, field: &'a Field, given: &'a Given, problem: Option<&
                         .on_input(move |text| Change::Other(at, text))
                         .font(look::DEFAULT_FONT)
                         .size(look::SMALL)
-                        .padding(PAD)
+                        .padding(look::FIELD_PAD)
                         .width(Fill)
                         .style(look::field),
                 );
@@ -1254,7 +1252,7 @@ fn question<'a>(at: usize, field: &'a Field, given: &'a Given, problem: Option<&
                     .secure(input == "password")
                     .font(look::DEFAULT_FONT)
                     .size(look::SMALL)
-                    .padding(PAD)
+                    .padding(look::FIELD_PAD)
                     .width(Fill)
                     .style(look::field),
             );
@@ -1266,7 +1264,7 @@ fn question<'a>(at: usize, field: &'a Field, given: &'a Given, problem: Option<&
                     .on_action(move |action| Change::Area(at, action))
                     .font(look::DEFAULT_FONT)
                     .size(look::SMALL)
-                    .padding(PAD)
+                    .padding(look::FIELD_PAD)
                     .height(AREA_HEIGHT)
                     .wrapping(Wrapping::WordOrGlyph)
                     .style(look::area),

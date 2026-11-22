@@ -1,7 +1,8 @@
-//! The window: a wall of squares, each one thing that runs AI or is run by one, in three
+//! The window: a wall of cards, each one thing that runs AI or is run by one, in three
 //! columns by how far a thing is kept apart from the rest of the PC; above them, the agents
 //! that wait on an answer to a question; and beside the wall the view of whatever was clicked.
-//! A square's colour says what the thing is doing (`look::Square`).
+//! A card's colour says what the thing is doing (`look::Square`); the key at the foot of the
+//! wall says which colour says what.
 //!
 //! A click on the wall only opens or closes a view. What changes something on the PC is
 //! done from a view, on purpose: answering an agent, giving an agent a task or telling it
@@ -18,7 +19,7 @@ use std::{
 
 use heron_core::config::{Budget, Config};
 use iced::{
-    Center, Color, Element, Fill, Length, Padding, Size, Subscription, Task,
+    Center, Color, Element, Fill, Padding, Size, Subscription, Task,
     futures::channel::{mpsc, oneshot},
     widget::{
         Column, Row, button, column, container, image, responsive, row, scrollable, space, text::Wrapping, text_editor,
@@ -31,7 +32,7 @@ use crate::{
     end,
     form::{self, Answers, Form},
     history::{Action, History, Item as Happening, Verdict},
-    look::{self, INK, INK_FAINT, ON_VIEW, ON_VIEW_SOFT, PAPER, Square, cut, fact, name, title, typed},
+    look::{self, FIELD_PAD, INK, INK_SOFT, ON_VIEW, ON_VIEW_SOFT, Press, Square, cut, fact, name, title, typed},
     lookout::{self, Update},
     model::{Ask, Detail, Ending, Isolation, Item, Kind, Prompt, Sight},
     sources::workers,
@@ -39,16 +40,26 @@ use crate::{
     worker::Order,
 };
 
-/// Room around the words of a square.
-const PAD: f32 = 12.0;
-/// From the left edge of a square's words to its name: its dash sits in this.
+/// Paper left bare around the wall.
+const MARGIN: f32 = 20.0;
+/// Paper between two columns of the wall, and between two cards in a column.
+const GUTTER: f32 = 12.0;
+const GAP: f32 = 10.0;
+/// Room around the words of a card.
+const PAD: f32 = 14.0;
+/// From the left edge of a card's words to its name: its dash sits in this.
 const INDENT: f32 = 18.0;
-/// How tall the squares of the agents that ask are, and the heading beside them: three lines.
-const ASKING_HEIGHT: f32 = 84.0;
+/// How large the app's picture is at the top of the wall.
+const ICON: f32 = 32.0;
 const VIEW_WIDTH: f32 = 420.0;
-const VIEW_PAD: f32 = 36.0;
-/// Room between two words that can be clicked.
-const BETWEEN: f32 = 24.0;
+/// Paper around the view, and room around its words.
+const VIEW_GAP: f32 = 12.0;
+const VIEW_PAD: f32 = 28.0;
+/// How far the view's words stay from its edge while they scroll, clear of its round corners.
+const VIEW_EDGE: f32 = 6.0;
+/// Room between two buttons, and to the left and right of a button's words.
+const BETWEEN: f32 = 10.0;
+const BUTTON_PAD: f32 = 14.0;
 /// In a window narrower than this, an open view takes the place of the wall.
 const WIDE: f32 = 1150.0;
 /// The time a sandbox has left is counted in seconds only for the last two minutes.
@@ -57,16 +68,23 @@ const LAST_STRETCH: u64 = 120;
 const SHOWN: usize = 24;
 /// How many folders the view for a new task offers to pick from.
 const FOLDERS: usize = 6;
-/// The two ways out of the wall, in its foot, and the names of the views they open.
+/// The two ways out of the wall, at its top, and the names of the views they open.
 const NEW_TASK: &str = "Give an agent a task";
 const LOG: &str = "What agents did in sandboxes";
 
-/// The three ways of being kept apart, least first: the heading of each column. The
-/// headings are short because their lettering is wide.
+/// The three ways of being kept apart, least first: the heading of each column.
 const DEPTHS: [(Isolation, &str, &str); 3] = [
-    (Isolation::Process, "This PC", "sees your files and your network"),
-    (Isolation::Container, "Container", "its own files, this PC's kernel"),
-    (Isolation::Vm, "Virtual PC", "its own kernel, a whole computer"),
+    (Isolation::Process, "On this PC", "sees your files and your network"),
+    (
+        Isolation::Container,
+        "In a container",
+        "its own files, this PC's kernel",
+    ),
+    (
+        Isolation::Vm,
+        "In a virtual machine",
+        "its own kernel, a whole computer",
+    ),
 ];
 
 /// What the view beside the wall shows.
@@ -139,6 +157,8 @@ pub struct App {
     /// What the open view's own sources said last.
     seen: HashMap<Want, Seen>,
     screen: Option<image::Handle>,
+    /// The app's own picture, at the top of the wall.
+    icon: image::Handle,
     now: SystemTime,
     /// Every open question that is a form, read once, by its key; with the answer so far
     /// when the window can give one.
@@ -170,7 +190,7 @@ struct Draft {
     sending: bool,
 }
 
-/// What a thing is doing, in words for its tile.
+/// What a thing is doing, in words for its card.
 struct Doing {
     words: String,
     /// Work is going on in it right now: the one case that gets the accent.
@@ -192,6 +212,7 @@ impl App {
             open,
             seen: HashMap::new(),
             screen: None,
+            icon: image::Handle::from_bytes(include_bytes!("../assets/heron-icon-64.png").as_slice()),
             now: SystemTime::now(),
             forms: HashMap::new(),
             writings: HashMap::new(),
@@ -576,46 +597,125 @@ impl App {
     }
 
     fn page(&self, size: Size) -> Element<'_, Message> {
-        let wall = |width| column![container(self.wall(width)).height(Fill), self.foot(width)];
+        let wall = |width| column![self.head(width), container(self.wall(width)).height(Fill), key()];
         match &self.open {
             None => wall(size.width).into(),
-            // The view runs the whole height of the window, beside the wall and its foot.
-            Some(open) if size.width >= WIDE => {
-                row![wall(size.width - VIEW_WIDTH).width(Fill), self.side(open, VIEW_WIDTH)].into()
-            }
-            Some(open) => self.side(open, size.width),
+            // The view stands beside the wall, as tall as the window.
+            Some(open) if size.width >= WIDE => row![
+                wall(size.width - VIEW_WIDTH).width(Fill),
+                self.side(open, VIEW_WIDTH, true)
+            ]
+            .into(),
+            Some(open) => self.side(open, size.width, false),
         }
     }
 
     // ---- the wall --------------------------------------------------------------------------
 
+    /// The top of the wall: the app, what is going on in one line, and the two ways to
+    /// something new.
+    fn head(&self, width: f32) -> Element<'_, Message> {
+        let buttons = look::takes(NEW_TASK.len() + LOG.len(), look::SMALL) + 4.0 * BUTTON_PAD;
+        let room = width - 2.0 * MARGIN - ICON - buttons - 3.0 * BETWEEN;
+        container(
+            row![
+                image(self.icon.clone()).width(ICON).height(ICON),
+                column![
+                    name("Heron", INK),
+                    container(fact(cut(&self.summary(), look::fits(room, look::SMALL)), INK_SOFT)).clip(true),
+                ]
+                .width(Fill),
+                press(NEW_TASK, Press::Main, Message::Open(Open::NewTask)),
+                press(LOG, Press::Second, Message::Open(Open::Log)),
+            ]
+            .spacing(BETWEEN)
+            .align_y(Center),
+        )
+        .padding([14.0, MARGIN])
+        .into()
+    }
+
+    /// What is going on, in one line: what could not be looked at, else how many agents there
+    /// are and how much of their shared budget the sandboxes use.
+    fn summary(&self) -> String {
+        let Some(sight) = &self.sight else {
+            return "Looking at what runs on this PC".to_owned();
+        };
+        // Ollama not running is no fault, and its place on the wall says so already.
+        let silent = sight.sources.iter().filter(|source| source.name != "ollama");
+        let silent: Vec<String> = silent
+            .filter_map(|source| Some(format!("{}: {}", source.name, source.missing.as_ref()?)))
+            .collect();
+        if !silent.is_empty() {
+            return format!("Could not look at {}", silent.join("; "));
+        }
+        let agents = sight
+            .items
+            .iter()
+            .filter(|item| item.kind == Kind::Agent && item.running);
+        let (agents, asking) = agents.fold((0, 0), |(agents, asking), item| {
+            let asks = matches!(&item.detail, Detail::Agent { asks, .. } if !asks.is_empty());
+            (agents + 1, asking + usize::from(asks))
+        });
+        let agents = match (agents, asking) {
+            (0, _) => "No agent runs".to_owned(),
+            (1, 0) => "1 agent".to_owned(),
+            (1, _) => "1 agent, and it asks you".to_owned(),
+            (agents, 0) => format!("{agents} agents"),
+            (agents, 1) => format!("{agents} agents, 1 asks you"),
+            (agents, asking) => format!("{agents} agents, {asking} ask you"),
+        };
+        let used = &sight.budget;
+        let Budget {
+            max_sandboxes,
+            max_cpus,
+            max_memory_mib,
+            max_disk_gib,
+        } = self.budget;
+        match used.sandboxes {
+            0 => agents,
+            sandboxes => format!(
+                "{agents}. Sandboxes use {sandboxes} of {max_sandboxes} places, {} of {max_cpus} CPUs, {} of {} GiB memory, {} of {max_disk_gib} GiB disk",
+                used.cpus,
+                used.memory_mib >> 10,
+                max_memory_mib >> 10,
+                used.disk_gib
+            ),
+        }
+    }
+
     fn wall(&self, width: f32) -> Element<'_, Message> {
-        // Whole pixels, so that two squares side by side leave no seam between them.
-        let column_width = (width / 3.0).floor();
+        let column_width = (width - 2.0 * MARGIN - 2.0 * GUTTER) / 3.0;
         let heads = DEPTHS.map(|(_, heading, explanation)| {
             column![
-                container(look::heading(heading)).clip(true),
-                container(fact(explanation, PAPER)).clip(true),
+                container(title(heading, INK)).clip(true),
+                container(fact(explanation, INK_SOFT)).clip(true),
             ]
-            .spacing(2)
-            .padding(PAD)
+            .width(Fill)
+            .into()
         });
         let depths = DEPTHS.map(|(isolation, ..)| {
-            let mut depth = Column::new();
+            let mut depth = Column::new().spacing(GAP).width(Fill);
             let mut any = false;
             for item in self.things().iter().filter(|item| item.isolation == isolation) {
                 any = true;
                 depth = depth.push(self.thing(item, column_width));
             }
             if !any && self.sight.is_some() {
-                depth = depth.push(container(fact("Nothing here right now.", INK_FAINT)).padding(PAD));
+                depth = depth.push(fact("Nothing here right now.", INK_SOFT));
             }
-            depth
+            depth.into()
         });
-        let page = Column::with_children(self.asking(column_width))
-            .push(container(in_columns(heads, column_width)).style(look::ground(INK)))
-            .push(in_columns(depths, column_width));
-        scrollable(page)
+        let mut page = Column::new();
+        if let Some(asking) = self.asking(column_width) {
+            page = page.push(asking).push(space().height(28));
+        }
+        page = page
+            .push(Row::with_children(heads).spacing(GUTTER))
+            .push(space().height(14))
+            .push(Row::with_children(depths).spacing(GUTTER));
+        // Room under the last card for the shadow it throws.
+        scrollable(page.padding(Padding::new(MARGIN).top(8).bottom(28)))
             .direction(look::scrollbar_over())
             .width(Fill)
             .height(Fill)
@@ -623,33 +723,20 @@ impl App {
             .into()
     }
 
-    /// The agents that wait on an answer, above the columns: what asks for the person in
-    /// front of the window comes first. Rows of three squares; the first square is the heading.
-    fn asking(&self, column_width: f32) -> Vec<Element<'_, Message>> {
+    /// The agents that wait on an answer, above the columns and as wide as one each: what
+    /// asks for the person in front of the window comes first.
+    fn asking(&self, column_width: f32) -> Option<Element<'_, Message>> {
         let mut questions = self.questions().peekable();
-        if questions.peek().is_none() {
-            return Vec::new();
+        questions.peek()?;
+        let mut page = column![title("Asks you", INK), space().height(4)].spacing(GAP);
+        while questions.peek().is_some() {
+            let three = questions
+                .by_ref()
+                .take(3)
+                .map(|(item, ask)| self.question_entry(item, ask, column_width));
+            page = page.push(Row::with_children(three).spacing(GUTTER));
         }
-        let heading = container(
-            column![
-                container(look::heading("Asks you")).clip(true),
-                container(fact("Agents that wait on your answer.", PAPER)).clip(true),
-            ]
-            .spacing(2),
-        )
-        .padding([0.0, PAD])
-        .align_y(Center)
-        .width(Fill)
-        .height(ASKING_HEIGHT)
-        .style(look::ground(INK));
-        let mut squares = std::iter::once(Element::from(heading))
-            .chain(questions.map(|(item, ask)| self.question_entry(item, ask, column_width)))
-            .peekable();
-        let mut rows = Vec::new();
-        while squares.peek().is_some() {
-            rows.push(in_columns(squares.by_ref().take(3), column_width).into());
-        }
-        rows
+        Some(page.into())
     }
 
     /// One question above the wall: who asks, what, since when, and where it is answered.
@@ -684,16 +771,12 @@ impl App {
                 container(fact(cut(&place, look::fits(room, look::SMALL)), ink)).clip(true)
             ],
         ];
-        button(lines.spacing(1))
-            .padding(PAD)
-            .width(Fill)
-            .height(ASKING_HEIGHT)
-            .style(look::square(square))
-            .on_press(Message::Open(Open::Thing(item.id.clone())))
+        container(card(lines, square, item.id.clone()))
+            .width(column_width)
             .into()
     }
 
-    /// One thing on the wall: a square in the colour of what it is doing. A click opens its view.
+    /// One thing on the wall: a card in the colour of what it is doing. A click opens its view.
     fn thing<'a>(&'a self, item: &'a Item, column_width: f32) -> Element<'a, Message> {
         let room = column_width - 2.0 * PAD - INDENT;
         let doing = self.doing(item);
@@ -727,15 +810,10 @@ impl App {
             lines = lines.push(indented(fact(cut(&who(item), look::fits(room, look::SMALL)), ink)));
             lines = lines.push(indented(fact(numbers(item, true).join("    "), ink)));
         }
-        button(lines.spacing(1))
-            .padding(PAD)
-            .width(Fill)
-            .style(look::square(square))
-            .on_press(Message::Open(Open::Thing(item.id.clone())))
-            .into()
+        card(lines, square, item.id.clone())
     }
 
-    /// What `item` is doing, as the colour of its square.
+    /// What `item` is doing, as the colour of its card.
     fn square(&self, item: &Item, doing: &Doing) -> Square {
         let is_open = self.open_thing().is_some_and(|open| open.id == item.id);
         match &item.detail {
@@ -814,57 +892,13 @@ impl App {
         }
     }
 
-    /// The line under everything: what could not be looked at, else how much of their shared
-    /// budget the sandboxes use; and the ways to a new task and to the log of what agents did.
-    fn foot(&self, width: f32) -> Element<'_, Message> {
-        let left = match &self.sight {
-            None => "Looking at what runs on this PC".to_owned(),
-            Some(sight) => {
-                // Ollama not running is no fault, and its place on the wall says so already.
-                let silent = sight.sources.iter().filter(|source| source.name != "ollama");
-                let silent: Vec<String> = silent
-                    .filter_map(|source| Some(format!("{}: {}", source.name, source.missing.as_ref()?)))
-                    .collect();
-                let used = &sight.budget;
-                let Budget {
-                    max_sandboxes,
-                    max_cpus,
-                    max_memory_mib,
-                    max_disk_gib,
-                } = self.budget;
-                match (silent.is_empty(), used.sandboxes) {
-                    (false, _) => format!("Could not look at {}", silent.join("; ")),
-                    (true, 0) => String::new(),
-                    (true, sandboxes) => format!(
-                        "Sandboxes use {sandboxes} of {max_sandboxes} places, {} of {max_cpus} CPUs, {} of {} GiB memory, {} of {max_disk_gib} GiB disk",
-                        used.cpus,
-                        used.memory_mib >> 10,
-                        max_memory_mib >> 10,
-                        used.disk_gib
-                    ),
-                }
-            }
-        };
-        let room = width - 2.0 * PAD - 2.0 * BETWEEN - look::takes(NEW_TASK.len() + LOG.len(), look::SMALL);
-        container(
-            row![
-                container(fact(cut(&left, look::fits(room, look::SMALL)), PAPER))
-                    .width(Fill)
-                    .clip(true),
-                foot_action(NEW_TASK, Message::Open(Open::NewTask)),
-                foot_action(LOG, Message::Open(Open::Log)),
-            ]
-            .spacing(BETWEEN),
-        )
-        .padding([13.0, PAD])
-        .style(look::ground(INK))
-        .into()
-    }
-
     // ---- the view of one thing -------------------------------------------------------------
 
-    fn side<'a>(&'a self, open: &'a Open, width: f32) -> Element<'a, Message> {
-        let room = width - 2.0 * VIEW_PAD - look::SCROLLBAR_ROOM;
+    /// The view of what was clicked: a sheet that stands off the paper. `beside`: the wall is
+    /// to its left, and the wall's own margin is most of the room between the two.
+    fn side<'a>(&'a self, open: &'a Open, width: f32, beside: bool) -> Element<'a, Message> {
+        let left = if beside { 4.0 } else { VIEW_GAP };
+        let room = width - left - VIEW_GAP - 2.0 * VIEW_PAD - look::SCROLLBAR_ROOM;
         let (heading, body) = match open {
             Open::Log => (LOG.to_owned(), self.log(room)),
             Open::NewTask => (NEW_TASK.to_owned(), self.new_task()),
@@ -876,30 +910,34 @@ impl App {
                 None => (key.clone(), self.gone(key, room)),
             },
         };
-        let close = action("close", Message::Close);
         let head = row![
-            title(heading).wrapping(Wrapping::WordOrGlyph).width(Fill),
-            container(close).padding(Padding::ZERO.top(10).left(12))
-        ];
-        let page = column![head, space().height(12), body].padding(VIEW_PAD);
-        container(
+            title(heading, ON_VIEW).wrapping(Wrapping::WordOrGlyph).width(Fill),
+            press("Close", Press::Plain, Message::Close),
+        ]
+        .spacing(BETWEEN);
+        let page = column![head, space().height(10), body].padding(VIEW_PAD - VIEW_EDGE);
+        let sheet = container(
             scrollable(page)
                 .direction(look::scrollbar())
                 .width(Fill)
                 .height(Fill)
                 .style(look::scroll(ON_VIEW_SOFT)),
         )
-        .width(width)
-        .height(Fill)
-        .style(look::ground(Square::Open.ground()))
-        .into()
+        .padding(VIEW_EDGE)
+        .style(look::view);
+        container(container(sheet).padding(Padding::ZERO.top(1)).style(look::view_rim))
+            .padding(Padding::new(VIEW_GAP).left(left))
+            .width(width)
+            .height(Fill)
+            .into()
     }
 
     fn about<'a>(&'a self, item: &'a Item, room: f32) -> Element<'a, Message> {
         let doing = self.doing(item);
         let mut page = Column::new();
         if let (Isolation::Vm, Some(screen)) = (item.isolation, &self.screen) {
-            page = page.push(image(screen.clone()).width(Fill)).push(space().height(16));
+            let screen = image(screen.clone()).width(Fill).border_radius(look::ROUND_BUTTON);
+            page = page.push(screen).push(space().height(16));
         }
         page = page.push(
             fact(
@@ -965,12 +1003,13 @@ impl App {
                                     move |text| Message::Saying(id.clone(), text)
                                 })
                                 .on_submit(Message::Say(id.clone()))
-                                .padding(6)
+                                .padding(FIELD_PAD)
                                 .size(look::SMALL)
                                 .style(look::field),
                         );
-                        let send = row![action("Send", Message::Say(id))].spacing(BETWEEN);
-                        page = page.push(space().height(4)).push(send);
+                        page = page
+                            .push(space().height(6))
+                            .push(press("Send", Press::Plain, Message::Say(id)));
                         if item.active {
                             page = page.push(fact("It takes it in at its next step.", ON_VIEW_SOFT));
                         }
@@ -1007,7 +1046,7 @@ impl App {
                         let command = cut(&look::short_path(&helper.command), look::fits_typed(room - 40.0));
                         page = page.push(row![
                             container(typed(command, ON_VIEW_SOFT)).width(Fill).clip(true),
-                            action(
+                            link(
                                 "end",
                                 Message::End {
                                     item: item.id.clone(),
@@ -1123,8 +1162,9 @@ impl App {
     fn actions<'a>(&'a self, mut page: Column<'a, Message>, item: &'a Item) -> Column<'a, Message> {
         let mut links: Vec<Element<'a, Message>> = Vec::new();
         if let Detail::Agent { pane: Some(pane), .. } = item.detail {
-            links.push(action(
+            links.push(press(
                 "Show it in Tern",
+                Press::Plain,
                 Message::ShowInTern {
                     item: item.id.clone(),
                     pane,
@@ -1136,12 +1176,17 @@ impl App {
         } = &item.detail
             && item.active
         {
-            links.push(action("Stop what it is doing", Message::Stop(worker.id.clone())));
+            links.push(press(
+                "Stop what it is doing",
+                Press::Plain,
+                Message::Stop(worker.id.clone()),
+            ));
         }
         match &item.ending {
             Some(Ending::SystemService { .. }) | None => {}
-            Some(ending) => links.push(action(
+            Some(ending) => links.push(press(
                 if item.running { "End it" } else { "Clear it away" },
+                Press::Plain,
                 Message::End {
                     item: item.id.clone(),
                     ending: ending.clone(),
@@ -1196,7 +1241,11 @@ impl App {
             column![
                 space().height(6),
                 fact(question, ON_VIEW).wrapping(Wrapping::WordOrGlyph),
-                row![action("Yes, end it", Message::EndNow), action("No", Message::KeepIt)].spacing(BETWEEN),
+                row![
+                    press("Yes, end it", Press::Plain, Message::EndNow),
+                    press("No", Press::Plain, Message::KeepIt)
+                ]
+                .spacing(BETWEEN),
             ]
             .spacing(4)
             .into(),
@@ -1229,8 +1278,9 @@ impl App {
             }
             page = page.push(space().height(8));
             return page.push(match pane {
-                Some(pane) => action(
+                Some(pane) => press(
                     "Answer it in Tern",
+                    Press::Go,
                     Message::ShowInTern {
                         item: item.id.clone(),
                         pane,
@@ -1242,14 +1292,15 @@ impl App {
         let reply = |pairs: Value| pairs.as_object().cloned();
         let answer_or_not = |key: &String| {
             row![
-                action(
+                press(
                     "Answer",
+                    Press::Go,
                     Message::Answer {
                         key: key.clone(),
                         reply: None
                     }
                 ),
-                action("Do not answer", Message::Decline(key.clone())),
+                press("Do not answer", Press::Plain, Message::Decline(key.clone())),
             ]
             .spacing(BETWEEN)
         };
@@ -1267,17 +1318,20 @@ impl App {
                 }
             }
             Prompt::Pick { title, options } => {
-                page = page.push(wrapped(title.clone(), ON_VIEW)).push(space().height(4));
+                page = page.push(wrapped(title.clone(), ON_VIEW)).push(space().height(6));
+                let mut picks = Column::new().spacing(6);
                 for option in options {
                     let pick = Message::Answer {
                         key: key.clone(),
                         reply: reply(json!({ "value": option })),
                     };
-                    page = page.push(action(option.as_str(), pick));
+                    picks = picks.push(press(option.as_str(), Press::Plain, pick));
                 }
-                page = page
-                    .push(space().height(8))
-                    .push(action("Do not answer", Message::Decline(key)));
+                page = page.push(picks).push(space().height(12)).push(press(
+                    "Do not answer",
+                    Press::Plain,
+                    Message::Decline(key),
+                ));
             }
             Prompt::Confirm { title, message } => {
                 let yes_or_no = |confirmed: bool| Message::Answer {
@@ -1288,7 +1342,13 @@ impl App {
                     .push(wrapped(title.clone(), ON_VIEW))
                     .push(wrapped(message.clone(), ON_VIEW_SOFT))
                     .push(space().height(8))
-                    .push(row![action("Yes", yes_or_no(true)), action("No", yes_or_no(false))].spacing(BETWEEN));
+                    .push(
+                        row![
+                            press("Yes", Press::Plain, yes_or_no(true)),
+                            press("No", Press::Plain, yes_or_no(false))
+                        ]
+                        .spacing(BETWEEN),
+                    );
             }
             Prompt::Write {
                 title,
@@ -1303,7 +1363,7 @@ impl App {
                             .placeholder(placeholder.clone().unwrap_or_default())
                             .on_action(move |change| Message::Writing(typing.clone(), change))
                             .height(if *lines { 96 } else { 32 })
-                            .padding(6)
+                            .padding(FIELD_PAD)
                             .size(look::SMALL)
                             .style(look::area),
                     );
@@ -1328,7 +1388,7 @@ impl App {
             heading("Folder"),
             text_input("~/Projects/…", &draft.folder)
                 .on_input(Message::Folder)
-                .padding(6)
+                .padding(FIELD_PAD)
                 .size(look::SMALL)
                 .font(look::MONO)
                 .style(look::field),
@@ -1349,13 +1409,13 @@ impl App {
                 .placeholder("What it should do")
                 .on_action(Message::Task)
                 .height(160)
-                .padding(6)
+                .padding(FIELD_PAD)
                 .size(look::SMALL)
                 .style(look::area),
         );
         page = page.push(space().height(14)).push(match draft.sending {
             true => Element::from(fact("Starting…", ON_VIEW_SOFT)),
-            false => action("Start", Message::Start),
+            false => press("Start", Press::Go, Message::Start),
         });
         if let Some(problem) = &draft.problem {
             page = page
@@ -1486,7 +1546,7 @@ impl App {
     /// Another thing, named in a view: a click opens its view instead.
     fn link_to<'a>(&'a self, other: &'a Item, room: f32) -> Element<'a, Message> {
         let line = format!("{}, {}, {}", other.name, what(other), self.doing(other).words);
-        action(
+        link(
             cut(&line, look::fits(room, look::SMALL)),
             Message::Open(Open::Thing(other.id.clone())),
         )
@@ -1495,11 +1555,43 @@ impl App {
 
 /// The name of a part of a view. Space above it is what sets the part off.
 fn heading<'a>(label: &'a str) -> Element<'a, Message> {
-    column![space().height(22), fact(label, ON_VIEW_SOFT), space().height(6)].into()
+    column![
+        space().height(22),
+        look::label(label).color(ON_VIEW_SOFT),
+        space().height(8)
+    ]
+    .into()
 }
 
-/// Words in a view that do something when clicked.
-fn action<'a>(words: impl iced::widget::text::IntoFragment<'a>, message: Message) -> Element<'a, Message> {
+/// A card on the wall. Its face is a button that opens the view of `opens`; its rim stands
+/// one pixel above the face.
+fn card<'a>(lines: Column<'a, Message>, of: Square, opens: String) -> Element<'a, Message> {
+    let face = button(lines.spacing(1))
+        .padding(PAD)
+        .width(Fill)
+        .style(look::card(of))
+        .on_press(Message::Open(Open::Thing(opens)));
+    container(face)
+        .padding(Padding::ZERO.top(1))
+        .style(look::card_rim(of))
+        .into()
+}
+
+/// A button. What goes around it is one pixel taller than its face: on one that stands off
+/// its ground, that pixel is the light along its top.
+fn press<'a>(words: impl iced::widget::text::IntoFragment<'a>, kind: Press, message: Message) -> Element<'a, Message> {
+    let face = button(look::label(words))
+        .padding([6.0, BUTTON_PAD])
+        .style(look::press(kind))
+        .on_press(message);
+    container(face)
+        .padding(Padding::ZERO.top(1))
+        .style(look::press_rim(kind))
+        .into()
+}
+
+/// Words in a view that lead somewhere when clicked.
+fn link<'a>(words: impl iced::widget::text::IntoFragment<'a>, message: Message) -> Element<'a, Message> {
     button(look::linked(words))
         .padding(0)
         .style(look::link)
@@ -1507,28 +1599,17 @@ fn action<'a>(words: impl iced::widget::text::IntoFragment<'a>, message: Message
         .into()
 }
 
-/// The same in the foot of the wall.
-fn foot_action<'a>(words: &'a str, message: Message) -> Element<'a, Message> {
-    button(look::linked(words))
-        .padding(0)
-        .style(look::foot_link)
-        .on_press(message)
+/// The key at the foot of the wall: what each colour of a card says.
+fn key<'a>() -> Element<'a, Message> {
+    let entries = Square::KEY.map(|(square, says)| {
+        row![square.sample(), fact(says, INK_SOFT)]
+            .spacing(6)
+            .align_y(Center)
+            .into()
+    });
+    container(Row::with_children(entries).spacing(18))
+        .padding([10.0, MARGIN])
         .into()
-}
-
-/// Up to three parts side by side, each as wide as a column of the wall. The third takes
-/// the pixels that are left over when the wall's width is not a multiple of three.
-fn in_columns<'a>(
-    parts: impl IntoIterator<Item = impl Into<Element<'a, Message>>>,
-    column_width: f32,
-) -> Row<'a, Message> {
-    let widths = [Length::Fixed(column_width), Length::Fixed(column_width), Fill];
-    Row::with_children(
-        parts
-            .into_iter()
-            .zip(widths)
-            .map(|(part, width)| container(part).width(width).into()),
-    )
 }
 
 /// What names one question of one agent for as long as it is open.
@@ -1760,7 +1841,7 @@ mod tests {
         // Its view names who started it and what it is for.
         clicks(&app, "by MCP: Test the sandbox tools");
         clicks(&app, "build the parser");
-        let closed = clicks(&app, "close");
+        let closed = clicks(&app, "Close");
         assert!(matches!(&closed[..], [Message::Close]));
         feed(&mut app, closed);
 
@@ -1868,5 +1949,33 @@ mod tests {
         })));
         let _ = app.update(Message::Open(Open::Thing("worker:ab12".to_owned())));
         assert_eq!(square(&app, &asking), Square::Open);
+    }
+
+    #[test]
+    fn the_top_line_counts_the_agents_that_run_and_those_that_ask() {
+        let mut app = App::new(None);
+        assert_eq!(app.summary(), "Looking at what runs on this PC");
+        let sees = |app: &mut App, items: Vec<Item>| {
+            let _ = app.update(Message::Watch(Update::Sight(Sight {
+                items,
+                ..Sight::default()
+            })));
+        };
+        // A sandbox is no agent.
+        sees(&mut app, vec![sandbox("debian-13-abc123")]);
+        assert_eq!(app.summary(), "No agent runs");
+        sees(&mut app, vec![asking_worker()]);
+        assert_eq!(app.summary(), "1 agent, and it asks you");
+        let mut quiet = asking_worker();
+        quiet.id = "worker:cd34".to_owned();
+        if let Detail::Agent { asks, .. } = &mut quiet.detail {
+            asks.clear();
+        }
+        // One that has ended is not counted.
+        let mut ended = quiet.clone();
+        ended.id = "worker:ef56".to_owned();
+        ended.running = false;
+        sees(&mut app, vec![asking_worker(), quiet, ended]);
+        assert_eq!(app.summary(), "2 agents, 1 asks you");
     }
 }

@@ -1,112 +1,124 @@
 # The look of Heron's window
 
 The window shows what runs AI on this PC, and it is looked at for a second at a time. It takes
-its look from Heron's logo (`assets/logo/`): flat squares of a few strong colours, as in
-Japanese graphic design of the 1980s, and the wide capitals of the name. On the logo the
-colours are only colours. In the window each one says something, so that a glance from across
-the room is enough to know what every agent is doing.
+its colours from Heron's logo (`assets/logo/`): the flat, strong colours of Japanese graphic
+design of the 1980s. On the logo the colours are only colours. In the window each one says
+something, so that a glance from across the room is enough to know what every agent is doing.
+Everything that can be clicked stands off the paper a little, like a card on a table.
 
 ## Rules
 
-1. **Everything lies on a square of flat colour, and squares touch.** No frames, no lines, no
-   gaps between squares, no rounded corners, no shadows, no gradients. Two things in the same
-   colour, one under the other, make one larger square; space inside it tells them apart.
-2. **A colour says one thing, everywhere.**
+1. **A thing is a card, and a card stands off the wall.** It has round corners, two shadows
+   under it (a wide soft one and a tight one) and a line of light along its top. Space
+   separates cards; there are no frames and no lines between things.
+2. **A colour says one thing, everywhere.** The key at the foot of the wall says it in words,
+   always, so that nobody has to remember it.
 
    | Colour | Says |
    | --- | --- |
    | green `#23603f` | at work right now |
-   | yellow `#f5b61a` | asks you something. In a view: words that do something |
+   | yellow `#f5b61a` | asks you something. In a view: the one thing to do next |
    | pink `#f3a0b6` | an agent has finished and waits for what you tell it next |
    | mint `#58bfae` | runs, with nothing to do |
-   | paper `#eeefec` | not running; and the wall where nothing is |
+   | white `#fafbf8` | not running |
    | navy `#223a70` | open: the thing that was clicked, and its view |
-   | ink `#1f2421` | the window itself: the headings and the foot |
-   | red `#e2452b` | ended by itself. Only ever a mark, never a ground for words |
+   | red `#e2452b` | ended by itself. Only ever the dash before a name, never a ground for words |
+   | paper `#eeefec`, ink `#1f2421` | the wall, and what is written on it |
 
-3. **One ink on each square.** Paper-coloured on the dark ones (green, navy, ink), ink on the
-   light ones (yellow, pink, mint, paper). The two exceptions: what is not running is in a
-   fainter ink on its paper; and a view has a second, softer strength for facts and for the
-   names of its parts.
-4. **Every text can be read.** Each ink has a contrast of at least 4.5 to 1 against its
-   square, as it is drawn. That is why red carries no words: neither ink reaches that on it.
-5. **Three text sizes at most**, and two weights. Large is for the name a view is about and
-   for the headings. Body is for names of things. Small is for facts about them.
-6. **Three typefaces, each with one job.** Heron Caps for the four headings of the wall
-   ("Asks you", "This PC", "Container", "Virtual PC"): the lettering of the logo's name, made
-   into a typeface. It has capitals only and they are wide, so a heading is one or two short
-   words. Zen Kaku Gothic New for all other words. JetBrains Mono only for what is typed into
-   a shell: commands, paths and file names.
-7. **Things line up.** In every square the dash sits on one left edge and the words on a
-   second; the headings share the dash's edge.
+3. **One ink on each card.** Paper-coloured on the dark ones (green, navy), ink on the light
+   ones (yellow, pink, mint). A white card is written in the softer ink when its thing is
+   stopped. The wall and a view each have two strengths: one for what is read first, a
+   softer one for facts.
+4. **Every text can be read.** Each ink has a contrast of at least 4.5 to 1 against what it
+   stands on, as it is drawn, also under the pointer. That is why red carries no words:
+   neither ink reaches that on it.
+5. **Three text sizes at most**, and two weights. Large is for the name of a part of the wall
+   and the name a view is about. Body is for names of things. Small is for facts, and in
+   the heavier weight for the words on a button.
+6. **Two typefaces, each with one job.** Zen Kaku Gothic New for words. JetBrains Mono only
+   for what is typed into a shell: commands, paths and file names. The lettering of the
+   logo's name stays in the logo.
+7. **Things line up.** In every card the dash sits on one left edge and the words on a
+   second; headings, cards, the top line and the key share the wall's left edge.
 8. **A dash stands before every name**: the dash of the logo's name. Filled for what runs, an
    outline for what does not, red for what ended by itself. So what runs and what does not
    are told apart by shape too, not by colour alone.
-9. **Words are plain and in sentence case.** Times are "12 min" and "2 h", not timestamps.
-10. **Nothing moves by itself.** A square changes its colour when the thing changes what it
-    does, and at no other time; under the pointer only the pointer changes. The one thing
-    that moves is the text cursor, which blinks while a field is being typed into.
-11. **What does something is words.** "Start", "Answer", "End it" are words in yellow in a
-    view, and turn paper-coloured under the pointer; in the foot it is the other way round.
-    Whatever ends something asks first, in words, and waits for "Yes, end it".
-12. **A field has no frame.** It lies a step darker than its view: the change of tone is its
-    edge, and the text cursor says which field is being typed into.
+9. **What can be clicked answers the pointer.** A card or a button gets a little lighter and
+   rises (its shadow grows) under the pointer, and gets darker and sinks while it is pressed.
+   A card keeps its colour through this: the colour is what the thing is doing.
+10. **Nothing moves by itself.** The window is still until something on this PC changes or
+    the pointer comes. The one thing that moves is the text cursor in a field.
+11. **What does something is a button.** In a view one button is yellow and raised: the one
+    thing to do next ("Answer", "Start"). The others lie flat in the view. Words that only
+    lead to another view are yellow words. Whatever ends something asks first, in words, and
+    waits for "Yes, end it".
+12. **A field is a hollow.** It lies a step darker than its view, with round corners and no
+    frame; the text cursor says which field is being typed into.
+13. **Corners are rounder the larger a thing is**: 16 for the view, 12 for a card, 8 for a
+    button or a field. What lies inside another thing is never rounder than it.
+14. **Words are plain and in sentence case.** Times are "12 min" and "2 h", not timestamps.
 
 ## Not allowed
 
-- A colour that is not one of the logo's eight, or one of them used for anything but what
-  rule 2 says. No colour for decoration or for emphasis.
+- A colour that is not in rule 2 or one of the tones named in `src/look.rs`, or one of them
+  used for anything but what rule 2 says. No colour for decoration or for emphasis.
 - Words on red.
-- Heron Caps for anything but the headings: it has no digits and no punctuation, and whole
-  sentences in it are tiring to read.
+- A coloured shadow or a glow; a shadow under something that cannot be clicked, other than
+  the view; a gradient; a frame around a card.
+- The logo's lettering in the window.
 - Kanji or kana as decoration; sun, wave or blossom motifs; brush typefaces.
 - ASCII boxes, brackets as buttons, meters drawn with characters.
-- Icons that only decorate.
+- Icons that only decorate. The one picture is the app's own, at the top of the wall.
 
-## The look that was chosen: "Squares"
+## The look that was chosen: "Raised"
 
-Picked by the user from three studies on 2026-11-22 (`pictures/studies/logo-look-*.png`),
-after the logo and the name were drawn. It replaced "Three depths" of the day before, which
-was paper, ink and one green accent (`pictures/studies/look-study-*.png`). The values live in
-`src/look.rs`.
+Picked by the user from three studies on 2026-11-22 (`pictures/studies/finish-*.png`), with
+the wish for a way to see what the colours mean, which became the key. It is the third look in
+three days: "Three depths" (paper, ink, one green accent; `look-study-*.png`), then "Squares"
+(the logo's colours as flat squares edge to edge, headings in a typeface made from the logo's
+lettering; `logo-look-*.png`), which the user found flat and bare, and wanted without the
+logo's lettering. The values live in `src/look.rs`.
 
-- **Layout:** the wall is three columns of squares, each a third of the wall wide, from edge
-  to edge: one for each way a thing can be kept apart from the rest of the PC. Further right
-  means further apart. Above them, when an agent asks something, a row with one square for
-  each question. A black band holds the headings, a black foot the two ways out of the
-  wall. The view of a clicked thing is navy and stands at the right; in a window narrower
-  than 1150 pixels it takes the place of the wall.
-- **Colours:** the eight of rule 2, and three tones made from them: `#515853`, the faint ink
-  for what is not running; `#b9c3dc`, the softer strength in a view; `#1a2d58`, what a field
-  lies on.
+- **Layout:** at the top of the wall the app's picture and name, one line that says what is
+  going on, and the two ways to something new. Then, when an agent asks something, a row
+  with one card for each question. Then three columns, one for each way a thing can be kept
+  apart from the rest of the PC; further right means further apart. At the foot, the key.
+  The view of a clicked thing is a navy sheet at the right, standing higher than the cards;
+  in a window narrower than 1150 pixels it takes the place of the wall.
+- **Colours:** those of rule 2, and the tones made from them: `#434b46`, the softer ink on the
+  wall; `#b9c3dc`, the softer one in a view; `#1a2d58`, what a field lies in; `#2e4783`, a
+  button that lies flat in a view; `#101512`, what shadows are made of.
 - **Sizes:** 12, 17 and 24 pixels. They are this far apart so that they can be told from
-  one another, by eye and by `measure-look.py`. Heron Caps is set at 26, where its capitals
-  are as tall as those of a name at 24.
-- **Typefaces:** Heron Caps, built by `assets/fonts/heron-caps.py` from the strokes of the
-  name in the logo (a font file cannot be changed by hand: change a letter there and run it
-  again); Zen Kaku Gothic New (regular and medium), by a Japanese foundry, cut down to its
-  Latin letters; JetBrains Mono.
+  one another, by eye and by `measure-look.py`.
+- **Typefaces:** Zen Kaku Gothic New (regular and medium), by a Japanese foundry, cut down
+  to its Latin letters; JetBrains Mono.
+- **How a thing is raised:** Iced draws one shadow for each shape, so a raised thing is two
+  shapes. The one behind throws the wide shadow and is one pixel taller than the face in
+  front; that pixel, in a lighter tone of the face, is the light along the top. The face
+  throws the tight shadow, which is the one that changes under the pointer.
 
 ## Checking it
 
-`dashboard/measure-look.py picture.png …` measures pictures of the window against rules 1 to
-5: that every flat colour is one of the logo's, how many inks each carries, the weakest
-contrast, and the number of text sizes. It fails when one is broken. A view of a virtual
-machine shows that machine's screen, which has colours of its own: such a picture is
-measured with `--screen`. The pictures are taken of the real window with init-native's
-`tools/shot.py`. The ones it last passed on are in `pictures/`.
+`dashboard/measure-look.py picture.png …` measures pictures of the window against rules 2 to
+5: that every flat colour is one of the look's, how many inks each carries, the weakest
+contrast, and the number of text sizes. It fails when one is broken. A shadow does not
+confuse it: a ground with some of the shadow's colour mixed in is still that ground. A view
+of a virtual machine shows that machine's screen, which has colours of its own: such a
+picture is measured with `--screen`. The pictures are taken of the real window with
+init-native's `tools/shot.py`. The ones it last passed on are in `pictures/`.
 
 Two tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
-ink on every ground it is used on, and one in `src/app.rs` says which colour a thing gets
-for what it does.
+ink on every ground it is used on, at rest, under the pointer and pressed; one in
+`src/app.rs` says which colour a thing gets for what it does.
 
 ## The logo
 
-The app icon and the name beside it (`assets/logo/`) came first, and the window follows
-them. The brief was Japanese graphic design of the 1980s and 90s: few shapes and a lot of
-colour. The heron stands on nine flat colour squares, after Ikko Tanaka's 1981 poster "Nihon
-Buyo", and changes ink with the square it is on. The window uses the same eight colours and
-the same change of ink.
+The app icon and the name beside it (`assets/logo/`) came first, and the window takes its
+colours from them. The brief was Japanese graphic design of the 1980s and 90s: few shapes and
+a lot of colour. The heron stands on nine flat colour squares, after Ikko Tanaka's 1981 poster
+"Nihon Buyo", and changes ink with the square it is on. The window shows the icon small at
+the top of the wall (`assets/heron-icon-64.png`, made with `rsvg-convert -w 64 -h 64` from
+`assets/logo/heron-icon.svg`).
 
 The name HERON is drawn, not set in a typeface. It follows the title lettering of the anime
 Plastic Memories: wide capitals with one heavy stroke, corners cut at an angle, pieces set
@@ -114,8 +126,9 @@ apart by small gaps like a stencil, and two short dashes that stand in for a str
 middle of the E, the top left of the R). The dashes take two colours from the icon's squares,
 the same on light and dark pages: the E's is the yellow `#f5b61a`, which shows on both, and
 the R's is the pine green `#23603f`, which is dim on a dark page, where the R reads without it.
-Heron Caps gives the rest of the alphabet the same strokes, and the dash before every name in
-the window is the name's dash.
+The window borrows only the dash, before every name. For one day its headings were set in a
+typeface built from this lettering; it is in the repository's history (commit `7af67a0`,
+`dashboard/assets/fonts/heron-caps.py`).
 
 The files are plain shapes only (no clipping, masks or filters), so GTK's and Qt's SVG code
 draw the same picture. `heron-icon.svg` is the app icon, `heron-mark.svg` the bird alone in

@@ -10,12 +10,12 @@ It knows nothing about the program: it only looks at the pixels. For each pictur
   contrast    the weakest contrast any run of text has against its ground
   text sizes  how many different heights the lines of text have
 
-and it fails when a rule is broken: a ground that is not one of the logo's colours, more
-inks on a ground than it may carry (one on a square of colour, two on paper, three in a
-view), a contrast under 4.5 to 1, or more than three text sizes.
+and it fails when a rule is broken: a ground that is not one of the look's colours, more
+inks on a ground than it may carry, a contrast under 4.5 to 1, or more than three text sizes.
 
-How: a ground is a colour that fills a solid block somewhere; a letter never does.
-Everything that is not ground is cut into touching groups of pixels (letters, dashes).
+How: a ground is a colour that fills a solid block somewhere; a letter never does. Where a
+ground lies under a shadow it is still that ground: a shadow only mixes some of its own
+dark colour in. Everything else is cut into touching groups of pixels (letters, dashes).
 Letters that stand side by side are joined into runs of text. A run's colour is its
 strongest pixel, because the edges of letters are blends with the ground; that is the colour
 as it was drawn, which for thin letters is a little weaker than the colour that was asked
@@ -36,7 +36,7 @@ import sys
 import numpy as np
 from PIL import Image
 
-# The colours of the logo, and the one tone made from them: what a field in a view lies on.
+# The colours of the logo, and the tones made from them (`src/look.rs`).
 PALETTE = {
     "paper": (0xEE, 0xEF, 0xEC),
     "ink": (0x1F, 0x24, 0x21),
@@ -46,15 +46,22 @@ PALETTE = {
     "pink": (0xF3, 0xA0, 0xB6),
     "mint": (0x58, 0xBF, 0xAE),
     "green": (0x23, 0x60, 0x3F),
-    "field": (0x1A, 0x2D, 0x58),
+    "white": (0xFA, 0xFB, 0xF8),  # a card of what is not running, and a button beside the main one
+    "well": (0x1A, 0x2D, 0x58),  # what a field in a view lies in
+    "plain": (0x2E, 0x47, 0x83),  # a button in a view that is not the one thing to do next
 }
-# How many inks a ground may carry. A view (navy) has two strengths and the yellow of words
-# that do something; paper has the faint ink of what is stopped and the full one.
-MOST_INKS = {"navy": 3, "paper": 2, "field": 2}
+# How many inks a ground may carry. The wall (paper) has two strengths; a view (navy) has
+# two and the yellow of words that lead somewhere; a white card is soft when the thing is
+# stopped and full when it ended by itself; a field has what is typed and its hint.
+MOST_INKS = {"paper": 2, "navy": 3, "white": 2, "well": 2}
 MOST_INKS_ELSEWHERE = 1
+SHADE = (0x10, 0x15, 0x12)  # what shadows are made of
+SHADED = ("paper", "navy")  # the grounds that things stand off, and so throw shadows on
+DEEPEST = 0.25  # no shadow mixes more than this share of its colour into a ground
 BLOCK = (16, 48)  # a colour that fills a block this tall and wide somewhere is a ground
 NEAR = 3  # channels this close are the same colour
 PICTURE_SIDE = 80  # a touching group larger than this both ways is a picture, not text
+SAMPLE_SIDE = 10  # a solid block at least this large both ways is a sample of a colour, not a letter
 LETTERS = 5  # a run needs this many touching groups to be judged
 TINT = 30  # an ink whose channels differ by more than this, beyond its ground's, is a colour
 GAP = 20  # grey levels further apart than this are different strengths of ink
@@ -183,13 +190,31 @@ def measure(path, screen):
         here = np.all(np.abs(picture - ground) <= 2, axis=-1)
         is_ground |= here
         ground_of[here] = index
+    # A ground under a shadow: some share of the shadow's colour is mixed in. The soft edge
+    # of a dark letter on a light ground looks the same and goes with it; its core does not.
+    for index, (ground, _) in enumerate(grounds):
+        if known(ground) not in SHADED:
+            continue
+        toward = np.array(SHADE) - ground
+        most = np.abs(toward).argmax()
+        share = (picture[..., most] - ground[most]) / toward[most]
+        mixed = ground + share[..., None] * toward
+        here = np.all(np.abs(picture - mixed) <= 3, axis=-1) & (share > 0) & (share <= DEEPEST) & ~is_ground
+        ground_of[here] = index
+        is_ground |= here
 
     boxes, labels = groups_of(~is_ground)
-    # Pictures inside the window, and the dark rim a compositor leaves in the corners.
+    # What is not text: pictures inside the window; the edge of a card, should it show as a
+    # thin ring around all that is on the card; the samples of colour in the key; and the
+    # dark rim a compositor leaves in the corners.
     drawn, pictures = {}, np.zeros(packed.shape, dtype=bool)
     for label, (top, bottom, left, right) in boxes.items():
+        filled = (labels[top : bottom + 1, left : right + 1] == label).mean()
         if bottom - top >= PICTURE_SIDE and right - left >= PICTURE_SIDE:
-            pictures[top : bottom + 1, left : right + 1] = True
+            if filled >= 0.5:
+                pictures[top : bottom + 1, left : right + 1] = True
+            continue
+        if min(bottom - top, right - left) + 1 >= SAMPLE_SIDE and filled >= 0.9:
             continue
         if top == 0 or left == 0 or bottom == height - 1 or right == width - 1:
             continue
@@ -233,8 +258,10 @@ def measure(path, screen):
             continue
         on = int(np.bincount(around).argmax())
         ground = grounds[on][0]
-        patch = picture[top : bottom + 1, left : right + 1]
-        strongest = patch.reshape(-1, 3)[np.abs(patch - ground).sum(axis=-1).argmax()]
+        # The colour of the letters themselves: what lies between them is not ink, be it the
+        # ground or a sample of another colour standing in the same line.
+        patch = picture[top : bottom + 1, left : right + 1][np.isin(labels[top : bottom + 1, left : right + 1], members)]
+        strongest = patch[np.abs(patch - ground).sum(axis=-1).argmax()]
         texts.setdefault(on, []).append((tuple(int(c) for c in strongest), tuple(int(c) for c in ground)))
         # The baseline is where most letters end; the few that go lower have tails.
         letters = bottoms[(bottoms - tops + 1) >= 0.5 * (bottoms - tops + 1).max()]

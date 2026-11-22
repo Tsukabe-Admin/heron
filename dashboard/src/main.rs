@@ -70,7 +70,6 @@ fn main() -> iced::Result {
         .font(include_bytes!("../assets/fonts/ZenKakuGothicNew-Regular.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/ZenKakuGothicNew-Medium.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").as_slice())
-        .font(include_bytes!("../assets/fonts/HeronCaps.ttf").as_slice())
         .default_font(look::DEFAULT_FONT)
         .style(|_, _| iced::theme::Style {
             background_color: look::PAPER,
