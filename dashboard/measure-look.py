@@ -36,7 +36,7 @@ import sys
 import numpy as np
 from PIL import Image
 
-# The colours of the logo, and the tones made from them (`src/look.rs`).
+# The colours of the logo, and the tones made from them in both modes (`src/look.rs`).
 PALETTE = {
     "paper": (0xEE, 0xEF, 0xEC),
     "ink": (0x1F, 0x24, 0x21),
@@ -46,19 +46,25 @@ PALETTE = {
     "pink": (0xF3, 0xA0, 0xB6),
     "mint": (0x58, 0xBF, 0xAE),
     "green": (0x23, 0x60, 0x3F),
-    "white": (0xFA, 0xFB, 0xF8),  # a card of what is not running, and a button beside the main one
     "well": (0x1A, 0x2D, 0x58),  # what a field in a view lies in
     "plain": (0x2E, 0x47, 0x83),  # a button in a view that is not the one thing to do next
+    # Light grey: the wall, and the card of what is not running (and the button beside the main one).
+    "light grey": (0xE4, 0xE6, 0xE2),
+    "white": (0xFA, 0xFB, 0xF8),
+    # Dark: the same two.
+    "night": (0x18, 0x1C, 0x1A),
+    "dark card": (0x26, 0x2B, 0x28),
 }
-# How many inks a ground may carry. The wall (paper) has two strengths; a view (navy) has
-# two and the yellow of words that lead somewhere; a white card is soft when the thing is
-# stopped and full when it ended by itself; a field has what is typed and its hint.
-MOST_INKS = {"paper": 2, "navy": 3, "white": 2, "well": 2}
+# How many inks a ground may carry. A wall has two strengths; a view (navy) has two and the
+# yellow of words that lead somewhere; the card of what is not running is soft when the thing
+# is stopped and full when it ended by itself; a field has what is typed and its hint.
+MOST_INKS = {"light grey": 2, "night": 2, "navy": 3, "white": 2, "dark card": 2, "well": 2}
 MOST_INKS_ELSEWHERE = 1
-SHADE = (0x10, 0x15, 0x12)  # what shadows are made of
-SHADED = ("paper", "navy")  # the grounds that things stand off, and so throw shadows on
+SHADES = [(0x10, 0x15, 0x12), (0x00, 0x00, 0x00)]  # what shadows are made of, in each mode
+SHADED = ("light grey", "night", "navy")  # the grounds that things stand off, and so throw shadows on
 DEEPEST = 0.25  # no shadow mixes more than this share of its colour into a ground
 BLOCK = (16, 48)  # a colour that fills a block this tall and wide somewhere is a ground
+RING_SIDE = 40  # a touching group this tall and as wide as a picture is the edge of a card
 NEAR = 3  # channels this close are the same colour
 PICTURE_SIDE = 80  # a touching group larger than this both ways is a picture, not text
 SAMPLE_SIDE = 10  # a solid block at least this large both ways is a sample of a colour, not a letter
@@ -195,24 +201,27 @@ def measure(path, screen):
     for index, (ground, _) in enumerate(grounds):
         if known(ground) not in SHADED:
             continue
-        toward = np.array(SHADE) - ground
-        most = np.abs(toward).argmax()
-        share = (picture[..., most] - ground[most]) / toward[most]
-        mixed = ground + share[..., None] * toward
-        here = np.all(np.abs(picture - mixed) <= 3, axis=-1) & (share > 0) & (share <= DEEPEST) & ~is_ground
-        ground_of[here] = index
-        is_ground |= here
+        for shade in SHADES:
+            toward = np.array(shade) - ground
+            most = np.abs(toward).argmax()
+            share = (picture[..., most] - ground[most]) / toward[most]
+            mixed = ground + share[..., None] * toward
+            here = np.all(np.abs(picture - mixed) <= 3, axis=-1) & (share > 0) & (share <= DEEPEST) & ~is_ground
+            ground_of[here] = index
+            is_ground |= here
 
     boxes, labels = groups_of(~is_ground)
     # What is not text: pictures inside the window; the edge of a card, should it show as a
-    # thin ring around all that is on the card; the samples of colour in the key; and the
-    # dark rim a compositor leaves in the corners.
+    # thin ring around all that is on the card (a letter is never this tall, and a ring is
+    # mostly empty inside); the samples of colour in the key; and the dark rim a compositor
+    # leaves in the corners.
     drawn, pictures = {}, np.zeros(packed.shape, dtype=bool)
     for label, (top, bottom, left, right) in boxes.items():
         filled = (labels[top : bottom + 1, left : right + 1] == label).mean()
-        if bottom - top >= PICTURE_SIDE and right - left >= PICTURE_SIDE:
-            if filled >= 0.5:
-                pictures[top : bottom + 1, left : right + 1] = True
+        if bottom - top >= PICTURE_SIDE and right - left >= PICTURE_SIDE and filled >= 0.5:
+            pictures[top : bottom + 1, left : right + 1] = True
+            continue
+        if bottom - top >= RING_SIDE and right - left >= PICTURE_SIDE:
             continue
         if min(bottom - top, right - left) + 1 >= SAMPLE_SIDE and filled >= 0.9:
             continue

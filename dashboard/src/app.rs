@@ -32,7 +32,7 @@ use crate::{
     end,
     form::{self, Answers, Form},
     history::{Action, History, Item as Happening, Verdict},
-    look::{self, FIELD_PAD, INK, INK_SOFT, ON_VIEW, ON_VIEW_SOFT, Press, Square, cut, fact, name, title, typed},
+    look::{self, FIELD_PAD, Mode, ON_VIEW, ON_VIEW_SOFT, Press, Square, Tone, cut, fact, name, title, typed},
     lookout::{self, Update},
     model::{Ask, Detail, Ending, Isolation, Item, Kind, Prompt, Sight},
     sources::workers,
@@ -146,6 +146,8 @@ pub enum Message {
     KeepIt,
     /// How something done from an item's view went, in words.
     Done(String, Result<String, String>),
+    /// Puts the window in another mode, and remembers it.
+    Look(Mode),
 }
 
 pub struct App {
@@ -176,6 +178,8 @@ pub struct App {
     ending: Option<(String, Ending)>,
     /// How the last thing done from a view went: the item and the words.
     outcome: Option<(String, String)>,
+    /// Light grey or dark.
+    mode: Mode,
 }
 
 /// The task for a new agent, while it is written.
@@ -200,8 +204,8 @@ struct Doing {
 }
 
 impl App {
-    /// `open`: the view that is open from the start.
-    pub fn new(open: Option<Open>) -> Self {
+    /// `open`: the view that is open from the start; `mode`: the palette it is drawn in.
+    pub fn new(open: Option<Open>, mode: Mode) -> Self {
         let budget = Config::load()
             .expect("config.toml is compiled in and checked by the server's start")
             .budget;
@@ -222,6 +226,7 @@ impl App {
             sayings: HashMap::new(),
             ending: None,
             outcome: None,
+            mode,
         };
         if app.open == Some(Open::NewTask) {
             app.draft.folders = app.folders();
@@ -231,6 +236,14 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = match message {
+            Message::Look(mode) => {
+                self.mode = mode;
+                // The window is in the mode either way; only the next start would not be.
+                if let Err(error) = mode.save() {
+                    eprintln!("heron: could not remember the mode: {error}");
+                }
+                Task::none()
+            }
             Message::Watch(Update::Sight(sight)) => {
                 self.sight = Some(sight);
                 self.keep_questions();
@@ -596,8 +609,13 @@ impl App {
         responsive(move |size| self.page(size)).into()
     }
 
+    /// The theme of the mode the window is in. Every style asks it for the palette.
+    pub fn theme(&self) -> iced::Theme {
+        look::theme(self.mode)
+    }
+
     fn page(&self, size: Size) -> Element<'_, Message> {
-        let wall = |width| column![self.head(width), container(self.wall(width)).height(Fill), key()];
+        let wall = |width| column![self.head(width), container(self.wall(width)).height(Fill), self.key()];
         match &self.open {
             None => wall(size.width).into(),
             // The view stands beside the wall, as tall as the window.
@@ -620,8 +638,8 @@ impl App {
         let top = row![
             image(self.icon.clone()).width(ICON).height(ICON),
             column![
-                name("Heron", INK),
-                container(fact(cut(&self.summary(), look::fits(room, look::SMALL)), INK_SOFT)).clip(true),
+                name("Heron", Tone::Ink),
+                container(fact(cut(&self.summary(), look::fits(room, look::SMALL)), Tone::Soft)).clip(true),
             ]
             .width(Fill),
             press(NEW_TASK, Press::Main, Message::Open(Open::NewTask)),
@@ -643,9 +661,9 @@ impl App {
                 let in_use = format!("{} of {}", look::memory(meter.used_mib), look::memory(meter.total_mib));
                 column![
                     row![
-                        fact(meter.name.as_str(), INK_SOFT),
+                        fact(meter.name.as_str(), Tone::Soft),
                         space().width(Fill),
-                        fact(in_use, INK)
+                        fact(in_use, Tone::Ink)
                     ],
                     look::meter(share),
                 ]
@@ -712,8 +730,8 @@ impl App {
         let column_width = (width - 2.0 * MARGIN - 2.0 * GUTTER) / 3.0;
         let heads = DEPTHS.map(|(_, heading, explanation)| {
             column![
-                container(title(heading, INK)).clip(true),
-                container(fact(explanation, INK_SOFT)).clip(true),
+                container(title(heading, Tone::Ink)).clip(true),
+                container(fact(explanation, Tone::Soft)).clip(true),
             ]
             .width(Fill)
             .into()
@@ -726,7 +744,7 @@ impl App {
                 depth = depth.push(self.thing(item, column_width));
             }
             if !any && self.sight.is_some() {
-                depth = depth.push(fact("Nothing here right now.", INK_SOFT));
+                depth = depth.push(fact("Nothing here right now.", Tone::Soft));
             }
             depth.into()
         });
@@ -743,7 +761,7 @@ impl App {
             .direction(look::scrollbar_over())
             .width(Fill)
             .height(Fill)
-            .style(look::scroll(INK))
+            .style(look::scroll(Tone::Ink))
             .into()
     }
 
@@ -752,7 +770,7 @@ impl App {
     fn asking(&self, column_width: f32) -> Option<Element<'_, Message>> {
         let mut questions = self.questions().peekable();
         questions.peek()?;
-        let mut page = column![title("Asks you", INK), space().height(4)].spacing(GAP);
+        let mut page = column![title("Asks you", Tone::Ink), space().height(4)].spacing(GAP);
         while questions.peek().is_some() {
             let three = questions
                 .by_ref()
@@ -768,7 +786,7 @@ impl App {
         let room = column_width - 2.0 * PAD - INDENT;
         let is_open = self.open_thing().is_some_and(|open| open.id == item.id);
         let square = if is_open { Square::Open } else { Square::Asks };
-        let ink = square.ink();
+        let ink = Tone::Card(square);
         let words = self.headline(item, ask);
         let asked = match look::span(self.now_secs().saturating_sub(ask.at)) {
             ago if ago.starts_with("under") => "asked just now".to_owned(),
@@ -805,7 +823,7 @@ impl App {
         let room = column_width - 2.0 * PAD - INDENT;
         let doing = self.doing(item);
         let square = self.square(item, &doing);
-        let ink = square.ink();
+        let ink = Tone::Card(square);
         let indented = |line: iced::widget::Text<'a>| row![space().width(INDENT), container(line).clip(true)];
 
         let mut lines = column![
@@ -1575,6 +1593,28 @@ impl App {
             Message::Open(Open::Thing(other.id.clone())),
         )
     }
+
+    /// The foot of the wall: the key to what each colour of a card says, and the switch
+    /// between the two modes.
+    fn key(&self) -> Element<'_, Message> {
+        let entries = Square::KEY.map(|(square, says)| {
+            row![square.sample(), fact(says, Tone::Soft)]
+                .spacing(6)
+                .align_y(Center)
+                .into()
+        });
+        let switch = Mode::BOTH.map(|(mode, words)| {
+            button(look::label(words))
+                .padding([3.0, 10.0])
+                .style(look::switch(mode == self.mode))
+                .on_press(Message::Look(mode))
+                .into()
+        });
+        let key = Row::with_children(entries).spacing(18).width(Fill);
+        container(row![key, Row::with_children(switch).spacing(2)].align_y(Center))
+            .padding([7.0, MARGIN])
+            .into()
+    }
 }
 
 /// The name of a part of a view. Space above it is what sets the part off.
@@ -1620,19 +1660,6 @@ fn link<'a>(words: impl iced::widget::text::IntoFragment<'a>, message: Message) 
         .padding(0)
         .style(look::link)
         .on_press(message)
-        .into()
-}
-
-/// The key at the foot of the wall: what each colour of a card says.
-fn key<'a>() -> Element<'a, Message> {
-    let entries = Square::KEY.map(|(square, says)| {
-        row![square.sample(), fact(says, INK_SOFT)]
-            .spacing(6)
-            .align_y(Center)
-            .into()
-    });
-    container(Row::with_children(entries).spacing(18))
-        .padding([10.0, MARGIN])
         .into()
 }
 
@@ -1847,7 +1874,7 @@ mod tests {
 
     #[test]
     fn a_click_opens_a_view_from_the_wall_or_from_the_log_and_close_closes_it() {
-        let mut app = App::new(None);
+        let mut app = App::new(None, Mode::LightGrey);
         let _ = app.update(Message::Watch(Update::Sight(Sight {
             items: vec![sandbox("debian-13-abc123")],
             ..Sight::default()
@@ -1880,7 +1907,7 @@ mod tests {
 
     #[test]
     fn a_view_keeps_what_its_sources_say_only_while_it_is_open() {
-        let mut app = App::new(Some(Open::Thing("debian-13-abc123".to_owned())));
+        let mut app = App::new(Some(Open::Thing("debian-13-abc123".to_owned())), Mode::LightGrey);
         let _ = app.update(Message::View((Want::Cards, Seen::Lines(vec!["a line".to_owned()]))));
         assert_eq!(app.seen.len(), 1);
         // Opening what is open already is not a change.
@@ -1897,7 +1924,7 @@ mod tests {
     /// the form's rules is sent, and ending the agent takes a second click.
     #[test]
     fn a_question_leads_to_its_form_and_an_end_is_asked_about_first() {
-        let mut app = App::new(None);
+        let mut app = App::new(None, Mode::LightGrey);
         let _ = app.update(Message::Watch(Update::Sight(Sight {
             items: vec![asking_worker()],
             ..Sight::default()
@@ -1933,7 +1960,7 @@ mod tests {
 
     #[test]
     fn a_square_is_in_the_colour_of_what_its_thing_does() {
-        let mut app = App::new(None);
+        let mut app = App::new(None, Mode::LightGrey);
         let square = |app: &App, item: &Item| app.square(item, &app.doing(item));
 
         let asking = asking_worker();
@@ -1977,7 +2004,7 @@ mod tests {
 
     #[test]
     fn the_top_line_counts_the_agents_that_run_and_those_that_ask() {
-        let mut app = App::new(None);
+        let mut app = App::new(None, Mode::LightGrey);
         assert_eq!(app.summary(), "Looking at what runs on this PC");
         let sees = |app: &mut App, items: Vec<Item>| {
             let _ = app.update(Message::Watch(Update::Sight(Sight {
@@ -2001,5 +2028,18 @@ mod tests {
         ended.running = false;
         sees(&mut app, vec![asking_worker(), quiet, ended]);
         assert_eq!(app.summary(), "2 agents, 1 asks you");
+    }
+
+    #[test]
+    fn the_switch_at_the_foot_puts_the_window_in_the_other_mode() {
+        let light = App::new(None, Mode::LightGrey);
+        assert!(!light.theme().extended_palette().is_dark);
+        let to_dark = clicks(&light, "Dark");
+        assert!(matches!(&to_dark[..], [Message::Look(Mode::Dark)]));
+        // Not fed to `update`, which would remember the pick in the real settings.
+        let dark = App::new(None, Mode::Dark);
+        assert!(dark.theme().extended_palette().is_dark);
+        let to_light = clicks(&dark, "Light grey");
+        assert!(matches!(&to_light[..], [Message::Look(Mode::LightGrey)]));
     }
 }

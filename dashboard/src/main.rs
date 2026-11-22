@@ -52,31 +52,33 @@ fn main() -> iced::Result {
         Some(name) => Some(app::Open::Thing((*name).to_owned())),
         None => None,
     };
-    iced::application(move || app::App::new(open.clone()), app::App::update, app::App::view)
-        .title("Heron")
-        .settings(iced::Settings {
-            default_text_size: look::SMALL.into(),
+    let mode = look::Mode::at_start();
+    iced::application(
+        move || app::App::new(open.clone(), mode),
+        app::App::update,
+        app::App::view,
+    )
+    .title("Heron")
+    .settings(iced::Settings {
+        default_text_size: look::SMALL.into(),
+        ..Default::default()
+    })
+    .window(window::Settings {
+        size: Size::new(1280.0, 800.0),
+        min_size: Some(Size::new(900.0, 560.0)),
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "heron".into(),
             ..Default::default()
-        })
-        .window(window::Settings {
-            size: Size::new(1280.0, 800.0),
-            min_size: Some(Size::new(900.0, 560.0)),
-            platform_specific: window::settings::PlatformSpecific {
-                application_id: "heron".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .font(include_bytes!("../assets/fonts/ZenKakuGothicNew-Regular.ttf").as_slice())
-        .font(include_bytes!("../assets/fonts/ZenKakuGothicNew-Medium.ttf").as_slice())
-        .font(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").as_slice())
-        .default_font(look::DEFAULT_FONT)
-        .style(|_, _| iced::theme::Style {
-            background_color: look::PAPER,
-            text_color: look::INK,
-        })
-        .subscription(app::App::subscription)
-        .run()
+        },
+        ..Default::default()
+    })
+    .font(include_bytes!("../assets/fonts/ZenKakuGothicNew-Regular.ttf").as_slice())
+    .font(include_bytes!("../assets/fonts/ZenKakuGothicNew-Medium.ttf").as_slice())
+    .font(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").as_slice())
+    .default_font(look::DEFAULT_FONT)
+    .theme(app::App::theme)
+    .subscription(app::App::subscription)
+    .run()
 }
 
 /// What the view of the item called `name` shows right now, as JSON.

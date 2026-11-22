@@ -4,7 +4,9 @@ The window shows what runs AI on this PC, and it is looked at for a second at a 
 its colours from Heron's logo (`assets/logo/`): the flat, strong colours of Japanese graphic
 design of the 1980s. On the logo the colours are only colours. In the window each one says
 something, so that a glance from across the room is enough to know what every agent is doing.
-Everything that can be clicked stands off the paper a little, like a card on a table.
+Everything that can be clicked stands off the wall a little, like a card on a table. The
+window comes in two modes, light grey and dark; the colours that say something are the same
+in both.
 
 ## Rules
 
@@ -20,15 +22,15 @@ Everything that can be clicked stands off the paper a little, like a card on a t
    | yellow `#f5b61a` | asks you something. In a view: the one thing to do next |
    | pink `#f3a0b6` | an agent has finished and waits for what you tell it next |
    | mint `#58bfae` | runs, with nothing to do |
-   | white `#fafbf8` | not running |
+   | white `#fafbf8`, in dark `#262b28` | not running |
    | navy `#223a70` | open: the thing that was clicked, and its view |
    | red `#e2452b` | ended by itself. Only ever the dash before a name, never a ground for words |
-   | paper `#eeefec`, ink `#1f2421` | the wall, and what is written on it |
+   | the wall and its ink | nothing: the wall, and what is written on it (rule 16) |
 
 3. **One ink on each card.** Paper-coloured on the dark ones (green, navy), ink on the light
-   ones (yellow, pink, mint). A white card is written in the softer ink when its thing is
-   stopped. The wall and a view each have two strengths: one for what is read first, a
-   softer one for facts.
+   ones (yellow, pink, mint). The card of what is not running is written in the wall's
+   softer ink when its thing is stopped, in its full ink when it ended by itself. The wall
+   and a view each have two strengths: one for what is read first, a softer one for facts.
 4. **Every text can be read.** Each ink has a contrast of at least 4.5 to 1 against what it
    stands on, as it is drawn, also under the pointer. That is why red carries no words:
    neither ink reaches that on it.
@@ -60,6 +62,14 @@ Everything that can be clicked stands off the paper a little, like a card on a t
 14. **Corners are rounder the larger a thing is**: 16 for the view, 12 for a card, 8 for a
     button or a field. What lies inside another thing is never rounder than it.
 15. **Words are plain and in sentence case.** Times are "12 min" and "2 h", not timestamps.
+16. **Two modes, and only the wall changes.** Light grey: the wall `#e4e6e2`, ink `#1f2421`,
+    white cards for what is not running. Dark: the wall `#181c1a`, the logo's paper
+    `#eeefec` as ink, cards for what is not running a step lighter than the wall
+    (`#262b28`). The colours of rule 2 and the navy view are the same in both. On the dark
+    wall raised things are lighter than the wall, shadows are black and stronger, and the
+    light along a card's top shows more than its shadow. The switch is at the foot of the
+    wall, at the right. The window opens in the mode picked last (kept in
+    `~/.config/heron/look`); before anything is picked, in the one the desktop prefers.
 
 ## Not allowed
 
@@ -89,10 +99,11 @@ logo's lettering. The values live in `src/look.rs`.
   thing can be kept apart from the rest of the PC; further right means further apart. At
   the foot, the key. The view of a clicked thing is a navy sheet at the right, standing
   higher than the cards; in a window narrower than 1150 pixels it takes the place of the wall.
-- **Colours:** those of rule 2, and the tones made from them: `#434b46`, the softer ink on the
-  wall; `#b9c3dc`, the softer one in a view; `#1a2d58`, what a field lies in; `#2e4783`, a
-  button that lies flat in a view; `#d9dcd6`, the groove of a meter; `#101512`, what shadows
-  are made of.
+- **Colours:** those of rule 2 and rule 16, and the tones made from them: `#434b46` and
+  `#b1b8b3`, the softer ink on the light grey and on the dark wall; `#b9c3dc`, the softer one
+  in a view; `#1a2d58`, what a field lies in; `#2e4783`, a button that lies flat in a view;
+  `#d3d6d1` and `#2f3532`, the groove of a meter; `#101512` and black, what shadows are made
+  of.
 - **Sizes:** 12, 17 and 24 pixels. They are this far apart so that they can be told from
   one another, by eye and by `measure-look.py`.
 - **Typefaces:** Zen Kaku Gothic New (regular and medium), by a Japanese foundry, cut down
@@ -105,16 +116,18 @@ logo's lettering. The values live in `src/look.rs`.
 ## Checking it
 
 `dashboard/measure-look.py picture.png …` measures pictures of the window against rules 2 to
-5: that every flat colour is one of the look's, how many inks each carries, the weakest
-contrast, and the number of text sizes. It fails when one is broken. A shadow does not
-confuse it: a ground with some of the shadow's colour mixed in is still that ground. A view
-of a virtual machine shows that machine's screen, which has colours of its own: such a
-picture is measured with `--screen`. The pictures are taken of the real window with
-init-native's `tools/shot.py`. The ones it last passed on are in `pictures/`.
+5: that every flat colour is one of the look's, in either mode, how many inks each carries,
+the weakest contrast, and the number of text sizes. It fails when one is broken. A shadow
+does not confuse it: a ground with some of the shadow's colour mixed in is still that
+ground. A view of a virtual machine shows that machine's screen, which has colours of its
+own: such a picture is measured with `--screen`. The pictures are taken of the real window
+with init-native's `tools/shot.py`, in the light grey mode, and the dark ones as
+`*-dark.png`. The ones it last passed on are in `pictures/`.
 
-Two tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
-ink on every ground it is used on, at rest, under the pointer and pressed; one in
-`src/app.rs` says which colour a thing gets for what it does.
+Three tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
+ink on every ground it is used on, in both modes, at rest, under the pointer and pressed; one
+in `src/app.rs` says which colour a thing gets for what it does; one that the switch puts
+the window in the other mode.
 
 ## The logo
 

@@ -1,6 +1,13 @@
-//! The look: the colours of the logo, on cards that stand off a paper wall. `LOOK.md` has the
-//! rules; this file is where they are kept, so that the rest of the window cannot break them
-//! by accident: every colour, size, corner and shadow used anywhere is named here.
+//! The look: the colours of the logo, on cards that stand off a wall, in two modes: light
+//! grey and dark. `LOOK.md` has the rules; this file is where they are kept, so that the rest
+//! of the window cannot break them by accident: every colour, size, corner and shadow used
+//! anywhere is named here.
+//!
+//! What changes with the mode is only the wall and what lies on it directly: its inks, the
+//! card of what is not running, the buttons and meters on it, the shadows. The colours that
+//! say what a thing is doing, and the navy view, are the same in both.
+
+use std::{fs, io, path::PathBuf, process::Command, sync::LazyLock};
 
 use iced::{
     Background, Border, Color, Element, Font, Length, Shadow, Theme, Vector, border, color,
@@ -14,7 +21,6 @@ use iced::{
 };
 
 // The eight colours of the icon. Each says one thing (see `Square`).
-/// The wall.
 pub const PAPER: Color = color!(0xeeefec);
 pub const INK: Color = color!(0x1f2421);
 pub const NAVY: Color = color!(0x223a70);
@@ -24,12 +30,8 @@ pub const PINK: Color = color!(0xf3a0b6);
 pub const MINT: Color = color!(0x58bfae);
 pub const GREEN: Color = color!(0x23603f);
 
-// The tones made from them.
-/// A card that holds what is not running: paper a step lighter, so that it stands off the wall.
-pub const WHITE: Color = color!(0xfafbf8);
-/// Facts on the wall, and everything on a card of what is not running.
-pub const INK_SOFT: Color = color!(0x434b46);
-/// What is read first in a view. A view is navy.
+// The tones of a view, the same in both modes: a view is navy.
+/// What is read first in a view.
 pub const ON_VIEW: Color = PAPER;
 /// Facts and the names of parts in a view.
 pub const ON_VIEW_SOFT: Color = color!(0xb9c3dc);
@@ -37,10 +39,202 @@ pub const ON_VIEW_SOFT: Color = color!(0xb9c3dc);
 const WELL: Color = color!(0x1a2d58);
 /// A button in a view that is not the one thing to do next: the navy a step lighter.
 const GHOST: Color = color!(0x2e4783);
-/// What shadows are made of: the ink, darker still.
-const SHADE: Color = color!(0x101512);
-/// What a meter lies in: the paper a step darker, like a groove.
-const GROOVE: Color = color!(0xd9dcd6);
+
+/// The colours of the wall and of what lies on it directly, in one mode.
+pub struct Palette {
+    /// The wall itself.
+    pub wall: Color,
+    /// What is read first on the wall.
+    pub ink: Color,
+    /// Facts on the wall, and everything on a card of what is not running.
+    pub soft: Color,
+    /// A card of what is not running or ended by itself, and the button beside the main one.
+    pub card: Color,
+    /// What a meter lies in.
+    pub groove: Color,
+    /// What shadows are made of, and how much stronger they are than in light grey.
+    shade: Color,
+    depth: f32,
+}
+
+/// Light grey and ink: the wall is the paper of the logo's middle square, a step greyer, so
+/// that the white cards of what is not running stand off it.
+pub const LIGHT_GREY: Palette = Palette {
+    wall: color!(0xe4e6e2),
+    ink: INK,
+    soft: color!(0x434b46),
+    card: color!(0xfafbf8),
+    groove: color!(0xd3d6d1),
+    shade: color!(0x101512),
+    depth: 1.0,
+};
+
+/// The night: the ink of the logo, darker still, with the paper as its ink. Raised things are
+/// lighter than the wall here, and the light along their tops shows more than their shadows.
+pub const DARK: Palette = Palette {
+    wall: color!(0x181c1a),
+    ink: PAPER,
+    soft: color!(0xb1b8b3),
+    card: color!(0x262b28),
+    groove: color!(0x2f3532),
+    shade: Color::BLACK,
+    depth: 2.4,
+};
+
+/// Which of the two palettes the window is in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Mode {
+    #[default]
+    LightGrey,
+    Dark,
+}
+
+impl Mode {
+    /// Both, in the order the switch at the foot of the wall shows them, with its words.
+    pub const BOTH: [(Self, &str); 2] = [(Self::LightGrey, "Light grey"), (Self::Dark, "Dark")];
+
+    pub fn palette(self) -> &'static Palette {
+        match self {
+            Self::LightGrey => &LIGHT_GREY,
+            Self::Dark => &DARK,
+        }
+    }
+
+    /// The mode picked last in the window; before anything is picked, the one the desktop
+    /// prefers; light grey when it says nothing.
+    pub fn at_start() -> Self {
+        let picked = choice_file().and_then(|file| fs::read_to_string(file).ok());
+        picked
+            .and_then(|word| Self::from_word(&word))
+            .or_else(desktop)
+            .unwrap_or_default()
+    }
+
+    /// Remembers `self` as the mode picked last.
+    pub fn save(self) -> io::Result<()> {
+        let file = choice_file().ok_or_else(|| io::Error::other("there is no home folder"))?;
+        if let Some(folder) = file.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        fs::write(file, self.word())
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::LightGrey => "light grey\n",
+            Self::Dark => "dark\n",
+        }
+    }
+
+    fn from_word(word: &str) -> Option<Self> {
+        Self::BOTH
+            .into_iter()
+            .map(|(mode, _)| mode)
+            .find(|mode| mode.word().trim() == word.trim())
+    }
+}
+
+/// Where the mode picked last is kept: `~/.config/heron/look`.
+fn choice_file() -> Option<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|folder| folder.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(config.join("heron").join("look"))
+}
+
+/// What the desktop prefers, as it tells every program through its settings portal. It is
+/// asked once, as the window opens, and not waited on for more than a second.
+fn desktop() -> Option<Mode> {
+    let out = Command::new("busctl")
+        .args([
+            "--user",
+            "--timeout=1",
+            "call",
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Settings",
+            "ReadOne",
+            "ss",
+            "org.freedesktop.appearance",
+            "color-scheme",
+        ])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| preferred(&String::from_utf8_lossy(&out.stdout)))
+        .flatten()
+}
+
+/// The portal's answer, "v u 1": 1 prefers dark, 2 prefers light, 0 says nothing.
+fn preferred(answer: &str) -> Option<Mode> {
+    match answer.split_whitespace().last()? {
+        "1" => Some(Mode::Dark),
+        "2" => Some(Mode::LightGrey),
+        _ => None,
+    }
+}
+
+/// The Iced theme of a mode, made once: Iced asks for it on every frame.
+pub fn theme(mode: Mode) -> Theme {
+    static THEMES: LazyLock<[Theme; 2]> = LazyLock::new(|| {
+        Mode::BOTH.map(|(mode, words)| {
+            let palette = mode.palette();
+            Theme::custom(
+                format!("Heron, {words}"),
+                iced::theme::Palette {
+                    background: palette.wall,
+                    text: palette.ink,
+                    primary: NAVY,
+                    success: GREEN,
+                    warning: YELLOW,
+                    danger: RED,
+                },
+            )
+        })
+    });
+    THEMES[mode as usize].clone()
+}
+
+/// The palette of the mode the window is in, told by the theme every style is given.
+fn palette(theme: &Theme) -> &'static Palette {
+    match theme.extended_palette().is_dark {
+        true => &DARK,
+        false => &LIGHT_GREY,
+    }
+}
+
+/// The colour some words are written in, by what they are; worked out for the mode the
+/// window is in when they are drawn.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tone {
+    /// What is read first on the wall.
+    Ink,
+    /// Facts on the wall.
+    Soft,
+    /// Everything on a card of this colour.
+    Card(Square),
+    /// A colour that is the same in both modes: those of a view.
+    Fixed(Color),
+}
+
+impl From<Color> for Tone {
+    fn from(colour: Color) -> Self {
+        Self::Fixed(colour)
+    }
+}
+
+impl Tone {
+    fn of(self, palette: &Palette) -> Color {
+        match self {
+            Self::Ink => palette.ink,
+            Self::Soft => palette.soft,
+            Self::Card(square) => square.ink(palette),
+            Self::Fixed(colour) => colour,
+        }
+    }
+}
 
 /// The three sizes, far enough apart to be told from one another at a glance.
 pub const SMALL: f32 = 12.0;
@@ -106,55 +300,62 @@ impl Square {
         (Self::Open, "open"),
     ];
 
-    pub fn ground(self) -> Color {
+    /// The colour of its card. Only what does not run lies on a card of the wall's own kind.
+    pub fn ground(self, palette: &Palette) -> Color {
         match self {
             Self::AtWork => GREEN,
             Self::Asks => YELLOW,
             Self::Waits => PINK,
             Self::Runs => MINT,
-            Self::Stopped | Self::Ended => WHITE,
+            Self::Stopped | Self::Ended => palette.card,
             Self::Open => NAVY,
         }
     }
 
     /// The one ink everything on the card is written in.
-    pub fn ink(self) -> Color {
+    pub fn ink(self, palette: &Palette) -> Color {
         match self {
             Self::AtWork | Self::Open => PAPER,
-            Self::Asks | Self::Waits | Self::Runs | Self::Ended => INK,
-            Self::Stopped => INK_SOFT,
+            Self::Asks | Self::Waits | Self::Runs => INK,
+            Self::Ended => palette.ink,
+            Self::Stopped => palette.soft,
         }
     }
 
     /// The dash before the name. Red is never a ground for words: it only marks what ended.
     pub fn dash<'a, Message: 'a>(self) -> Element<'a, Message> {
         match self {
-            Self::Stopped => dash(INK_SOFT, false),
-            Self::Ended => dash(RED, true),
-            _ => dash(self.ink(), true),
+            Self::Stopped => dash(Tone::Soft, false),
+            Self::Ended => dash(Tone::Fixed(RED), true),
+            _ => dash(Tone::Card(self), true),
         }
     }
 
     /// The card's colour in small, for the key: a square as in the logo. A red dash for what
-    /// ended by itself, since its card is as white as a stopped one's.
+    /// ended by itself, since its card is the same as a stopped one's.
     pub fn sample<'a, Message: 'a>(self) -> Element<'a, Message> {
-        let edge = match self {
-            Self::Ended => return dash(RED, true),
-            Self::Stopped => INK_SOFT,
-            _ => self.ground(),
-        };
+        if self == Self::Ended {
+            return dash(Tone::Fixed(RED), true);
+        }
         container(space())
             .width(Length::Fixed(12.0))
             .height(Length::Fixed(12.0))
-            .style(move |_: &Theme| container::Style {
-                background: Some(self.ground().into()),
-                border: Border {
-                    color: edge,
-                    width: 1.0,
-                    radius: 0.0.into(),
-                },
-                snap: true,
-                ..Default::default()
+            .style(move |theme: &Theme| {
+                let palette = palette(theme);
+                let edge = match self {
+                    Self::Stopped => palette.soft,
+                    _ => self.ground(palette),
+                };
+                container::Style {
+                    background: Some(self.ground(palette).into()),
+                    border: Border {
+                        color: edge,
+                        width: 1.0,
+                        radius: 0.0.into(),
+                    },
+                    snap: true,
+                    ..Default::default()
+                }
             })
             .into()
     }
@@ -168,9 +369,16 @@ fn words<'a>(words: impl text::IntoFragment<'a>, size: f32, line: f32, font: Fon
         .wrapping(Wrapping::None)
 }
 
+/// `text` in `tone`, worked out when it is drawn.
+fn toned(text: Text<'_>, tone: Tone) -> Text<'_> {
+    text.style(move |theme: &Theme| text::Style {
+        color: Some(tone.of(palette(theme))),
+    })
+}
+
 /// A fact about something, in the small size.
-pub fn fact<'a>(text: impl text::IntoFragment<'a>, tone: Color) -> Text<'a> {
-    linked(text).color(tone)
+pub fn fact<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
+    toned(linked(text), tone.into())
 }
 
 /// Words that can be clicked. They take their colour from `link`, which changes it under
@@ -186,18 +394,18 @@ pub fn label<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
 }
 
 /// What something is called.
-pub fn name<'a>(text: impl text::IntoFragment<'a>, tone: Color) -> Text<'a> {
-    words(text, BODY, 24.0, sans(Weight::Medium)).color(tone)
+pub fn name<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
+    toned(words(text, BODY, 24.0, sans(Weight::Medium)), tone.into())
 }
 
 /// The name of a part of the wall, or the one name a view is about.
-pub fn title<'a>(text: impl text::IntoFragment<'a>, tone: Color) -> Text<'a> {
-    words(text, LARGE, 31.0, sans(Weight::Medium)).color(tone)
+pub fn title<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
+    toned(words(text, LARGE, 31.0, sans(Weight::Medium)), tone.into())
 }
 
 /// Something that is typed into a shell: a command, a path, a line a program printed.
-pub fn typed<'a>(text: impl text::IntoFragment<'a>, tone: Color) -> Text<'a> {
-    typed_linked(text).color(tone)
+pub fn typed<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
+    toned(typed_linked(text), tone.into())
 }
 
 /// A path or a command that can be clicked. Takes its colour from `link`, like `linked`.
@@ -207,18 +415,21 @@ pub fn typed_linked<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
 
 /// The dash of the logo's name, before the name of a thing: filled for what runs, an
 /// outline for what does not.
-fn dash<'a, Message: 'a>(ink: Color, filled: bool) -> Element<'a, Message> {
+fn dash<'a, Message: 'a>(tone: Tone, filled: bool) -> Element<'a, Message> {
     container(space())
         .width(Length::Fixed(14.0))
         .height(Length::Fixed(5.0))
-        .style(move |_: &Theme| container::Style {
-            background: filled.then_some(Background::Color(ink)),
-            border: Border {
-                color: ink,
-                width: 1.0,
-                radius: 0.0.into(),
-            },
-            ..Default::default()
+        .style(move |theme: &Theme| {
+            let ink = tone.of(palette(theme));
+            container::Style {
+                background: filled.then_some(Background::Color(ink)),
+                border: Border {
+                    color: ink,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            }
         })
         .into()
 }
@@ -228,9 +439,9 @@ fn dash<'a, Message: 'a>(ink: Color, filled: bool) -> Element<'a, Message> {
 /// and in numbers beside it.
 pub fn meter<'a, Message: 'a>(share: f32) -> Element<'a, Message> {
     let filled = (share.clamp(0.0, 1.0) * 1000.0).round() as u16;
-    let part = |colour: Color| {
-        move |_: &Theme| container::Style {
-            background: Some(colour.into()),
+    let part = |of: fn(&Palette) -> Color| {
+        move |theme: &Theme| container::Style {
+            background: Some(of(palette(theme)).into()),
             border: border::rounded(3),
             snap: true,
             ..Default::default()
@@ -241,12 +452,15 @@ pub fn meter<'a, Message: 'a>(share: f32) -> Element<'a, Message> {
         let ink = container(space())
             .width(Length::FillPortion(filled))
             .height(Length::Fill);
-        bar = bar.push(ink.style(part(INK)));
+        bar = bar.push(ink.style(part(|palette| palette.ink)));
     }
     if filled < 1000 {
         bar = bar.push(space().width(Length::FillPortion(1000 - filled)));
     }
-    container(bar).width(Length::Fill).style(part(GROOVE)).into()
+    container(bar)
+        .width(Length::Fill)
+        .style(part(|palette| palette.groove))
+        .into()
 }
 
 fn mixed(colour: Color, with: Color, share: f32) -> Color {
@@ -264,10 +478,11 @@ fn pressed(colour: Color) -> Color {
     mixed(colour, Color::BLACK, 0.06)
 }
 
-/// The shadow of something that stands off its ground: how strong, how far down, how soft.
-fn shade(strength: f32, down: f32, blur: f32) -> Shadow {
+/// The shadow of something that stands off its ground: how strong (in light grey), how far
+/// down, how soft.
+fn shade(palette: &Palette, strength: f32, down: f32, blur: f32) -> Shadow {
     Shadow {
-        color: SHADE.scale_alpha(strength),
+        color: palette.shade.scale_alpha((strength * palette.depth).min(1.0)),
         offset: Vector::new(0.0, down),
         blur_radius: blur,
     }
@@ -290,21 +505,26 @@ fn rim(face: Color, round: f32, shadow: Shadow) -> container::Style {
 
 /// A thing on the wall: a card of its colour that can be opened. Its rim goes around it.
 pub fn card_rim(of: Square) -> impl Fn(&Theme) -> container::Style {
-    move |_| rim(of.ground(), ROUND_CARD, shade(0.13, 8.0, 28.0))
+    move |theme| {
+        let palette = palette(theme);
+        rim(of.ground(palette), ROUND_CARD, shade(palette, 0.13, 8.0, 28.0))
+    }
 }
 
 /// The face of a card. Under the pointer it rises, which shows in its shadow, and it sinks
 /// back when pressed. Its colour is what the thing is doing, and stays.
 pub fn card(of: Square) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
+    move |theme, status| {
+        let palette = palette(theme);
+        let face = of.ground(palette);
         let (ground, shadow) = match status {
-            button::Status::Hovered => (lit(of.ground()), shade(0.26, 5.0, 12.0)),
-            button::Status::Pressed => (pressed(of.ground()), shade(0.22, 0.5, 2.0)),
-            _ => (of.ground(), shade(0.20, 1.5, 4.0)),
+            button::Status::Hovered => (lit(face), shade(palette, 0.26, 5.0, 12.0)),
+            button::Status::Pressed => (pressed(face), shade(palette, 0.22, 0.5, 2.0)),
+            _ => (face, shade(palette, 0.20, 1.5, 4.0)),
         };
         button::Style {
             background: Some(ground.into()),
-            text_color: of.ink(),
+            text_color: of.ink(palette),
             border: border::rounded(ROUND_CARD),
             shadow,
             snap: true,
@@ -313,15 +533,15 @@ pub fn card(of: Square) -> impl Fn(&Theme, button::Status) -> button::Style {
 }
 
 /// The view of what was clicked: a navy sheet that stands higher than the cards.
-pub fn view_rim(_: &Theme) -> container::Style {
-    rim(NAVY, ROUND_VIEW, shade(0.22, 12.0, 44.0))
+pub fn view_rim(theme: &Theme) -> container::Style {
+    rim(NAVY, ROUND_VIEW, shade(palette(theme), 0.22, 12.0, 44.0))
 }
 
-pub fn view(_: &Theme) -> container::Style {
+pub fn view(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(NAVY.into()),
         border: border::rounded(ROUND_VIEW),
-        shadow: shade(0.25, 2.0, 6.0),
+        shadow: shade(palette(theme), 0.25, 2.0, 6.0),
         ..Default::default()
     }
 }
@@ -329,9 +549,10 @@ pub fn view(_: &Theme) -> container::Style {
 /// A kind of button.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Press {
-    /// On the wall: the way to something new.
+    /// On the wall: the way to something new. In the wall's ink, which is dark on the light
+    /// grey wall and light on the dark one.
     Main,
-    /// On the wall, beside it.
+    /// On the wall, beside it: on a card's tone.
     Second,
     /// In a view: the one thing to do next. Yellow, like the card of what asks.
     Go,
@@ -340,19 +561,21 @@ pub enum Press {
 }
 
 impl Press {
-    fn face(self) -> Color {
+    fn face(self, palette: &Palette) -> Color {
         match self {
-            Self::Main => INK,
-            Self::Second => WHITE,
+            Self::Main => palette.ink,
+            Self::Second => palette.card,
             Self::Go => YELLOW,
             Self::Plain => GHOST,
         }
     }
 
-    fn ink(self) -> Color {
+    fn ink(self, palette: &Palette) -> Color {
         match self {
-            Self::Main | Self::Plain => PAPER,
-            Self::Second | Self::Go => INK,
+            Self::Main => palette.wall,
+            Self::Second => palette.ink,
+            Self::Go => INK,
+            Self::Plain => ON_VIEW,
         }
     }
 
@@ -363,25 +586,50 @@ impl Press {
 
 /// What goes around a button. One that does not stand off its ground has nothing around it.
 pub fn press_rim(kind: Press) -> impl Fn(&Theme) -> container::Style {
-    move |_| match kind.is_raised() {
-        true => rim(kind.face(), ROUND_BUTTON, shade(0.16, 3.0, 10.0)),
-        false => container::Style::default(),
+    move |theme| {
+        let palette = palette(theme);
+        match kind.is_raised() {
+            true => rim(kind.face(palette), ROUND_BUTTON, shade(palette, 0.16, 3.0, 10.0)),
+            false => container::Style::default(),
+        }
     }
 }
 
 /// The face of a button: lighter under the pointer, darker and lower while pressed.
 pub fn press(kind: Press) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
+    move |theme, status| {
+        let palette = palette(theme);
+        let face = kind.face(palette);
         let (ground, shadow) = match status {
-            button::Status::Hovered => (lit(kind.face()), shade(0.24, 2.0, 5.0)),
-            button::Status::Pressed => (pressed(kind.face()), Shadow::default()),
-            _ => (kind.face(), shade(0.22, 1.0, 2.0)),
+            button::Status::Hovered => (lit(face), shade(palette, 0.24, 2.0, 5.0)),
+            button::Status::Pressed => (pressed(face), Shadow::default()),
+            _ => (face, shade(palette, 0.22, 1.0, 2.0)),
         };
         button::Style {
             background: Some(ground.into()),
-            text_color: kind.ink(),
+            text_color: kind.ink(palette),
             border: border::rounded(ROUND_BUTTON),
             shadow: if kind.is_raised() { shadow } else { Shadow::default() },
+            snap: true,
+        }
+    }
+}
+
+/// One half of the switch between the modes, flat on the wall. The mode the window is in is
+/// filled with the wall's ink; the other lies in a groove under the pointer.
+pub fn switch(is_on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let palette = palette(theme);
+        let (background, text_color) = match (is_on, status) {
+            (true, _) => (Some(palette.ink), palette.wall),
+            (false, button::Status::Hovered | button::Status::Pressed) => (Some(palette.groove), palette.ink),
+            (false, _) => (None, palette.soft),
+        };
+        button::Style {
+            background: background.map(Background::Color),
+            text_color,
+            border: border::rounded(ROUND_BUTTON),
+            shadow: Shadow::default(),
             snap: true,
         }
     }
@@ -481,14 +729,14 @@ pub fn list(_: &Theme, _: pick_list::Status) -> pick_list::Style {
 }
 
 /// The answers of an open list: the one under the pointer lies on a button's tone.
-pub fn menu(_: &Theme) -> menu::Style {
+pub fn menu(theme: &Theme) -> menu::Style {
     menu::Style {
         background: WELL.into(),
         border: border::rounded(ROUND_BUTTON),
         text_color: ON_VIEW,
         selected_text_color: ON_VIEW,
         selected_background: GHOST.into(),
-        shadow: shade(0.3, 6.0, 16.0),
+        shadow: shade(palette(theme), 0.3, 6.0, 16.0),
     }
 }
 
@@ -505,15 +753,16 @@ pub fn scrollbar_over() -> scrollable::Direction {
     scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(3).scroller_width(3).margin(4))
 }
 
-/// A scroll bar with no rail, in `colour`.
-pub fn scroll(colour: Color) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
+/// A scroll bar with no rail, in `tone`.
+pub fn scroll(tone: impl Into<Tone>) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
+    let tone = tone.into();
     move |theme, status| {
         let mut style = scrollable::default(theme, status);
         style.container = container::Style::default();
         for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
             rail.background = None;
             rail.border = Border::default();
-            rail.scroller.background = colour.scale_alpha(0.5).into();
+            rail.scroller.background = tone.of(palette(theme)).scale_alpha(0.5).into();
             rail.scroller.border = border::rounded(2);
         }
         style
@@ -595,10 +844,25 @@ mod tests {
         assert_eq!(span(3 * 86_400), "3 d");
     }
 
-    /// The rule of LOOK.md that every text can be read, for the colours as they are asked
-    /// for, also under the pointer and while pressed. `measure-look.py` checks them again as
-    /// they are drawn, which is a little weaker: hence more is asked for here than the 4.5
-    /// to 1 of the rule.
+    #[test]
+    fn the_mode_follows_what_was_picked_and_else_what_the_desktop_prefers() {
+        assert_eq!(preferred("v u 1\n"), Some(Mode::Dark));
+        assert_eq!(preferred("v u 2\n"), Some(Mode::LightGrey));
+        assert_eq!(preferred("v u 0\n"), None);
+        for (mode, _) in Mode::BOTH {
+            assert_eq!(Mode::from_word(mode.word()), Some(mode));
+        }
+        assert_eq!(Mode::from_word("sepia"), None);
+        // Each theme tells its own palette to the styles.
+        for (mode, _) in Mode::BOTH {
+            assert_eq!(palette(&theme(mode)).wall, mode.palette().wall);
+        }
+    }
+
+    /// The rule of LOOK.md that every text can be read, in both modes, for the colours as
+    /// they are asked for, also under the pointer and while pressed. `measure-look.py` checks
+    /// them again as they are drawn, which is a little weaker: hence more is asked for here
+    /// than the 4.5 to 1 of the rule.
     #[test]
     fn every_ink_can_be_read_on_the_ground_it_is_used_on() {
         fn luminance(colour: Color) -> f32 {
@@ -615,27 +879,34 @@ mod tests {
             let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
             a.max(b) / a.min(b)
         };
-        // Cards and buttons change their tone under the pointer and while pressed.
-        let on_cards = Square::KEY.map(|(square, _)| (square.ink(), square.ground()));
-        let on_buttons = [Press::Main, Press::Second, Press::Go, Press::Plain].map(|kind| (kind.ink(), kind.face()));
-        let pressable = on_cards.into_iter().chain(on_buttons);
-        let pressable =
-            pressable.flat_map(|(ink, ground)| [ground, lit(ground), pressed(ground)].map(|ground| (ink, ground)));
-        let elsewhere = [
-            (INK, PAPER),
-            (INK_SOFT, PAPER),
-            (ON_VIEW, NAVY),
-            (ON_VIEW_SOFT, NAVY),
-            (YELLOW, NAVY),
-            (ON_VIEW, WELL),
-            (ON_VIEW_SOFT, WELL),
-        ];
-        for (ink, ground) in pressable.chain(elsewhere) {
-            assert!(
-                contrast(ink, ground) >= 5.5,
-                "{ink:?} on {ground:?} is {}",
-                contrast(ink, ground)
-            );
+        for (mode, words) in Mode::BOTH {
+            let palette = mode.palette();
+            // Cards and buttons change their tone under the pointer and while pressed.
+            let on_cards = Square::KEY.map(|(square, _)| (square.ink(palette), square.ground(palette)));
+            let on_buttons = [Press::Main, Press::Second, Press::Go, Press::Plain]
+                .map(|kind| (kind.ink(palette), kind.face(palette)));
+            let pressable = on_cards.into_iter().chain(on_buttons);
+            let pressable =
+                pressable.flat_map(|(ink, ground)| [ground, lit(ground), pressed(ground)].map(|ground| (ink, ground)));
+            let elsewhere = [
+                (palette.ink, palette.wall),
+                (palette.soft, palette.wall),
+                // The switch between the modes.
+                (palette.wall, palette.ink),
+                (palette.ink, palette.groove),
+                (ON_VIEW, NAVY),
+                (ON_VIEW_SOFT, NAVY),
+                (YELLOW, NAVY),
+                (ON_VIEW, WELL),
+                (ON_VIEW_SOFT, WELL),
+            ];
+            for (ink, ground) in pressable.chain(elsewhere) {
+                assert!(
+                    contrast(ink, ground) >= 5.5,
+                    "{words}: {ink:?} on {ground:?} is {}",
+                    contrast(ink, ground)
+                );
+            }
         }
     }
 }
