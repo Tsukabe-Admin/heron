@@ -1,12 +1,19 @@
 //! A window that shows everything on this PC that runs AI or is run by one: agents, the
 //! programs that run language models, containers and virtual machines.
 //!
-//! It only reads, so it works whether or not an agent or an MCP server is running.
+//! It works whether or not an agent or an MCP server is running. Looking changes nothing;
+//! three things are done on purpose, from a thing's view: answering an agent's question,
+//! giving an agent a task (`--worker` is the program that keeps such an agent), and ending
+//! a program.
+//!
 //! `--json` prints what it sees, and `--view <name>` what the view of one thing shows, both
 //! from the same code the window uses. `<name>` alone opens the window with that thing's
-//! view open, and `--log` with the log of what agents did in sandboxes.
+//! view open, `--log` with the log of what agents did in sandboxes, and `--task` with the
+//! view where a task for a new agent is written.
 
 mod app;
+mod end;
+mod form;
 mod history;
 mod look;
 mod lookout;
@@ -14,31 +21,35 @@ mod model;
 mod sight;
 mod sources;
 mod view;
+mod worker;
 
 use anyhow::Context;
 use iced::{Size, window};
 
 fn main() -> iced::Result {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let printed = match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["--json"] => Some(lookout::once().and_then(|sight| Ok(serde_json::to_string_pretty(&sight)?))),
-        ["--view", name] => Some(view_of(name)),
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let done = match arguments[..] {
+        ["--json"] => Some(lookout::once().and_then(|sight| {
+            println!("{}", serde_json::to_string_pretty(&sight)?);
+            Ok(())
+        })),
+        ["--view", name] => Some(view_of(name).map(|json| println!("{json}"))),
+        ["--worker", id, folder] => Some(worker::keep(id, folder)),
         _ => None,
     };
-    match printed {
-        Some(Ok(json)) => {
-            println!("{json}");
-            return Ok(());
-        }
+    match done {
+        Some(Ok(())) => return Ok(()),
         Some(Err(error)) => {
             eprintln!("{error:#}");
             std::process::exit(1);
         }
         None => {}
     }
-    let open = match arguments.first().map(String::as_str) {
-        Some("--log") => Some(app::Open::Log),
-        Some(name) => Some(app::Open::Thing(name.to_owned())),
+    let open = match arguments.first() {
+        Some(&"--log") => Some(app::Open::Log),
+        Some(&"--task") => Some(app::Open::NewTask),
+        Some(name) => Some(app::Open::Thing((*name).to_owned())),
         None => None,
     };
     iced::application(move || app::App::new(open.clone()), app::App::update, app::App::view)

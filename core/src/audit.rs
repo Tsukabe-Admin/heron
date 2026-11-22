@@ -24,11 +24,7 @@ const MAX_ARGUMENT_CHARS: usize = 4096;
 const MAX_SUMMARY_CHARS: usize = 500;
 
 pub fn path() -> Result<PathBuf> {
-    let state_dir = match std::env::var_os("XDG_STATE_HOME").filter(|dir| !dir.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".local/state"),
-    };
-    Ok(state_dir.join("heron/actions.jsonl"))
+    Ok(crate::state_dir()?.join("actions.jsonl"))
 }
 
 fn open(path: &Path) -> Result<File> {

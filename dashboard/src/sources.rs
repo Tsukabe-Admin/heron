@@ -8,3 +8,4 @@ pub mod ollama;
 pub mod omp;
 pub mod procs;
 pub mod tern;
+pub mod workers;

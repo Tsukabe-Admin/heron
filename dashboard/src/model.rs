@@ -1,9 +1,10 @@
 //! One shape for everything the window shows: an agent, a program that runs a language
 //! model, a container, a virtual machine. Whatever a thing is, it says how far it is kept
-//! apart from the rest of the PC, who started it, what it uses and what it is doing now.
+//! apart from the rest of the PC, who started it, what it uses, what it is doing now, and
+//! whether and how the window can end it.
 
 use heron_core::incus::Usage;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// How far a thing is kept apart from the rest of the PC. The wall is grouped by this.
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -59,6 +60,74 @@ pub struct Item {
     /// When it last did something, in seconds since 1970.
     pub since: Option<u64>,
     pub detail: Detail,
+    /// How the window ends it, when it can.
+    pub ending: Option<Ending>,
+}
+
+/// How the window ends a thing.
+#[derive(Serialize, Clone, PartialEq, Eq, Hash, Debug)]
+#[serde(tag = "how", rename_all = "kebab-case")]
+pub enum Ending {
+    /// A program: asked to stop, and made to when it has not within a few seconds. `started`
+    /// (in clock ticks since the PC started) makes sure it is still the same program, and
+    /// not a new one that was given its number.
+    Process { pid: u32, started: u64 },
+    /// An agent Heron started: the program that keeps it closes it.
+    Worker { id: String },
+    /// A program that a systemd service of the user keeps running: ending only the program
+    /// would have it started again, so the service is stopped.
+    UserService { unit: String },
+    /// A program the system keeps running. Only root can stop it, so the window says how.
+    SystemService { unit: String },
+}
+
+/// A question an agent waits on an answer to.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Ask {
+    /// The name OMP gave the question, when the window can answer it: for an agent Heron
+    /// started. `None` for an agent in a terminal, which takes its answer only there.
+    pub id: Option<String>,
+    /// When it was asked, in seconds since 1970.
+    pub at: u64,
+    pub prompt: Prompt,
+}
+
+/// What a question looks like.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Prompt {
+    /// The `ask` tool's question: a whole HTML form.
+    Form { html: String },
+    /// Pick one of a few answers. A tool that waits for approval asks this way.
+    Pick { title: String, options: Vec<String> },
+    /// Yes or no.
+    Confirm { title: String, message: String },
+    /// Some text: one line, or several when `lines`.
+    Write {
+        title: String,
+        placeholder: Option<String>,
+        prefill: Option<String>,
+        lines: bool,
+    },
+}
+
+/// What only an agent Heron started has.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct Worker {
+    pub id: String,
+    /// What it was asked to do.
+    pub task: String,
+    /// What it said when it last finished a turn.
+    pub said: Option<String>,
+    /// Why it ended, when it ended by itself.
+    pub ended: Option<String>,
+}
+
+/// A program an agent started that is still running.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct Helper {
+    pub command: String,
+    pub ending: Ending,
 }
 
 /// Rounded to what a person can see, so that a change too small to notice does not redraw
@@ -86,8 +155,12 @@ pub enum Detail {
         session_file: Option<String>,
         /// The last command it ran or file it changed: "bash cargo test".
         last_deed: Option<String>,
-        /// Programs it started that are still running, as command lines.
-        helpers: Vec<String>,
+        /// Programs it started that are still running.
+        helpers: Vec<Helper>,
+        /// Questions it waits on answers to, oldest first.
+        asks: Vec<Ask>,
+        /// Set when Heron started it.
+        worker: Option<Worker>,
     },
     Model {
         /// `ollama`, `lm-studio`, or the program's own name.

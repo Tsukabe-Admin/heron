@@ -260,6 +260,7 @@ mod tests {
             active: false,
             since: None,
             detail,
+            ending: None,
         };
         let incus = || Detail::Incus {
             project: "ai-sandbox".to_owned(),

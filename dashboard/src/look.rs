@@ -3,11 +3,13 @@
 //! size and typeface used anywhere is named here.
 
 use iced::{
-    Background, Border, Color, Element, Font, Length, Theme, color,
+    Background, Border, Color, Element, Font, Length, Shadow, Theme, color,
     font::{Family, Weight},
+    overlay::menu,
     widget::{
-        button, container, scrollable, space,
+        button, checkbox, container, pick_list, radio, scrollable, space,
         text::{self, LineHeight, Text, Wrapping},
+        text_editor, text_input,
     },
 };
 
@@ -31,7 +33,8 @@ pub const BODY: f32 = 17.0;
 pub const LARGE: f32 = 24.0;
 
 const SANS: &str = "Zen Kaku Gothic New";
-const MONO: Font = Font {
+/// For what is typed into a shell; fields that take a path use it too.
+pub const MONO: Font = Font {
     family: Family::Name("JetBrains Mono"),
     ..Font::DEFAULT
 };
@@ -81,7 +84,12 @@ pub fn title<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
 
 /// Something that is typed into a shell: a command, a path, a line a program printed.
 pub fn typed<'a>(text: impl text::IntoFragment<'a>, tone: Color) -> Text<'a> {
-    words(text, SMALL, 17.0, MONO).color(tone)
+    typed_linked(text).color(tone)
+}
+
+/// A path or a command that can be clicked. Takes its colour from `link`, like `linked`.
+pub fn typed_linked<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
+    words(text, SMALL, 17.0, MONO)
 }
 
 /// A filled circle for what runs, in the accent while it is at work; a ring for what does not.
@@ -141,6 +149,88 @@ pub fn entry(_: &Theme, status: button::Status) -> button::Style {
         background: lit.then(|| PAPER.into()),
         text_color: INK,
         ..Default::default()
+    }
+}
+
+/// What a field is drawn with: the paper's tone, lying on the sheet. No frame: the change
+/// of tone is the field's edge, and the text cursor says which one is being typed into.
+const FIELD: Background = Background::Color(PAPER);
+/// Text marked in a field.
+const MARKED: Color = Color::from_rgba(0.12, 0.14, 0.13, 0.18);
+
+/// A field to type a line into.
+pub fn field(_: &Theme, _: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        background: FIELD,
+        border: Border::default(),
+        icon: INK_SOFT,
+        placeholder: INK_FAINT,
+        value: INK,
+        selection: MARKED,
+    }
+}
+
+/// A field to type several lines into.
+pub fn area(_: &Theme, _: text_editor::Status) -> text_editor::Style {
+    text_editor::Style {
+        background: FIELD,
+        border: Border::default(),
+        placeholder: INK_FAINT,
+        value: INK,
+        selection: MARKED,
+    }
+}
+
+/// One of several answers of which one is picked: a ring, filled when picked.
+pub fn choice(_: &Theme, status: radio::Status) -> radio::Style {
+    let hovered = matches!(status, radio::Status::Hovered { .. });
+    radio::Style {
+        background: FIELD,
+        dot_color: INK,
+        border_width: 1.0,
+        border_color: if hovered { INK } else { INK_SOFT },
+        text_color: Some(INK),
+    }
+}
+
+/// One of several answers of which any can be picked: a square, filled when picked.
+pub fn tick(_: &Theme, status: checkbox::Status) -> checkbox::Style {
+    let (checked, hovered) = match status {
+        checkbox::Status::Active { is_checked } | checkbox::Status::Disabled { is_checked } => (is_checked, false),
+        checkbox::Status::Hovered { is_checked } => (is_checked, true),
+    };
+    checkbox::Style {
+        background: if checked { INK.into() } else { FIELD },
+        icon_color: PAPER,
+        border: Border {
+            color: if checked || hovered { INK } else { INK_SOFT },
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        text_color: Some(INK),
+    }
+}
+
+/// A list that opens to pick one answer from.
+pub fn list(_: &Theme, _: pick_list::Status) -> pick_list::Style {
+    pick_list::Style {
+        text_color: INK,
+        placeholder_color: INK_FAINT,
+        handle_color: INK_SOFT,
+        background: FIELD,
+        border: Border::default(),
+    }
+}
+
+/// The answers of an open list: on the paper's tone, the one under the pointer on the sheet's.
+pub fn menu(_: &Theme) -> menu::Style {
+    menu::Style {
+        background: FIELD,
+        border: Border::default(),
+        text_color: INK,
+        selected_text_color: INK,
+        selected_background: SHEET.into(),
+        shadow: Shadow::default(),
     }
 }
 

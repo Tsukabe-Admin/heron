@@ -2,13 +2,17 @@
 //! sees has changed. Every message redraws the window, so "nothing new" says nothing.
 //!
 //! Incus, Docker and Tern tell when something changes (see `sources::feed`), so they are
-//! asked only then. What has no such feed is looked at every few seconds: the process
-//! table, Ollama, and the numbers that move by themselves (how busy things are).
+//! asked only then; so are the agents Heron started, whose keepers write a new report on
+//! every change. What has no such feed is looked at every few seconds: the process table,
+//! Ollama, and the numbers that move by themselves (how busy things are).
 
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    sync::mpsc::{self as wake, RecvTimeoutError},
+    sync::{
+        Mutex,
+        mpsc::{self as wake, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -22,7 +26,7 @@ use iced::futures::channel::mpsc;
 use crate::{
     model::{Sight, SourceState},
     sight::{self, Facts, Load},
-    sources::{docker, feed, gpu, ollama, omp, procs::Scanner, tern},
+    sources::{docker, feed, gpu, ollama, omp, procs::Scanner, tern, workers},
 };
 
 /// How long the lookout sleeps when no feed has news. The action log is checked this often,
@@ -52,16 +56,30 @@ enum Src {
     Docker,
     Ollama,
     Cards,
+    Workers,
 }
 
-const ALL: [Src; 6] = [
+const ALL: [Src; 7] = [
     Src::Processes,
     Src::Tern,
     Src::Incus,
     Src::Docker,
     Src::Ollama,
     Src::Cards,
+    Src::Workers,
 ];
+
+/// How the window asks the lookout to look again at once, after it has ended something or
+/// started an agent. Set while a lookout runs.
+static POKE: Mutex<Option<wake::Sender<Src>>> = Mutex::new(None);
+
+/// Asks the lookout to look at the processes and the agents Heron started again now.
+pub fn look_again() {
+    if let Some(poke) = POKE.lock().ok().as_deref().and_then(Option::as_ref) {
+        let _ = poke.send(Src::Processes);
+        let _ = poke.send(Src::Workers);
+    }
+}
 
 /// The feeds: the program that prints a line per change, and what to ask again after one.
 const FEEDS: [(Src, &str, &[&str]); 3] = [
@@ -105,6 +123,9 @@ pub fn start(_: &()) -> mpsc::UnboundedReceiver<Update> {
 fn run(sender: &mpsc::UnboundedSender<Update>) {
     let Ok(mut lookout) = Lookout::new() else { return };
     let (poke, pokes) = wake::channel();
+    if let Ok(mut slot) = POKE.lock() {
+        *slot = Some(poke.clone());
+    }
     for (source, program, args) in FEEDS {
         let poke = poke.clone();
         feed::follow(program, args, move || poke.send(source).is_ok());
@@ -112,7 +133,13 @@ fn run(sender: &mpsc::UnboundedSender<Update>) {
     let mut log = audit::Tail::of_log(BACKLOG_BYTES).ok();
     let mut news: HashSet<Src> = ALL.into();
     let mut shown = None;
+    let mut workers_at = workers::changed_at();
     while !sender.is_closed() {
+        let changed = workers::changed_at();
+        if changed != workers_at {
+            workers_at = changed;
+            news.insert(Src::Workers);
+        }
         // A log that cannot be read is tried again on the next round.
         let entries = log.as_mut().and_then(|log| log.read_new().ok()).unwrap_or_default();
         if !entries.is_empty() {
@@ -172,6 +199,8 @@ struct Lookout {
     deeds_at: HashMap<String, SystemTime>,
     /// When each agent's session file was last written to.
     sessions_at: HashMap<String, SystemTime>,
+    /// When each Tern agent's session file was last looked at for an open question.
+    questions_at: HashMap<String, SystemTime>,
     kinds: gpu::Kinds,
     /// What the graphics cards were last asked about: the model runtimes and their models.
     cards_for: (Vec<u32>, Vec<String>),
@@ -191,6 +220,7 @@ impl Lookout {
             budget_for: Vec::new(),
             deeds_at: HashMap::new(),
             sessions_at: HashMap::new(),
+            questions_at: HashMap::new(),
             kinds: gpu::Kinds::default(),
             cards_for: Default::default(),
         })
@@ -274,6 +304,8 @@ impl Lookout {
             Src::Tern if facts.panes.is_ok() => SELDOM,
             Src::Incus if facts.instances.is_ok() => SELDOM,
             Src::Docker if facts.containers.is_ok() => SELDOM,
+            // A keeper that dies says nothing: the process table is looked at as often.
+            Src::Workers => GLANCE,
             _ => NOW_AND_THEN,
         }
     }
@@ -310,6 +342,11 @@ impl Lookout {
                     }
                 }
                 self.facts.panes = panes;
+                self.read_deeds();
+                self.read_questions();
+            }
+            Src::Workers => {
+                self.facts.workers = workers::reports();
                 self.read_deeds();
             }
             Src::Docker => self.facts.containers = docker::containers().map_err(said),
@@ -393,13 +430,18 @@ impl Lookout {
 
     /// The last thing each agent's session did, read again only when its file has changed.
     fn read_deeds(&mut self) {
-        let sessions = self
+        let in_tern = self
             .facts
             .panes
             .iter()
             .flatten()
             .filter_map(|pane| pane.session_file.as_ref());
-        for session in sessions {
+        let from_heron = self
+            .facts
+            .workers
+            .iter()
+            .filter_map(|report| report.session_file.as_ref());
+        for session in in_tern.chain(from_heron) {
             let changed = fs::metadata(omp::deeds_file(session))
                 .and_then(|about| about.modified())
                 .ok();
@@ -408,6 +450,28 @@ impl Lookout {
                 match omp::latest(session, 1).pop() {
                     Some(deed) => self.facts.deeds.insert(session.clone(), deed),
                     None => self.facts.deeds.remove(session),
+                };
+            }
+        }
+    }
+
+    /// Whether each agent in Tern waits on an answer to a question, read again only when its
+    /// session file has changed. The agents Heron started say so in their reports.
+    fn read_questions(&mut self) {
+        let sessions = self
+            .facts
+            .panes
+            .iter()
+            .flatten()
+            .filter_map(|pane| pane.session_file.as_ref());
+        for session in sessions {
+            let Ok(written) = fs::metadata(session).and_then(|about| about.modified()) else {
+                continue;
+            };
+            if self.questions_at.insert(session.clone(), written) != Some(written) {
+                match omp::open_question(session) {
+                    Some(ask) => self.facts.questions.insert(session.clone(), ask),
+                    None => self.facts.questions.remove(session),
                 };
             }
         }

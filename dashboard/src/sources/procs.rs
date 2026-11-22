@@ -19,7 +19,7 @@ pub struct Proc {
     /// Processor time used since the look before, in clock ticks.
     pub cpu_ticks: u64,
     /// When it started, in clock ticks since boot. With the pid it names one process for good.
-    started: u64,
+    pub started: u64,
     cpu_total: u64,
 }
 
@@ -190,6 +190,11 @@ fn sysconf(name: libc::c_int) -> u64 {
     // SAFETY: sysconf only reads a number from the C library; it takes no pointers.
     let value = unsafe { libc::sysconf(name) };
     u64::try_from(value).ok().filter(|value| *value > 0).unwrap_or(1)
+}
+
+/// When process `pid` started, in clock ticks since boot; `None` when there is no such process.
+pub fn started(pid: u32) -> Option<u64> {
+    parse(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?).map(|proc| proc.started)
 }
 
 /// One line of `/proc/<pid>/stat`: "pid (name) state parent group session terminal …".

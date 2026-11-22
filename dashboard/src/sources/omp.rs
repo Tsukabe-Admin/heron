@@ -1,7 +1,8 @@
 //! What an OMP session did last: the commands it ran, the files it changed and the commits
 //! it made. OMP keeps these in a small file of their own next to the session
-//! (`<session>/changes.jsonl`), so the session file itself, which grows to tens of
-//! megabytes, is never read.
+//! (`<session>/changes.jsonl`), so for those the session file itself, which grows to tens of
+//! megabytes, is never read. Only its end is read, to see whether the agent waits on an
+//! answer to a question.
 
 use std::{
     fs::File,
@@ -10,9 +11,15 @@ use std::{
 };
 
 use serde::Deserialize;
+use serde_json::Value;
 
-/// How much of the end of the file is read: room for a few dozen entries.
+use crate::model::{Ask, Prompt};
+
+/// How much of the end of the file of deeds is read: room for a few dozen entries.
 const TAIL_BYTES: u64 = 96 * 1024;
+/// How much of the end of a session file is read to find a question: room for the longest
+/// message an agent writes, its thinking included.
+const QUESTION_TAIL_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, PartialEq, Debug, serde::Serialize)]
 pub struct Deed {
@@ -32,21 +39,74 @@ pub fn deeds_file(session_file: &str) -> PathBuf {
 
 /// The newest deeds of a session, oldest first, at most `count`.
 pub fn latest(session_file: &str, count: usize) -> Vec<Deed> {
-    let Ok(mut file) = File::open(deeds_file(session_file)) else {
-        return Vec::new();
-    };
-    let size = file.metadata().map_or(0, |about| about.len());
-    let from = size.saturating_sub(TAIL_BYTES);
-    let mut tail = Vec::new();
-    if file.seek(SeekFrom::Start(from)).is_err() || file.read_to_end(&mut tail).is_err() {
-        return Vec::new();
-    }
-    let tail = String::from_utf8_lossy(&tail);
-    // A read that starts mid-file starts mid-line: that first piece is dropped.
-    let lines = tail.lines().skip(usize::from(from > 0));
-    let mut deeds: Vec<Deed> = lines.filter_map(parse).collect();
+    let mut deeds: Vec<Deed> = tail(&deeds_file(session_file), TAIL_BYTES)
+        .lines()
+        .filter_map(parse)
+        .collect();
     deeds.drain(..deeds.len().saturating_sub(count));
     deeds
+}
+
+/// The question the agent of a session waits on an answer to, if any. That is so when the
+/// last message in the session is the agent's own and calls the `ask` tool: while the
+/// question is open nothing else is written, and an answer, or the question being dropped,
+/// writes the tool's result after it.
+pub fn open_question(session_file: &str) -> Option<Ask> {
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(rename = "type")]
+        kind: String,
+        message: Option<Message>,
+    }
+    #[derive(Deserialize)]
+    struct Message {
+        role: String,
+        #[serde(default)]
+        content: Value,
+        /// Milliseconds since 1970.
+        timestamp: Option<u64>,
+    }
+    let tail = tail(Path::new(session_file), QUESTION_TAIL_BYTES);
+    let last = tail
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Entry>(line).ok())
+        .find(|entry| entry.kind == "message")?
+        .message?;
+    if last.role != "assistant" {
+        return None;
+    }
+    let html = last.content.as_array()?.iter().find_map(|block| {
+        let is_ask = block["type"] == "toolCall" && block["name"] == "ask";
+        is_ask.then(|| block["arguments"]["html"].as_str()).flatten()
+    })?;
+    Some(Ask {
+        id: None,
+        at: last.timestamp.unwrap_or(0) / 1000,
+        prompt: Prompt::Form { html: html.to_owned() },
+    })
+}
+
+/// The last `bytes` of a file as text, from the first whole line on.
+fn tail(path: &Path, bytes: u64) -> String {
+    let Ok(mut file) = File::open(path) else {
+        return String::new();
+    };
+    let size = file.metadata().map_or(0, |about| about.len());
+    let from = size.saturating_sub(bytes);
+    let mut tail = Vec::new();
+    if file.seek(SeekFrom::Start(from)).is_err() || file.read_to_end(&mut tail).is_err() {
+        return String::new();
+    }
+    // A read that starts mid-file starts mid-line: that first piece is dropped.
+    let start = match from {
+        0 => 0,
+        _ => tail
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(tail.len(), |at| at + 1),
+    };
+    String::from_utf8_lossy(&tail[start..]).into_owned()
 }
 
 fn parse(line: &str) -> Option<Deed> {
@@ -112,5 +172,33 @@ mod tests {
             file,
             Path::new("/home/u/.omp/agent/sessions/-chat/2026-11-20T10-23-12-032Z_01a1/changes.jsonl")
         );
+    }
+
+    #[test]
+    fn a_question_is_open_until_its_answer_is_written() {
+        let dir = std::env::temp_dir().join(format!("heron-question-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = dir.join("session.jsonl");
+        let user =
+            r#"{"type":"message","message":{"role":"user","content":"pick a colour","timestamp":1795306133482}}"#;
+        let ask = r#"{"type":"message","message":{"role":"assistant","timestamp":1795306134632,"content":[{"type":"thinking","thinking":"…"},{"type":"toolCall","id":"toolu_1","name":"ask","arguments":{"html":"<form><legend>Red or blue?</legend></form>"}}]}}"#;
+        let notice = r#"{"type":"custom","customType":"todo","data":{}}"#;
+        let answer = r#"{"type":"message","message":{"role":"toolResult","toolName":"ask","toolCallId":"toolu_1","content":[{"type":"text","text":"User answers: blue"}]}}"#;
+        let session_file = session.to_str().unwrap();
+
+        std::fs::write(&session, format!("{user}\n{ask}\n{notice}\n")).unwrap();
+        let question = open_question(session_file).unwrap();
+        assert_eq!(question.at, 1_795_306_134);
+        assert_eq!(
+            question.prompt,
+            Prompt::Form {
+                html: "<form><legend>Red or blue?</legend></form>".to_owned()
+            }
+        );
+        std::fs::write(&session, format!("{user}\n{ask}\n{notice}\n{answer}\n")).unwrap();
+        assert!(open_question(session_file).is_none());
+        std::fs::write(&session, format!("{user}\n")).unwrap();
+        assert!(open_question(session_file).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

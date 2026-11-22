@@ -1,26 +1,41 @@
 //! The window: three columns, one for each way a thing can be kept apart from the rest of
-//! the PC, and beside them the view of whatever was clicked. Nothing here changes anything
-//! on the PC: every click only opens or closes a view.
+//! the PC, and beside them the view of whatever was clicked. Above the columns, the agents
+//! that wait on an answer to a question.
+//!
+//! A click on the wall only opens or closes a view. What changes something on the PC is
+//! done from a view, on purpose: answering an agent, giving an agent a task or telling it
+//! more, and ending a program, which asks first.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    fs,
+    future::Future,
+    process::Command,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use heron_core::config::{Budget, Config};
 use iced::{
-    Color, Element, Fill, Padding, Size, Subscription,
-    futures::channel::mpsc,
-    widget::{Column, Row, button, column, container, image, responsive, row, scrollable, space, text::Wrapping},
+    Color, Element, Fill, Padding, Size, Subscription, Task,
+    futures::channel::{mpsc, oneshot},
+    widget::{
+        Column, Row, button, column, container, image, responsive, row, scrollable, space, text::Wrapping, text_editor,
+        text_input,
+    },
 };
+use serde_json::{Map, Value, json};
 
 use crate::{
+    end,
+    form::{self, Answers, Form},
     history::{Action, History, Item as Happening, Verdict},
     look::{self, ACCENT, INK, INK_FAINT, INK_SOFT, cut, fact, name, title, typed},
     lookout::{self, Update},
-    model::{Detail, Isolation, Item, Kind, Sight},
+    model::{Ask, Detail, Ending, Isolation, Item, Kind, Prompt, Sight},
+    sources::workers,
     view::{self, Seen, Want},
+    worker::Order,
 };
 
 /// Paper left bare around the wall.
@@ -39,6 +54,8 @@ const WIDE: f32 = 1150.0;
 const LAST_STRETCH: u64 = 120;
 /// How many lines of a console or a log, and how many deeds, a view shows.
 const SHOWN: usize = 24;
+/// How many folders the view for a new task offers to pick from.
+const FOLDERS: usize = 6;
 
 /// The three ways of being kept apart, least first: the heading of each column.
 const DEPTHS: [(Isolation, &str, &str); 3] = [
@@ -62,6 +79,8 @@ pub enum Open {
     Thing(String),
     /// Everything agents did in sandboxes, newest first.
     Log,
+    /// A task for a new agent, being written.
+    NewTask,
 }
 
 #[derive(Clone)]
@@ -71,6 +90,47 @@ pub enum Message {
     Tick,
     Open(Open),
     Close,
+    /// A change to the answer to a question, by the question's key.
+    Answering(String, form::Change),
+    /// Typing an answer that is written rather than picked, by the question's key.
+    Writing(String, text_editor::Action),
+    /// Sends the answer to a question. `reply` is set when one click is the whole answer: a
+    /// pick, a yes or a no; else it is what has been filled in.
+    Answer {
+        key: String,
+        reply: Option<Map<String, Value>>,
+    },
+    /// Leaves a question unanswered: OMP goes on with the question's defaults.
+    Decline(String),
+    /// How sending an answer went.
+    Answered {
+        key: String,
+        item: String,
+        result: Result<(), String>,
+    },
+    /// Brings an agent's Tern pane forward.
+    ShowInTern {
+        item: String,
+        pane: u64,
+    },
+    Folder(String),
+    Task(text_editor::Action),
+    Start,
+    /// The new agent's id, or why it could not be started.
+    Started(Result<String, String>),
+    /// What is being typed to an agent Heron started, by its id.
+    Saying(String, String),
+    Say(String),
+    Stop(String),
+    /// Asks whether to end something in an item's view; `EndNow` ends it, `KeepIt` does not.
+    End {
+        item: String,
+        ending: Ending,
+    },
+    EndNow,
+    KeepIt,
+    /// How something done from an item's view went, in words.
+    Done(String, Result<String, String>),
 }
 
 pub struct App {
@@ -83,6 +143,34 @@ pub struct App {
     seen: HashMap<Want, Seen>,
     screen: Option<image::Handle>,
     now: SystemTime,
+    /// Every open question that is a form, read once, by its key; with the answer so far
+    /// when the window can give one.
+    forms: HashMap<String, (Form, Option<Answers>)>,
+    /// Answers that are written rather than picked, by the question's key.
+    writings: HashMap<String, text_editor::Content>,
+    /// Questions whose answer is on its way.
+    sent: HashSet<String>,
+    draft: Draft,
+    /// The agent that was just started, until it is on the wall.
+    starting: Option<String>,
+    /// What is being typed to each agent Heron started, by its id.
+    sayings: HashMap<String, String>,
+    /// What waits on a yes before it is ended: the item whose view asks, and how.
+    ending: Option<(String, Ending)>,
+    /// How the last thing done from a view went: the item and the words.
+    outcome: Option<(String, String)>,
+}
+
+/// The task for a new agent, while it is written.
+#[derive(Default)]
+struct Draft {
+    folder: String,
+    task: text_editor::Content,
+    /// Folders to pick from: where agents work now, then the projects changed last.
+    folders: Vec<String>,
+    problem: Option<String>,
+    /// Sent off, and not yet known to have started.
+    sending: bool,
 }
 
 /// What a thing is doing, in words for its tile.
@@ -100,7 +188,7 @@ impl App {
         let budget = Config::load()
             .expect("config.toml is compiled in and checked by the server's start")
             .budget;
-        Self {
+        let mut app = Self {
             budget,
             sight: None,
             history: History::default(),
@@ -108,31 +196,296 @@ impl App {
             seen: HashMap::new(),
             screen: None,
             now: SystemTime::now(),
+            forms: HashMap::new(),
+            writings: HashMap::new(),
+            sent: HashSet::new(),
+            draft: Draft::default(),
+            starting: None,
+            sayings: HashMap::new(),
+            ending: None,
+            outcome: None,
+        };
+        if app.open == Some(Open::NewTask) {
+            app.draft.folders = app.folders();
         }
+        app
     }
 
-    pub fn update(&mut self, message: Message) {
-        match message {
-            Message::Watch(Update::Sight(sight)) => self.sight = Some(sight),
-            Message::Watch(Update::Log(entries)) => self.history.absorb(entries),
-            Message::View((_, Seen::Screen(png))) => self.screen = Some(image::Handle::from_bytes(png)),
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = match message {
+            Message::Watch(Update::Sight(sight)) => {
+                self.sight = Some(sight);
+                self.keep_questions();
+                if self.starting.as_deref().is_some_and(|id| self.find(id).is_some()) {
+                    self.starting = None;
+                }
+                Task::none()
+            }
+            Message::Watch(Update::Log(entries)) => {
+                self.history.absorb(entries);
+                Task::none()
+            }
+            Message::View((_, Seen::Screen(png))) => {
+                self.screen = Some(image::Handle::from_bytes(png));
+                Task::none()
+            }
             Message::View((want, seen)) => {
                 self.seen.insert(want, seen);
+                Task::none()
             }
-            Message::Tick => {}
+            Message::Tick => Task::none(),
             Message::Open(open) if self.open.as_ref() != Some(&open) => {
                 self.seen.clear();
                 self.screen = None;
+                self.ending = None;
+                self.outcome = None;
+                if open == Open::NewTask {
+                    self.draft.folders = self.folders();
+                }
                 self.open = Some(open);
+                Task::none()
             }
-            Message::Open(_) => {}
+            Message::Open(_) => Task::none(),
             Message::Close => {
                 self.seen.clear();
                 self.screen = None;
+                self.ending = None;
+                self.outcome = None;
                 self.open = None;
+                Task::none()
+            }
+            Message::Answering(key, change) => {
+                if let Some((_, Some(answers))) = self.forms.get_mut(&key) {
+                    answers.apply(change);
+                }
+                Task::none()
+            }
+            Message::Writing(key, action) => {
+                if let Some(content) = self.writings.get_mut(&key) {
+                    content.perform(action);
+                }
+                Task::none()
+            }
+            Message::Answer { key, reply } => self.answer(key, reply),
+            Message::Decline(key) => {
+                let reply = json!({"cancelled": true}).as_object().cloned();
+                self.answer(key, reply)
+            }
+            Message::Answered { key, item, result } => {
+                if let Err(problem) = result {
+                    self.sent.remove(&key);
+                    self.outcome = Some((item, format!("The answer did not arrive: {problem}")));
+                }
+                lookout::look_again();
+                Task::none()
+            }
+            Message::ShowInTern { item, pane } => {
+                Task::perform(background(move || show_in_tern(pane)), move |result| {
+                    Message::Done(item, result)
+                })
+            }
+            Message::Folder(folder) => {
+                self.draft.folder = folder;
+                self.draft.problem = None;
+                Task::none()
+            }
+            Message::Task(action) => {
+                self.draft.task.perform(action);
+                self.draft.problem = None;
+                Task::none()
+            }
+            Message::Start => self.start(),
+            Message::Started(Ok(id)) => {
+                self.draft = Draft::default();
+                let key = format!("worker:{id}");
+                self.starting = Some(key.clone());
+                lookout::look_again();
+                return self.update(Message::Open(Open::Thing(key)));
+            }
+            Message::Started(Err(problem)) => {
+                self.draft.sending = false;
+                self.draft.problem = Some(problem);
+                Task::none()
+            }
+            Message::Saying(id, text) => {
+                self.sayings.insert(id, text);
+                Task::none()
+            }
+            Message::Say(id) => match self.sayings.remove(&id) {
+                Some(text) if !text.trim().is_empty() => self.order(&id, Order::Say { text }, "Sent."),
+                _ => Task::none(),
+            },
+            Message::Stop(id) => self.order(&id, Order::Stop, "Asked to stop."),
+            // An agent that has ended only leaves its report: that goes without asking.
+            Message::End { item, ending } if self.find(&item).is_some_and(|thing| !thing.running) => {
+                self.end_now(item, ending)
+            }
+            Message::End { item, ending } => {
+                self.ending = Some((item, ending));
+                Task::none()
+            }
+            Message::EndNow => match self.ending.take() {
+                Some((item, ending)) => self.end_now(item, ending),
+                None => Task::none(),
+            },
+            Message::KeepIt => {
+                self.ending = None;
+                Task::none()
+            }
+            Message::Done(item, result) => {
+                self.outcome = Some((item, result.unwrap_or_else(|problem| problem)));
+                lookout::look_again();
+                Task::none()
+            }
+        };
+        self.now = SystemTime::now();
+        task
+    }
+
+    /// Keeps what was filled in for each open question, reads the questions that are new,
+    /// and lets go of those that are no longer asked.
+    fn keep_questions(&mut self) {
+        let asked: Vec<(String, Ask)> = self
+            .things()
+            .iter()
+            .flat_map(|item| match &item.detail {
+                Detail::Agent { asks, .. } => asks.iter().map(|ask| (ask_key(item, ask), ask.clone())).collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        for (key, ask) in &asked {
+            match &ask.prompt {
+                Prompt::Form { html } if !self.forms.contains_key(key) => {
+                    let form = Form::parse(html);
+                    let answers = ask.id.is_some().then(|| Answers::new(&form));
+                    self.forms.insert(key.clone(), (form, answers));
+                }
+                Prompt::Write { prefill, .. } if !self.writings.contains_key(key) => {
+                    let content = text_editor::Content::with_text(prefill.as_deref().unwrap_or_default());
+                    self.writings.insert(key.clone(), content);
+                }
+                _ => {}
             }
         }
-        self.now = SystemTime::now();
+        let open: HashSet<&String> = asked.iter().map(|(key, _)| key).collect();
+        self.forms.retain(|key, _| open.contains(key));
+        self.writings.retain(|key, _| open.contains(key));
+        self.sent.retain(|key| open.contains(key));
+    }
+
+    /// Sends an agent Heron started the answer to one of its questions.
+    fn answer(&mut self, key: String, reply: Option<Map<String, Value>>) -> Task<Message> {
+        let Some((item, ask)) = self.question(&key) else {
+            return Task::none();
+        };
+        let (
+            Detail::Agent {
+                worker: Some(worker), ..
+            },
+            Some(ask_id),
+        ) = (&item.detail, ask.id.clone())
+        else {
+            return Task::none();
+        };
+        let (item, worker, prompt) = (item.id.clone(), worker.id.clone(), ask.prompt.clone());
+        let reply = match (reply, &prompt) {
+            (Some(reply), _) => reply,
+            (None, Prompt::Form { .. }) => {
+                let Some((form, Some(answers))) = self.forms.get_mut(&key) else {
+                    return Task::none();
+                };
+                // When a field breaks a rule of the form, it says so under itself.
+                let Some(data) = answers.submit(form) else {
+                    return Task::none();
+                };
+                Map::from_iter([("data".to_owned(), Value::Object(data))])
+            }
+            (None, Prompt::Write { lines, .. }) => {
+                let text = self
+                    .writings
+                    .get(&key)
+                    .map(text_editor::Content::text)
+                    .unwrap_or_default();
+                let text = if *lines { text } else { text.replace('\n', " ") };
+                Map::from_iter([("value".to_owned(), Value::String(text.trim_end().to_owned()))])
+            }
+            // A pick, a yes or a no is sent by its own click.
+            (None, Prompt::Pick { .. } | Prompt::Confirm { .. }) => return Task::none(),
+        };
+        self.sent.insert(key.clone());
+        let order = Order::Answer { id: ask_id, reply };
+        Task::perform(
+            background(move || workers::order(&worker, &order).map_err(|error| format!("{error:#}"))),
+            move |result| Message::Answered { key, item, result },
+        )
+    }
+
+    /// Gives an agent Heron started an order; `done` says how it went when it went well.
+    fn order(&self, id: &str, order: Order, done: &'static str) -> Task<Message> {
+        let (worker, item) = (id.to_owned(), format!("worker:{id}"));
+        Task::perform(
+            background(move || {
+                workers::order(&worker, &order)
+                    .map(|()| done.to_owned())
+                    .map_err(|error| format!("It could not be told: {error:#}"))
+            }),
+            move |result| Message::Done(item, result),
+        )
+    }
+
+    fn start(&mut self) -> Task<Message> {
+        if self.draft.sending {
+            return Task::none();
+        }
+        self.draft.sending = true;
+        let folder = with_home(self.draft.folder.trim());
+        let task = self.draft.task.text();
+        Task::perform(
+            background(move || workers::start(&folder, &task).map_err(|error| format!("{error:#}"))),
+            Message::Started,
+        )
+    }
+
+    fn end_now(&mut self, item: String, ending: Ending) -> Task<Message> {
+        Task::perform(
+            background(move || end::end(&ending).map_err(|error| format!("{error:#}"))),
+            move |result| Message::Done(item, result),
+        )
+    }
+
+    /// Folders a new agent could work in: where agents work now, then the projects that
+    /// changed last.
+    fn folders(&self) -> Vec<String> {
+        let mut folders: Vec<String> = Vec::new();
+        let mut add = |folder: String| {
+            if !folders.contains(&folder) && folder != "~" {
+                folders.push(folder);
+            }
+        };
+        for item in self.things() {
+            if let Detail::Agent {
+                folder: Some(folder), ..
+            } = &item.detail
+            {
+                add(look::short_path(folder));
+            }
+        }
+        let home = std::env::var("HOME").unwrap_or_default();
+        let mut projects: Vec<(SystemTime, String)> = fs::read_dir(format!("{home}/Projects"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            .filter_map(|entry| {
+                let changed = entry.metadata().and_then(|about| about.modified()).ok()?;
+                Some((changed, look::short_path(&entry.path().to_string_lossy())))
+            })
+            .collect();
+        projects.sort_by(|a, b| b.cmp(a));
+        projects.into_iter().for_each(|(_, folder)| add(folder));
+        folders.truncate(FOLDERS);
+        folders
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -179,6 +532,32 @@ impl App {
         match &self.open {
             Some(Open::Thing(key)) => self.find(key),
             _ => None,
+        }
+    }
+
+    /// Every open question on the wall, with the agent that asks it.
+    fn questions(&self) -> impl Iterator<Item = (&Item, &Ask)> {
+        self.things().iter().flat_map(|item| match &item.detail {
+            Detail::Agent { asks, .. } => asks.iter().map(|ask| (item, ask)).collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    fn question(&self, key: &str) -> Option<(&Item, &Ask)> {
+        self.questions().find(|(item, ask)| ask_key(item, ask) == key)
+    }
+
+    /// A question in a few words.
+    fn headline(&self, item: &Item, ask: &Ask) -> String {
+        match &ask.prompt {
+            Prompt::Form { .. } => self
+                .forms
+                .get(&ask_key(item, ask))
+                .map(|(form, _)| form.headline())
+                .unwrap_or_default(),
+            Prompt::Pick { title, .. } | Prompt::Confirm { title, .. } | Prompt::Write { title, .. } => {
+                title.lines().next().unwrap_or_default().to_owned()
+            }
         }
     }
 
@@ -234,16 +613,76 @@ impl App {
             }
             depth.into()
         });
-        scrollable(
-            Row::with_children(depths)
-                .spacing(GUTTER)
-                .padding([MARGIN - PAD, MARGIN - PAD]),
-        )
-        .direction(look::scrollbar())
-        .width(Fill)
-        .height(Fill)
-        .style(look::scroll)
-        .into()
+        let mut page = Column::new();
+        if let Some(asking) = self.asking(column_width) {
+            page = page.push(asking).push(space().height(36));
+        }
+        page = page.push(Row::with_children(depths).spacing(GUTTER));
+        scrollable(page.padding([MARGIN - PAD, MARGIN - PAD]))
+            .direction(look::scrollbar())
+            .width(Fill)
+            .height(Fill)
+            .style(look::scroll)
+            .into()
+    }
+
+    /// The agents that wait on an answer, above the columns and as wide as one each: what
+    /// asks for the person in front of the window comes first.
+    fn asking(&self, column_width: f32) -> Option<Element<'_, Message>> {
+        let mut questions = self.questions().peekable();
+        questions.peek()?;
+        let mut page = column![
+            container(title("Asks you")).padding(Padding::ZERO.left(PAD)),
+            container(fact("Agents that wait on your answer.", INK_FAINT)).padding(Padding::ZERO.left(PAD)),
+            space().height(22),
+        ];
+        while questions.peek().is_some() {
+            let three: Vec<Element<'_, Message>> = questions
+                .by_ref()
+                .take(3)
+                .map(|(item, ask)| self.question_entry(item, ask, column_width))
+                .collect();
+            page = page.push(Row::with_children(three).spacing(GUTTER));
+        }
+        Some(page.into())
+    }
+
+    /// One question above the wall: who asks, what, since when, and where it is answered.
+    fn question_entry<'a>(&'a self, item: &'a Item, ask: &'a Ask, column_width: f32) -> Element<'a, Message> {
+        let room = column_width - 2.0 * PAD - INDENT;
+        let is_open = self.open_thing().is_some_and(|open| open.id == item.id);
+        let words = self.headline(item, ask);
+        let asked = match look::span(self.now_secs().saturating_sub(ask.at)) {
+            ago if ago.starts_with("under") => "asked just now".to_owned(),
+            ago => format!("asked {ago} ago"),
+        };
+        let place = match &item.detail {
+            Detail::Agent { worker: Some(_), .. } => format!("{asked}, answer it here"),
+            _ => format!("{asked}, answer it in {}", item.started_by),
+        };
+        let lines = column![
+            row![
+                container(look::dot(true, false))
+                    .width(INDENT)
+                    .height(24)
+                    .padding(Padding::ZERO.top(10)),
+                container(name(cut(&item.name, look::fits(room, look::BODY)), INK)).clip(true),
+            ],
+            row![
+                space().width(INDENT),
+                container(fact(cut(&words, look::fits(room, look::SMALL)), INK)).clip(true)
+            ],
+            row![
+                space().width(INDENT),
+                container(fact(cut(&place, look::fits(room, look::SMALL)), INK_SOFT)).clip(true)
+            ],
+        ];
+        button(lines.spacing(1))
+            .padding(PAD)
+            .width(column_width)
+            .style(look::thing(is_open))
+            .on_press(Message::Open(Open::Thing(item.id.clone())))
+            .into()
     }
 
     /// One thing on the wall. A click opens its view.
@@ -300,17 +739,35 @@ impl App {
             at_work: false,
             note,
         };
+        let waited = |since: u64| look::span(self.now_secs().saturating_sub(since));
         match &item.detail {
+            Detail::Agent { asks, .. } if !asks.is_empty() => quiet(
+                format!("asks you something, {}", waited(asks[0].at)),
+                Some((self.headline(item, &asks[0]), false)),
+            ),
+            Detail::Agent {
+                worker: Some(worker), ..
+            } if !item.running => quiet("ended".to_owned(), worker.ended.clone().map(|why| (why, false))),
             Detail::Agent { last_deed, .. } if item.active => Doing {
-                words: "working".to_owned(),
+                words: item.now.clone(),
                 at_work: true,
                 note: last_deed.as_ref().map(|deed| (look::short_path(deed), true)),
             },
+            Detail::Agent {
+                worker: Some(worker), ..
+            } => quiet(
+                match item.since {
+                    Some(since) => format!("waiting for you, {}", waited(since)),
+                    None => item.now.clone(),
+                },
+                worker
+                    .said
+                    .as_ref()
+                    .and_then(|said| said.lines().find(|line| !line.trim().is_empty()))
+                    .map(|line| (line.trim().to_owned(), false)),
+            ),
             Detail::Agent { pane: Some(_), .. } => match item.since {
-                Some(since) => quiet(
-                    format!("waiting for you, {}", look::span(self.now_secs().saturating_sub(since))),
-                    None,
-                ),
+                Some(since) => quiet(format!("waiting for you, {}", waited(since)), None),
                 None => quiet(item.now.clone(), None),
             },
             Detail::Incus { task, .. } => {
@@ -339,7 +796,7 @@ impl App {
     }
 
     /// The line under everything: what could not be looked at, else how much of their shared
-    /// budget the sandboxes use; and the way to the log of what agents did.
+    /// budget the sandboxes use; and the ways to a new task and to the log of what agents did.
     fn foot(&self) -> Element<'_, Message> {
         let left = match &self.sight {
             None => "Looking at what runs on this PC".to_owned(),
@@ -369,15 +826,12 @@ impl App {
                 }
             }
         };
-        let log = button(look::linked("What agents did in sandboxes"))
-            .padding(0)
-            .style(look::link)
-            .on_press(Message::Open(Open::Log));
         container(
             row![
-                container(fact(cut(&left, 130), INK_FAINT)).clip(true),
+                container(fact(cut(&left, 110), INK_FAINT)).clip(true),
                 space().width(Fill),
-                log
+                action("Give an agent a task", Message::Open(Open::NewTask)),
+                action("What agents did in sandboxes", Message::Open(Open::Log)),
             ]
             .spacing(GUTTER),
         )
@@ -391,15 +845,16 @@ impl App {
         let room = width - 2.0 * VIEW_PAD - look::SCROLLBAR_ROOM;
         let (heading, body) = match open {
             Open::Log => ("What agents did in sandboxes".to_owned(), self.log(room)),
+            Open::NewTask => ("Give an agent a task".to_owned(), self.new_task()),
             Open::Thing(key) => match self.find(key) {
                 Some(item) => (item.name.clone(), self.about(item, room)),
+                None if self.starting.as_ref() == Some(key) => {
+                    ("A new agent".to_owned(), fact("It is starting.", INK_SOFT).into())
+                }
                 None => (key.clone(), self.gone(key, room)),
             },
         };
-        let close = button(look::linked("close"))
-            .padding(0)
-            .style(look::link)
-            .on_press(Message::Close);
+        let close = action("close", Message::Close);
         let head = row![
             title(heading).wrapping(Wrapping::WordOrGlyph).width(Fill),
             container(close).padding(Padding::ZERO.top(10).left(12))
@@ -446,13 +901,55 @@ impl App {
             Detail::Agent {
                 harness,
                 folder,
+                pane,
                 session_file,
                 helpers,
+                asks,
+                worker,
                 ..
             } => {
                 page = page.push(fact(format!("a session of {harness}"), INK_SOFT));
                 if let Some(folder) = folder {
                     page = page.push(typed(cut(&look::short_path(folder), look::fits_typed(room)), INK_SOFT));
+                }
+                page = self.actions(page, item);
+                for ask in asks {
+                    page = self.asked(page, item, ask, *pane, room);
+                }
+                if let Some(worker) = worker {
+                    page = page
+                        .push(heading("Its task"))
+                        .push(fact(worker.task.as_str(), INK).wrapping(Wrapping::WordOrGlyph));
+                    if let Some(said) = &worker.said {
+                        page = page
+                            .push(heading("What it said last"))
+                            .push(fact(said.as_str(), INK).wrapping(Wrapping::WordOrGlyph));
+                    }
+                    if let Some(why) = &worker.ended {
+                        page = page
+                            .push(heading("Why it ended"))
+                            .push(fact(why.as_str(), INK).wrapping(Wrapping::WordOrGlyph));
+                    }
+                    if item.running {
+                        let id = worker.id.clone();
+                        let saying = self.sayings.get(&id).map_or("", String::as_str);
+                        page = page.push(heading("Tell it something")).push(
+                            text_input("What it should know, or do next", saying)
+                                .on_input({
+                                    let id = id.clone();
+                                    move |text| Message::Saying(id.clone(), text)
+                                })
+                                .on_submit(Message::Say(id.clone()))
+                                .padding(6)
+                                .size(look::SMALL)
+                                .style(look::field),
+                        );
+                        let send = row![action("Send", Message::Say(id))].spacing(GUTTER);
+                        page = page.push(space().height(4)).push(send);
+                        if item.active {
+                            page = page.push(fact("It takes it in at its next step.", INK_SOFT));
+                        }
+                    }
                 }
                 page = page.push(heading("What it did last"));
                 let deeds = session_file.as_ref().and_then(|file| {
@@ -482,10 +979,20 @@ impl App {
                 if !helpers.is_empty() {
                     page = page.push(heading("Running under it"));
                     for helper in helpers {
-                        page = page.push(
-                            container(typed(cut(&look::short_path(helper), look::fits_typed(room)), INK_SOFT))
-                                .clip(true),
-                        );
+                        let command = cut(&look::short_path(&helper.command), look::fits_typed(room - 40.0));
+                        page = page.push(row![
+                            container(typed(command, INK_SOFT)).width(Fill).clip(true),
+                            action(
+                                "end",
+                                Message::End {
+                                    item: item.id.clone(),
+                                    ending: helper.ending.clone(),
+                                }
+                            ),
+                        ]);
+                        if let Some(asking) = self.asks_to_end(item, &helper.ending) {
+                            page = page.push(asking);
+                        }
                     }
                 }
                 let made: Vec<&Item> = self
@@ -501,6 +1008,7 @@ impl App {
                 }
             }
             Detail::Model { loaded, .. } => {
+                page = self.actions(page, item);
                 page = page.push(heading("Models in memory"));
                 if loaded.is_empty() {
                     page = page.push(fact("None that it tells about.", INK_SOFT));
@@ -578,6 +1086,250 @@ impl App {
                 };
                 page = self.printed(page, "What it printed last", self.seen.get(&log), room);
             }
+        }
+        page.spacing(2).into()
+    }
+
+    /// What can be done to a thing from its view, as words to click, and how the last of it
+    /// went.
+    fn actions<'a>(&'a self, mut page: Column<'a, Message>, item: &'a Item) -> Column<'a, Message> {
+        let mut links: Vec<Element<'a, Message>> = Vec::new();
+        if let Detail::Agent { pane: Some(pane), .. } = item.detail {
+            links.push(action(
+                "Show it in Tern",
+                Message::ShowInTern {
+                    item: item.id.clone(),
+                    pane,
+                },
+            ));
+        }
+        if let Detail::Agent {
+            worker: Some(worker), ..
+        } = &item.detail
+            && item.active
+        {
+            links.push(action("Stop what it is doing", Message::Stop(worker.id.clone())));
+        }
+        match &item.ending {
+            Some(Ending::SystemService { .. }) | None => {}
+            Some(ending) => links.push(action(
+                if item.running { "End it" } else { "Clear it away" },
+                Message::End {
+                    item: item.id.clone(),
+                    ending: ending.clone(),
+                },
+            )),
+        }
+        if !links.is_empty() {
+            page = page
+                .push(space().height(12))
+                .push(Row::with_children(links).spacing(GUTTER));
+        }
+        if let Some(Ending::SystemService { unit }) = &item.ending {
+            page = page
+                .push(space().height(12))
+                .push(fact("The system keeps it running; only root can stop it:", INK_SOFT))
+                .push(typed(format!("sudo systemctl stop {unit}"), INK));
+        }
+        if let Some(asking) = item.ending.as_ref().and_then(|ending| self.asks_to_end(item, ending)) {
+            page = page.push(asking);
+        }
+        if let Some((_, words)) = self
+            .outcome
+            .as_ref()
+            .filter(|(of, words)| *of == item.id && !words.is_empty())
+        {
+            page = page
+                .push(space().height(6))
+                .push(fact(words.as_str(), INK).wrapping(Wrapping::WordOrGlyph));
+        }
+        page
+    }
+
+    /// The yes or no before `ending` is done, when it waits on one.
+    fn asks_to_end<'a>(&'a self, item: &Item, ending: &Ending) -> Option<Element<'a, Message>> {
+        let (of, waiting) = self.ending.as_ref()?;
+        if *of != item.id || waiting != ending {
+            return None;
+        }
+        let question = match (ending, &item.detail) {
+            (Ending::UserService { unit }, _) => {
+                format!("Stop your service {unit}? It does not start again until you start it.")
+            }
+            _ if item.ending.as_ref() != Some(ending) => "End this program?".to_owned(),
+            (_, Detail::Agent { .. }) => "End this agent? What it did so far stays saved in its session.".to_owned(),
+            (_, Detail::Model { .. }) => "End it? The models it holds leave memory.".to_owned(),
+            _ => "End it?".to_owned(),
+        };
+        Some(
+            column![
+                space().height(6),
+                fact(question, INK).wrapping(Wrapping::WordOrGlyph),
+                row![action("Yes, end it", Message::EndNow), action("No", Message::KeepIt)].spacing(GUTTER),
+            ]
+            .spacing(4)
+            .into(),
+        )
+    }
+
+    /// One question an agent waits on an answer to. An agent in a terminal takes the answer
+    /// only there, so its question is only shown; one Heron started is answered here.
+    fn asked<'a>(
+        &'a self,
+        mut page: Column<'a, Message>,
+        item: &'a Item,
+        ask: &'a Ask,
+        pane: Option<u64>,
+        room: f32,
+    ) -> Column<'a, Message> {
+        let key = ask_key(item, ask);
+        page = page.push(heading("It asks you"));
+        if self.sent.contains(&key) {
+            return page.push(fact("Your answer is on its way.", INK_SOFT));
+        }
+        let wrapped = |words: String, tone| fact(words, tone).wrapping(Wrapping::WordOrGlyph);
+        if ask.id.is_none() {
+            if let Some((form, _)) = self.forms.get(&key) {
+                for (depth, line) in form.lines() {
+                    let tone = if depth == 0 { INK } else { INK_SOFT };
+                    page =
+                        page.push(container(wrapped(line, tone)).padding(Padding::ZERO.left(12.0 * f32::from(depth))));
+                }
+            }
+            page = page.push(space().height(8));
+            return page.push(match pane {
+                Some(pane) => action(
+                    "Answer it in Tern",
+                    Message::ShowInTern {
+                        item: item.id.clone(),
+                        pane,
+                    },
+                ),
+                None => fact("Answer it in its terminal.", INK_SOFT).into(),
+            });
+        }
+        let reply = |pairs: Value| pairs.as_object().cloned();
+        let answer_or_not = |key: &String| {
+            row![
+                action(
+                    "Answer",
+                    Message::Answer {
+                        key: key.clone(),
+                        reply: None
+                    }
+                ),
+                action("Do not answer", Message::Decline(key.clone())),
+            ]
+            .spacing(GUTTER)
+        };
+        match &ask.prompt {
+            Prompt::Form { .. } => {
+                if let Some((form, Some(answers))) = self.forms.get(&key) {
+                    let changes = key.clone();
+                    page = page
+                        .push(
+                            form::view(form, answers, room)
+                                .map(move |change| Message::Answering(changes.clone(), change)),
+                        )
+                        .push(space().height(12))
+                        .push(answer_or_not(&key));
+                }
+            }
+            Prompt::Pick { title, options } => {
+                page = page.push(wrapped(title.clone(), INK)).push(space().height(4));
+                for option in options {
+                    let pick = Message::Answer {
+                        key: key.clone(),
+                        reply: reply(json!({ "value": option })),
+                    };
+                    page = page.push(action(option.as_str(), pick));
+                }
+                page = page
+                    .push(space().height(8))
+                    .push(action("Do not answer", Message::Decline(key)));
+            }
+            Prompt::Confirm { title, message } => {
+                let yes_or_no = |confirmed: bool| Message::Answer {
+                    key: key.clone(),
+                    reply: reply(json!({ "confirmed": confirmed })),
+                };
+                page = page
+                    .push(wrapped(title.clone(), INK))
+                    .push(wrapped(message.clone(), INK_SOFT))
+                    .push(space().height(8))
+                    .push(row![action("Yes", yes_or_no(true)), action("No", yes_or_no(false))].spacing(GUTTER));
+            }
+            Prompt::Write {
+                title,
+                placeholder,
+                lines,
+                ..
+            } => {
+                if let Some(content) = self.writings.get(&key) {
+                    let typing = key.clone();
+                    page = page.push(wrapped(title.clone(), INK)).push(space().height(4)).push(
+                        text_editor(content)
+                            .placeholder(placeholder.clone().unwrap_or_default())
+                            .on_action(move |change| Message::Writing(typing.clone(), change))
+                            .height(if *lines { 96 } else { 32 })
+                            .padding(6)
+                            .size(look::SMALL)
+                            .style(look::area),
+                    );
+                    page = page.push(space().height(12)).push(answer_or_not(&key));
+                }
+            }
+        }
+        page
+    }
+
+    /// The view where a task for a new agent is written.
+    fn new_task(&self) -> Element<'_, Message> {
+        let draft = &self.draft;
+        let mut page = column![
+            fact(
+                "OMP works on it in the folder you pick, with your usual settings, models, skills and tools. \
+                 It goes on when this window is closed. Its view is where you answer its questions, tell it \
+                 more, or end it.",
+                INK_SOFT
+            )
+            .wrapping(Wrapping::WordOrGlyph),
+            heading("Folder"),
+            text_input("~/Projects/…", &draft.folder)
+                .on_input(Message::Folder)
+                .padding(6)
+                .size(look::SMALL)
+                .font(look::MONO)
+                .style(look::field),
+        ];
+        if !draft.folders.is_empty() {
+            page = page.push(space().height(6));
+            for folder in &draft.folders {
+                page = page.push(
+                    button(look::typed_linked(folder.as_str()))
+                        .padding(0)
+                        .style(look::link)
+                        .on_press(Message::Folder(folder.clone())),
+                );
+            }
+        }
+        page = page.push(heading("Task")).push(
+            text_editor(&draft.task)
+                .placeholder("What it should do")
+                .on_action(Message::Task)
+                .height(160)
+                .padding(6)
+                .size(look::SMALL)
+                .style(look::area),
+        );
+        page = page.push(space().height(14)).push(match draft.sending {
+            true => Element::from(fact("Starting…", INK_SOFT)),
+            false => action("Start", Message::Start),
+        });
+        if let Some(problem) = &draft.problem {
+            page = page
+                .push(space().height(6))
+                .push(fact(problem.as_str(), INK).wrapping(Wrapping::WordOrGlyph));
         }
         page.spacing(2).into()
     }
@@ -703,17 +1455,70 @@ impl App {
     /// Another thing, named in a view: a click opens its view instead.
     fn link_to<'a>(&'a self, other: &'a Item, room: f32) -> Element<'a, Message> {
         let line = format!("{}, {}, {}", other.name, what(other), self.doing(other).words);
-        button(look::linked(cut(&line, look::fits(room, look::SMALL))))
-            .padding(0)
-            .style(look::link)
-            .on_press(Message::Open(Open::Thing(other.id.clone())))
-            .into()
+        action(
+            cut(&line, look::fits(room, look::SMALL)),
+            Message::Open(Open::Thing(other.id.clone())),
+        )
     }
 }
 
 /// The name of a part of a view. Space above it is what sets the part off.
 fn heading<'a>(label: &'a str) -> Element<'a, Message> {
     column![space().height(22), fact(label, INK_SOFT), space().height(6)].into()
+}
+
+/// Words that do something when clicked.
+fn action<'a>(words: impl iced::widget::text::IntoFragment<'a>, message: Message) -> Element<'a, Message> {
+    button(look::linked(words))
+        .padding(0)
+        .style(look::link)
+        .on_press(message)
+        .into()
+}
+
+/// What names one question of one agent for as long as it is open.
+fn ask_key(item: &Item, ask: &Ask) -> String {
+    match &ask.id {
+        Some(id) => format!("{} {id}", item.id),
+        None => format!("{} {}", item.id, ask.at),
+    }
+}
+
+/// `~` at the start of a path is the home folder, as in a shell.
+fn with_home(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    match path.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+        _ => path.to_owned(),
+    }
+}
+
+/// Brings a Tern pane forward in its window.
+fn show_in_tern(pane: u64) -> Result<String, String> {
+    let out = Command::new("tern")
+        .args(["focus", &pane.to_string()])
+        .output()
+        .map_err(|error| format!("Could not run tern: {error}"))?;
+    match out.status.success() {
+        true => Ok(String::new()),
+        false => Err(format!(
+            "Tern could not show it: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
+/// Runs `work` on a thread of its own, so that the window does not wait for it.
+fn background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> impl Future<Output = T> {
+    let (sender, receiver) = oneshot::channel();
+    thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    async move {
+        receiver
+            .await
+            .expect("work done in the background ended without a word")
+    }
 }
 
 /// What kind of thing it is, in a word or two.
@@ -790,9 +1595,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::model::{Source, Uses};
+    use crate::model::{Source, Uses, Worker};
 
+    /// The messages a click on the words `on` sends. One simulated window at a time: two
+    /// at once on the graphics card end the test program.
     fn clicks(app: &App, on: &str) -> Vec<Message> {
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut window = iced_test::simulator(app.view());
         window
             .click(on)
@@ -821,54 +1630,144 @@ mod tests {
                 expires_at: None,
                 snapshots: Vec::new(),
             },
+            ending: None,
+        }
+    }
+
+    /// An agent Heron started that asks which colour, as its keeper reports it.
+    fn asking_worker() -> Item {
+        Item {
+            id: "worker:ab12".to_owned(),
+            source: Source::Process,
+            kind: Kind::Agent,
+            isolation: Isolation::Process,
+            name: "Pick a colour".to_owned(),
+            running: true,
+            started_by: "Heron".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: "asks you something".to_owned(),
+            active: false,
+            since: Some(1_795_306_134),
+            detail: Detail::Agent {
+                harness: "omp".to_owned(),
+                pid: 4242,
+                folder: Some("/home/u/work".to_owned()),
+                pane: None,
+                session_file: None,
+                last_deed: None,
+                helpers: Vec::new(),
+                asks: vec![Ask {
+                    id: Some("f1".to_owned()),
+                    at: 1_795_306_134,
+                    prompt: Prompt::Form {
+                        html: r#"<form><fieldset><legend>Which colour?</legend>
+                            <label><input type="radio" name="colour" value="red"> Red</label>
+                            <label><input type="radio" name="colour" value="blue"> Blue</label>
+                            </fieldset></form>"#
+                            .to_owned(),
+                    },
+                }],
+                worker: Some(Worker {
+                    id: "ab12".to_owned(),
+                    task: "Pick a colour".to_owned(),
+                    said: None,
+                    ended: None,
+                }),
+            },
+            ending: Some(Ending::Worker { id: "ab12".to_owned() }),
+        }
+    }
+
+    fn feed(app: &mut App, messages: Vec<Message>) {
+        for message in messages {
+            let _ = app.update(message);
         }
     }
 
     #[test]
     fn a_click_opens_a_view_from_the_wall_or_from_the_log_and_close_closes_it() {
         let mut app = App::new(None);
-        app.update(Message::Watch(Update::Sight(Sight {
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
             items: vec![sandbox("debian-13-abc123")],
             ..Sight::default()
         })));
         // A sandbox that is gone is not on the wall, only in the log of what was done.
         let gone = json!({"time": "2026-11-20T21:00:00.000Z", "event": "call", "call_id": "a", "session": "s", "client": "omp 1",
             "tool": "exec", "arguments": {"env_id": "debian-13-gone00", "command": "uname -r"}});
-        app.update(Message::Watch(Update::Log(vec![serde_json::from_value(gone).unwrap()])));
+        let _ = app.update(Message::Watch(Update::Log(vec![serde_json::from_value(gone).unwrap()])));
 
         let from_wall = clicks(&app, "debian-13-abc123");
         assert!(
             matches!(&from_wall[..], [Message::Open(Open::Thing(key))] if key == "incus:ai-sandbox/debian-13-abc123")
         );
-        from_wall.into_iter().for_each(|message| app.update(message));
+        feed(&mut app, from_wall);
         // Its view names who started it and what it is for.
         clicks(&app, "by MCP: Test the sandbox tools");
         clicks(&app, "build the parser");
         let closed = clicks(&app, "close");
         assert!(matches!(&closed[..], [Message::Close]));
-        closed.into_iter().for_each(|message| app.update(message));
+        feed(&mut app, closed);
 
         let log = clicks(&app, "What agents did in sandboxes");
         assert!(matches!(&log[..], [Message::Open(Open::Log)]));
-        log.into_iter().for_each(|message| app.update(message));
+        feed(&mut app, log);
         let from_log = clicks(&app, "$ uname -r");
         assert!(matches!(&from_log[..], [Message::Open(Open::Thing(key))] if key == "debian-13-gone00"));
-        from_log.into_iter().for_each(|message| app.update(message));
+        feed(&mut app, from_log);
         clicks(&app, "It no longer exists.");
     }
 
     #[test]
     fn a_view_keeps_what_its_sources_say_only_while_it_is_open() {
         let mut app = App::new(Some(Open::Thing("debian-13-abc123".to_owned())));
-        app.update(Message::View((Want::Cards, Seen::Lines(vec!["a line".to_owned()]))));
+        let _ = app.update(Message::View((Want::Cards, Seen::Lines(vec!["a line".to_owned()]))));
         assert_eq!(app.seen.len(), 1);
         // Opening what is open already is not a change.
-        app.update(Message::Open(Open::Thing("debian-13-abc123".to_owned())));
+        let _ = app.update(Message::Open(Open::Thing("debian-13-abc123".to_owned())));
         assert_eq!(app.seen.len(), 1);
-        app.update(Message::Open(Open::Log));
+        let _ = app.update(Message::Open(Open::Log));
         assert!(app.seen.is_empty());
-        app.update(Message::View((Want::Cards, Seen::Lines(Vec::new()))));
-        app.update(Message::Close);
+        let _ = app.update(Message::View((Want::Cards, Seen::Lines(Vec::new()))));
+        let _ = app.update(Message::Close);
         assert!(app.seen.is_empty() && app.open.is_none());
+    }
+
+    /// A question is listed above the wall; its view holds the form, an answer that keeps
+    /// the form's rules is sent, and ending the agent takes a second click.
+    #[test]
+    fn a_question_leads_to_its_form_and_an_end_is_asked_about_first() {
+        let mut app = App::new(None);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![asking_worker()],
+            ..Sight::default()
+        })));
+        clicks(&app, "Asks you");
+        // The question itself, above the wall, opens the view of the agent that asks it.
+        let opened = clicks(&app, "Which colour?");
+        assert!(matches!(&opened[..], [Message::Open(Open::Thing(key))] if key == "worker:ab12"));
+        feed(&mut app, opened);
+        clicks(&app, "Do not answer");
+
+        // Blue is picked (an Iced radio's label cannot be clicked in the simulator), then sent.
+        let key = "worker:ab12 f1".to_owned();
+        let _ = app.update(Message::Answering(key.clone(), form::Change::Pick(0, 1)));
+        let answer = clicks(&app, "Answer");
+        assert!(matches!(&answer[..], [Message::Answer { key: sent, reply: None }] if *sent == key));
+        feed(&mut app, answer);
+        assert!(app.sent.contains(&key));
+        clicks(&app, "Your answer is on its way.");
+
+        let end = clicks(&app, "End it");
+        assert!(
+            matches!(&end[..], [Message::End { item, ending: Ending::Worker { id } }] if item == "worker:ab12" && id == "ab12")
+        );
+        feed(&mut app, end);
+        // Nothing is ended yet: the view asks.
+        assert!(app.ending.is_some());
+        let keep = clicks(&app, "No");
+        assert!(matches!(&keep[..], [Message::KeepIt]));
+        feed(&mut app, keep);
+        assert!(app.ending.is_none());
     }
 }

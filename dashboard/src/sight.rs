@@ -1,12 +1,13 @@
 //! Puts what the sources say together into one list of items: who is an agent, what runs
-//! language models, which containers and virtual machines exist, and who started what.
+//! language models, which containers and virtual machines exist, who started what, and how
+//! the window can end each.
 
 use std::collections::{HashMap, HashSet};
 
 use heron_core::incus::Instance;
 
 use crate::{
-    model::{Detail, Isolation, Item, Kind, Loaded, Source, Uses, plain, two_digits},
+    model::{Ask, Detail, Ending, Helper, Isolation, Item, Kind, Loaded, Source, Uses, Worker, plain, two_digits},
     sources::{
         docker::{self, Container},
         gpu,
@@ -14,6 +15,7 @@ use crate::{
         procs::{Proc, Procs, ticks_per_second},
         tern::Pane,
     },
+    worker::{Phase, Report},
 };
 
 /// Programs that are an agent's own harness. A session of one is an agent when it runs in
@@ -50,6 +52,10 @@ pub struct Facts {
     pub load: HashMap<String, Load>,
     /// The last thing each OMP session did, by session file.
     pub deeds: HashMap<String, Deed>,
+    /// The question each OMP session in Tern waits on an answer to, by session file.
+    pub questions: HashMap<String, Ask>,
+    /// The agents Heron started, as their keepers report them.
+    pub workers: Vec<Report>,
 }
 
 impl Default for Facts {
@@ -66,6 +72,8 @@ impl Default for Facts {
             gpu: not_asked(),
             load: HashMap::new(),
             deeds: HashMap::new(),
+            questions: HashMap::new(),
+            workers: Vec::new(),
         }
     }
 }
@@ -124,6 +132,24 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
         network: Some(network),
     };
 
+    let helpers_of = |pid: u32| -> Vec<Helper> {
+        let helper = |child: &Proc| {
+            let command = procs.about(child.pid).command.join(" ");
+            Helper {
+                command: if command.is_empty() {
+                    child.name.clone()
+                } else {
+                    command
+                },
+                ending: Ending::Process {
+                    pid: child.pid,
+                    started: child.started,
+                },
+            }
+        };
+        procs.children(pid).map(helper).collect()
+    };
+
     let mut items = Vec::new();
 
     // Agents first: the other items are told which of them started them.
@@ -143,20 +169,15 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
         });
         let tree = procs.tree(proc.pid);
         let deed = session_file.as_ref().and_then(|file| facts.deeds.get(file));
+        let question = session_file.as_ref().and_then(|file| facts.questions.get(file));
         let uses = uses_of(&tree, true);
         // Outside Tern nobody says whether the agent is at work; a busy processor has to do.
-        let active = pane.map_or(
-            uses.cpu_percent.is_some_and(|percent| percent >= BUSY_PERCENT),
-            |pane| pane.working,
-        );
-        let helpers = procs.children(proc.pid).map(|child| {
-            let command = procs.about(child.pid).command.join(" ");
-            if command.is_empty() {
-                child.name.clone()
-            } else {
-                command
-            }
-        });
+        // One that waits on an answer is not at work, whatever its terminal says.
+        let active = question.is_none()
+            && pane.map_or(
+                uses.cpu_percent.is_some_and(|percent| percent >= BUSY_PERCENT),
+                |pane| pane.working,
+            );
         items.push(Item {
             id: format!("process:{}", proc.pid),
             source: Source::Process,
@@ -174,13 +195,17 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
             },
             owner: None,
             uses,
-            now: match (active, pane) {
-                (true, _) => "working".to_owned(),
-                (false, Some(_)) => "waiting for you".to_owned(),
-                (false, None) => "quiet".to_owned(),
+            now: match (question, active, pane) {
+                (Some(_), ..) => "asks you something".to_owned(),
+                (None, true, _) => "working".to_owned(),
+                (None, false, Some(_)) => "waiting for you".to_owned(),
+                (None, false, None) => "quiet".to_owned(),
             },
             active,
-            since: pane.map(|pane| pane.last_output).or(deed.map(|deed| deed.at)),
+            since: question
+                .map(|ask| ask.at)
+                .or(pane.map(|pane| pane.last_output))
+                .or(deed.map(|deed| deed.at)),
             detail: Detail::Agent {
                 harness: proc.name.clone(),
                 pid: proc.pid,
@@ -188,8 +213,63 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                 pane: pane.map(|pane| pane.id),
                 session_file,
                 last_deed: deed.map(|deed| format!("{} {}", deed.tool, deed.what)),
-                helpers: helpers.collect(),
+                helpers: helpers_of(proc.pid),
+                asks: question.cloned().into_iter().collect(),
+                worker: None,
             },
+            ending: Some(Ending::Process {
+                pid: proc.pid,
+                started: proc.started,
+            }),
+        });
+    }
+
+    // The agents Heron started. Their OMP runs without a terminal, so it is not found above.
+    for report in &facts.workers {
+        let running = report.phase != Phase::Ended;
+        let omp = report.omp.filter(|_| running).and_then(|pid| procs.get(pid));
+        let tree = omp.map(|proc| procs.tree(proc.pid)).unwrap_or_default();
+        let deed = report.session_file.as_ref().and_then(|file| facts.deeds.get(file));
+        let asking = !report.asks.is_empty();
+        items.push(Item {
+            id: format!("worker:{}", report.id),
+            source: Source::Process,
+            kind: Kind::Agent,
+            isolation: Isolation::Process,
+            name: task_name(&report.task),
+            running,
+            started_by: "Heron".to_owned(),
+            owner: None,
+            uses: match omp {
+                Some(_) => uses_of(&tree, true),
+                None => Uses::default(),
+            },
+            now: match (report.phase, asking) {
+                (Phase::Ended, _) => "ended".to_owned(),
+                (_, true) => "asks you something".to_owned(),
+                (Phase::Starting, false) => "starting".to_owned(),
+                (Phase::Working, false) => "working".to_owned(),
+                (Phase::Waiting, false) => "waiting for you".to_owned(),
+            },
+            active: matches!(report.phase, Phase::Starting | Phase::Working) && !asking,
+            since: Some(report.asks.first().map_or(report.since, |ask| ask.at)),
+            detail: Detail::Agent {
+                harness: "omp".to_owned(),
+                pid: report.omp.unwrap_or(0),
+                folder: Some(report.folder.clone()),
+                pane: None,
+                session_file: report.session_file.clone(),
+                last_deed: deed.map(|deed| format!("{} {}", deed.tool, deed.what)),
+                helpers: omp.map(|proc| helpers_of(proc.pid)).unwrap_or_default(),
+                asks: report.asks.clone(),
+                worker: Some(Worker {
+                    id: report.id.clone(),
+                    task: report.task.clone(),
+                    said: report.said.clone(),
+                    ended: report.ended.clone(),
+                }),
+            },
+            ending: Some(Ending::Worker { id: report.id.clone() }),
         });
     }
     let agents: Vec<(u32, Option<u64>, String, String)> = items
@@ -249,6 +329,7 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                 pid: root,
                 loaded,
             },
+            ending: runtime_ending(proc, &about.cgroup, about.pane, container.is_some()),
         });
     }
 
@@ -304,6 +385,7 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                 snapshots: instance.snapshots().map(str::to_owned).collect(),
             },
             id,
+            ending: None,
         });
     }
 
@@ -336,6 +418,7 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                 ports: container.ports.clone(),
             },
             id,
+            ending: None,
         });
     }
 
@@ -353,6 +436,41 @@ fn rounded_percent(percent: u32) -> u32 {
         10..100 => (percent + 2) / 5 * 5,
         _ => (percent + 5) / 10 * 10,
     }
+}
+
+/// What to call an agent Heron started: the first line of its task.
+fn task_name(task: &str) -> String {
+    const LONGEST: usize = 60;
+    let line = task
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("a task");
+    match line.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_owned(),
+    }
+}
+
+/// How a model runtime is ended. One that a systemd service keeps running is ended by
+/// stopping the service, or it would only be started again; one started in a Tern pane is
+/// the pane's own, even if Tern itself runs as a service. A program in a container belongs
+/// to the container, which the window does not end.
+fn runtime_ending(proc: &Proc, cgroup: &str, pane: Option<u64>, in_docker: bool) -> Option<Ending> {
+    if in_docker || cgroup.contains("lxc.payload") {
+        return None;
+    }
+    let unit = Some(last_part(cgroup))
+        .filter(|unit| unit.ends_with(".service") && pane.is_none())
+        .map(str::to_owned);
+    Some(match unit {
+        Some(unit) if cgroup.contains("/user@") => Ending::UserService { unit },
+        Some(unit) => Ending::SystemService { unit },
+        None => Ending::Process {
+            pid: proc.pid,
+            started: proc.started,
+        },
+    })
 }
 
 fn last_part(path: &str) -> &str {
@@ -509,6 +627,8 @@ mod tests {
             ]),
             load: HashMap::new(),
             deeds: HashMap::new(),
+            questions: HashMap::new(),
+            workers: Vec::new(),
         }
     }
 
@@ -543,7 +663,8 @@ mod tests {
         let Detail::Agent { helpers, folder, .. } = &waiting.detail else {
             panic!()
         };
-        assert_eq!(helpers, &["/home/u/.cargo/bin/heron-server"]);
+        let helpers: Vec<&str> = helpers.iter().map(|helper| helper.command.as_str()).collect();
+        assert_eq!(helpers, ["/home/u/.cargo/bin/heron-server"]);
         assert_eq!(folder.as_deref(), Some("/home/u/project"));
         assert!(named(&items, "TRAIN: sixth run").active);
 
@@ -563,6 +684,67 @@ mod tests {
             (script.uses.gpu_mib, script.now.as_str()),
             (Some(1300), "holds memory on a graphics card")
         );
+        // A runtime a service keeps running is ended by stopping the service, and only root
+        // can stop one of the system's.
+        assert_eq!(
+            ollama.ending,
+            Some(Ending::SystemService {
+                unit: "ollama.service".to_owned()
+            })
+        );
+        assert_eq!(
+            script.ending,
+            Some(Ending::UserService {
+                unit: "notes-rerank.service".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn an_agent_that_waits_on_an_answer_says_so_and_is_not_at_work() {
+        use crate::model::{Ask, Prompt};
+        let ask = |id: Option<&str>| Ask {
+            id: id.map(str::to_owned),
+            at: 950,
+            prompt: Prompt::Form {
+                html: "<form><legend>Red or blue?</legend></form>".to_owned(),
+            },
+        };
+        let mut facts = machine();
+        // Tern says the agent in pane 8 works, but its session waits on a question.
+        facts.questions.insert("/sessions/8.jsonl".to_owned(), ask(None));
+        facts.workers.push(Report {
+            id: "ab12".to_owned(),
+            keeper: 80,
+            omp: Some(81),
+            folder: "/home/u/work".to_owned(),
+            task: "\n  Pick a colour for the logo\nthen draw it".to_owned(),
+            started_at: 900,
+            session_file: Some("/sessions/w.jsonl".to_owned()),
+            phase: Phase::Working,
+            since: 900,
+            asks: vec![ask(Some("f1"))],
+            said: None,
+            ended: None,
+        });
+        let items = assemble(&facts);
+
+        let in_tern = named(&items, "TRAIN: sixth run");
+        assert_eq!(
+            (in_tern.now.as_str(), in_tern.active, in_tern.since),
+            ("asks you something", false, Some(950))
+        );
+        let worker = named(&items, "Pick a colour for the logo");
+        assert_eq!(
+            (
+                worker.id.as_str(),
+                worker.started_by.as_str(),
+                worker.now.as_str(),
+                worker.active
+            ),
+            ("worker:ab12", "Heron", "asks you something", false)
+        );
+        assert_eq!(worker.ending, Some(Ending::Worker { id: "ab12".to_owned() }));
     }
 
     #[test]

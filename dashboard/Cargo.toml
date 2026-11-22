@@ -21,12 +21,17 @@ iced = { version = "=0.14.0", default-features = false, features = [
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Vulkan only, so no OpenGL driver is loaded at start.
 wgpu = { version = "27", default-features = false, features = ["std", "wgsl", "vulkan"] }
-# For one call each: ending the event feeds with the window, and reading two system numbers.
+# For a few system calls: ending the event feeds with the window, reading two system numbers,
+# ending a process, and starting an agent's keeper in a session of its own.
 libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 # Only inside the watcher thread, to run the shared Incus code.
 tokio = { workspace = true, features = ["rt"] }
+# An agent's question comes as an HTML form; parsed the way a browser would.
+scraper = { version = "0.29.0", default-features = false }
+# The `pattern` a form puts on a text field.
+regex = { version = "1.13.2", default-features = false, features = ["std", "unicode"] }
 
 [dev-dependencies]
 iced_test = "=0.14.0"

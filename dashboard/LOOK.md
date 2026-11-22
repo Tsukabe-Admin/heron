@@ -8,12 +8,16 @@ empty, a few things sit on it exactly, and nothing is there for decoration.
 
 1. **Space separates, nothing else does.** No frames, no boxes, no lines between things. A
    group is a wider gap. The one exception is the open view: it lies on a second, slightly
-   different tone of the same paper.
+   different tone of the same paper. A field to type or pick in lies on the first tone
+   again, inside the view: the change of tone is its edge, and the text cursor says which
+   field is being typed into.
 2. **Three text sizes at most**, and two weights. Large is for the one name a part of the
    window is about. Body is for names of things. Small is for facts about them.
 3. **Paper and ink, and one accent.** Paper is the ground. Ink comes in three strengths:
    names, facts, and what matters least. The accent has one meaning: something is at work
-   right now. Nothing else is coloured, not even a failure: that is said in words.
+   right now. Nothing else is coloured, not even a failure: that is said in words. An agent
+   that waits on an answer is not at work, so its question gets no accent either: it is
+   listed first, above the columns, under "Asks you".
 4. **Every text can be read.** Each ink on each paper has a contrast of at least 4.5 to 1.
 5. **A proportional typeface for words; mono only for what is typed into a shell**: commands,
    paths and file names. The mono is JetBrains Mono, which the project already carries. The
@@ -23,7 +27,11 @@ empty, a few things sit on it exactly, and nothing is there for decoration.
 7. **What runs and what does not are told apart by shape and strength**, not by colour: a
    filled circle and full ink for what runs, a ring and faint ink for what does not.
 8. **Words are plain and in sentence case.** Times are "12 min" and "2 h", not timestamps.
-9. **Nothing moves by itself.** The window is still until something on this PC changes.
+9. **Nothing moves by itself.** The window is still until something on this PC changes. The
+   one exception is the text cursor, which blinks while a field is being typed into.
+10. **What does something is words.** "Start", "Answer", "End it" are links like "close":
+    they get stronger under the pointer, and nothing else marks them. Whatever ends
+    something asks first, in words, and waits for "Yes, end it".
 
 ## Not allowed
 
