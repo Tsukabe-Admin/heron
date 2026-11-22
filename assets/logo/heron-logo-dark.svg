@@ -33,7 +33,7 @@
 <path d="M358,10H410L424,24V76L410,90H358L344,76V24Z"/>
 </g>
 <path fill="#eeefec" d="M262,62H288L316,100H290ZM452,0H478L532,73V0H552V100H526L472,27V100H452Z"/>
-<path fill="none" stroke="#b3b876" stroke-width="13" d="M150,50H206"/>
-<path fill="none" stroke="#f0dd8a" stroke-width="13" d="M210,10H260"/>
+<path fill="none" stroke="#f5b61a" stroke-width="13" d="M150,50H206"/>
+<path fill="none" stroke="#23603f" stroke-width="13" d="M210,10H260"/>
 </g>
 </svg>
