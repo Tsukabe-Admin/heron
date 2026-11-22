@@ -15,7 +15,7 @@ use regex::Regex;
 use scraper::{ElementRef, Html, Node};
 use serde_json::{Map, Value};
 
-use crate::look::{self, INK, INK_SOFT};
+use crate::look::{self, ON_VIEW, ON_VIEW_SOFT};
 
 /// Space between the parts of a question: its texts and its fields.
 const GAP: f32 = 16.0;
@@ -1113,16 +1113,20 @@ pub fn view<'a>(form: &'a Form, answers: &'a Answers, room: f32) -> Element<'a, 
     let mut sheet: Column<'a, Change> = Column::new().spacing(GAP).width(room);
     for block in &form.blocks {
         let part: Element<'a, Change> = match block {
-            Block::Heading { text, .. } => look::name(text.as_str(), INK).wrapping(Wrapping::WordOrGlyph).into(),
+            Block::Heading { text, .. } => look::name(text.as_str(), ON_VIEW)
+                .wrapping(Wrapping::WordOrGlyph)
+                .into(),
             Block::Text(text) => said(text),
-            Block::Code(text) => look::typed(text.as_str(), INK).wrapping(Wrapping::WordOrGlyph).into(),
+            Block::Code(text) => look::typed(text.as_str(), ON_VIEW)
+                .wrapping(Wrapping::WordOrGlyph)
+                .into(),
             Block::List(items) => Column::with_children(items.iter().map(|item| said(item)))
                 .spacing(NEAR)
                 .padding(Padding::ZERO.left(INDENT))
                 .into(),
             Block::Table(rows) => Column::with_children(rows.iter().map(|cells| -> Element<'a, Change> {
                 Row::with_children(cells.iter().map(|cell| -> Element<'a, Change> {
-                    look::fact(cell.as_str(), INK)
+                    look::fact(cell.as_str(), ON_VIEW)
                         .wrapping(Wrapping::WordOrGlyph)
                         .width(Fill)
                         .into()
@@ -1149,14 +1153,14 @@ pub fn view<'a>(form: &'a Form, answers: &'a Answers, room: f32) -> Element<'a, 
 
 /// Words that can run long, wrapped to the sheet.
 fn said(text: &str) -> Element<'_, Change> {
-    look::fact(text, INK).wrapping(Wrapping::WordOrGlyph).into()
+    look::fact(text, ON_VIEW).wrapping(Wrapping::WordOrGlyph).into()
 }
 
 /// One field: its label, its answers or the place to type one, and what is wrong with it.
 fn question<'a>(at: usize, field: &'a Field, given: &'a Given, problem: Option<&'a String>) -> Element<'a, Change> {
     let mut part: Column<'a, Change> = Column::new().spacing(NEAR);
     if !field.label.is_empty() {
-        part = part.push(look::fact(field.label.as_str(), INK_SOFT).wrapping(Wrapping::WordOrGlyph));
+        part = part.push(look::fact(field.label.as_str(), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
     }
     match (&field.kind, given) {
         (
@@ -1271,7 +1275,7 @@ fn question<'a>(at: usize, field: &'a Field, given: &'a Given, problem: Option<&
         _ => {}
     }
     if let Some(why) = problem {
-        part = part.push(look::fact(why.as_str(), INK).wrapping(Wrapping::WordOrGlyph));
+        part = part.push(look::fact(why.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph));
     }
     part.into()
 }

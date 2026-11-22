@@ -1,6 +1,7 @@
-//! The window: three columns, one for each way a thing can be kept apart from the rest of
-//! the PC, and beside them the view of whatever was clicked. Above the columns, the agents
-//! that wait on an answer to a question.
+//! The window: a wall of squares, each one thing that runs AI or is run by one, in three
+//! columns by how far a thing is kept apart from the rest of the PC; above them, the agents
+//! that wait on an answer to a question; and beside the wall the view of whatever was clicked.
+//! A square's colour says what the thing is doing (`look::Square`).
 //!
 //! A click on the wall only opens or closes a view. What changes something on the PC is
 //! done from a view, on purpose: answering an agent, giving an agent a task or telling it
@@ -17,7 +18,7 @@ use std::{
 
 use heron_core::config::{Budget, Config};
 use iced::{
-    Color, Element, Fill, Padding, Size, Subscription, Task,
+    Center, Color, Element, Fill, Length, Padding, Size, Subscription, Task,
     futures::channel::{mpsc, oneshot},
     widget::{
         Column, Row, button, column, container, image, responsive, row, scrollable, space, text::Wrapping, text_editor,
@@ -30,7 +31,7 @@ use crate::{
     end,
     form::{self, Answers, Form},
     history::{Action, History, Item as Happening, Verdict},
-    look::{self, ACCENT, INK, INK_FAINT, INK_SOFT, cut, fact, name, title, typed},
+    look::{self, INK, INK_FAINT, ON_VIEW, ON_VIEW_SOFT, PAPER, Square, cut, fact, name, title, typed},
     lookout::{self, Update},
     model::{Ask, Detail, Ending, Isolation, Item, Kind, Prompt, Sight},
     sources::workers,
@@ -38,16 +39,16 @@ use crate::{
     worker::Order,
 };
 
-/// Paper left bare around the wall.
-const MARGIN: f32 = 44.0;
-/// Paper between two columns of the wall.
-const GUTTER: f32 = 24.0;
-/// Room around the words of a thing, so that the tone it lies on when open has an edge.
-const PAD: f32 = 8.0;
-/// From the left edge of a thing to its words: its dot sits in this.
+/// Room around the words of a square.
+const PAD: f32 = 12.0;
+/// From the left edge of a square's words to its name: its dash sits in this.
 const INDENT: f32 = 18.0;
+/// How tall the squares of the agents that ask are, and the heading beside them: three lines.
+const ASKING_HEIGHT: f32 = 84.0;
 const VIEW_WIDTH: f32 = 420.0;
 const VIEW_PAD: f32 = 36.0;
+/// Room between two words that can be clicked.
+const BETWEEN: f32 = 24.0;
 /// In a window narrower than this, an open view takes the place of the wall.
 const WIDE: f32 = 1150.0;
 /// The time a sandbox has left is counted in seconds only for the last two minutes.
@@ -56,20 +57,16 @@ const LAST_STRETCH: u64 = 120;
 const SHOWN: usize = 24;
 /// How many folders the view for a new task offers to pick from.
 const FOLDERS: usize = 6;
+/// The two ways out of the wall, in its foot, and the names of the views they open.
+const NEW_TASK: &str = "Give an agent a task";
+const LOG: &str = "What agents did in sandboxes";
 
-/// The three ways of being kept apart, least first: the heading of each column.
+/// The three ways of being kept apart, least first: the heading of each column. The
+/// headings are short because their lettering is wide.
 const DEPTHS: [(Isolation, &str, &str); 3] = [
-    (Isolation::Process, "On this PC", "sees your files and your network"),
-    (
-        Isolation::Container,
-        "In a container",
-        "its own files, this PC's kernel",
-    ),
-    (
-        Isolation::Vm,
-        "In a virtual machine",
-        "its own kernel, a whole computer",
-    ),
+    (Isolation::Process, "This PC", "sees your files and your network"),
+    (Isolation::Container, "Container", "its own files, this PC's kernel"),
+    (Isolation::Vm, "Virtual PC", "its own kernel, a whole computer"),
 ];
 
 /// What the view beside the wall shows.
@@ -579,10 +576,10 @@ impl App {
     }
 
     fn page(&self, size: Size) -> Element<'_, Message> {
-        let wall = |width| column![container(self.wall(width)).height(Fill), self.foot()];
+        let wall = |width| column![container(self.wall(width)).height(Fill), self.foot(width)];
         match &self.open {
             None => wall(size.width).into(),
-            // The sheet runs the whole height of the window, beside the wall and its foot.
+            // The view runs the whole height of the window, beside the wall and its foot.
             Some(open) if size.width >= WIDE => {
                 row![wall(size.width - VIEW_WIDTH).width(Fill), self.side(open, VIEW_WIDTH)].into()
             }
@@ -593,16 +590,18 @@ impl App {
     // ---- the wall --------------------------------------------------------------------------
 
     fn wall(&self, width: f32) -> Element<'_, Message> {
-        let column_width = (width - 2.0 * MARGIN - 2.0 * GUTTER) / 3.0;
-        let depths = DEPTHS.map(|(isolation, heading, explanation)| {
-            let mut depth = column![
-                container(title(heading)).padding(Padding::ZERO.left(PAD)).clip(true),
-                container(fact(explanation, INK_FAINT))
-                    .padding(Padding::ZERO.left(PAD))
-                    .clip(true),
-                space().height(22),
+        // Whole pixels, so that two squares side by side leave no seam between them.
+        let column_width = (width / 3.0).floor();
+        let heads = DEPTHS.map(|(_, heading, explanation)| {
+            column![
+                container(look::heading(heading)).clip(true),
+                container(fact(explanation, PAPER)).clip(true),
             ]
-            .width(Fill);
+            .spacing(2)
+            .padding(PAD)
+        });
+        let depths = DEPTHS.map(|(isolation, ..)| {
+            let mut depth = Column::new();
             let mut any = false;
             for item in self.things().iter().filter(|item| item.isolation == isolation) {
                 any = true;
@@ -611,46 +610,54 @@ impl App {
             if !any && self.sight.is_some() {
                 depth = depth.push(container(fact("Nothing here right now.", INK_FAINT)).padding(PAD));
             }
-            depth.into()
+            depth
         });
-        let mut page = Column::new();
-        if let Some(asking) = self.asking(column_width) {
-            page = page.push(asking).push(space().height(36));
-        }
-        page = page.push(Row::with_children(depths).spacing(GUTTER));
-        scrollable(page.padding([MARGIN - PAD, MARGIN - PAD]))
-            .direction(look::scrollbar())
+        let page = Column::with_children(self.asking(column_width))
+            .push(container(in_columns(heads, column_width)).style(look::ground(INK)))
+            .push(in_columns(depths, column_width));
+        scrollable(page)
+            .direction(look::scrollbar_over())
             .width(Fill)
             .height(Fill)
-            .style(look::scroll)
+            .style(look::scroll(INK))
             .into()
     }
 
-    /// The agents that wait on an answer, above the columns and as wide as one each: what
-    /// asks for the person in front of the window comes first.
-    fn asking(&self, column_width: f32) -> Option<Element<'_, Message>> {
+    /// The agents that wait on an answer, above the columns: what asks for the person in
+    /// front of the window comes first. Rows of three squares; the first square is the heading.
+    fn asking(&self, column_width: f32) -> Vec<Element<'_, Message>> {
         let mut questions = self.questions().peekable();
-        questions.peek()?;
-        let mut page = column![
-            container(title("Asks you")).padding(Padding::ZERO.left(PAD)),
-            container(fact("Agents that wait on your answer.", INK_FAINT)).padding(Padding::ZERO.left(PAD)),
-            space().height(22),
-        ];
-        while questions.peek().is_some() {
-            let three: Vec<Element<'_, Message>> = questions
-                .by_ref()
-                .take(3)
-                .map(|(item, ask)| self.question_entry(item, ask, column_width))
-                .collect();
-            page = page.push(Row::with_children(three).spacing(GUTTER));
+        if questions.peek().is_none() {
+            return Vec::new();
         }
-        Some(page.into())
+        let heading = container(
+            column![
+                container(look::heading("Asks you")).clip(true),
+                container(fact("Agents that wait on your answer.", PAPER)).clip(true),
+            ]
+            .spacing(2),
+        )
+        .padding([0.0, PAD])
+        .align_y(Center)
+        .width(Fill)
+        .height(ASKING_HEIGHT)
+        .style(look::ground(INK));
+        let mut squares = std::iter::once(Element::from(heading))
+            .chain(questions.map(|(item, ask)| self.question_entry(item, ask, column_width)))
+            .peekable();
+        let mut rows = Vec::new();
+        while squares.peek().is_some() {
+            rows.push(in_columns(squares.by_ref().take(3), column_width).into());
+        }
+        rows
     }
 
     /// One question above the wall: who asks, what, since when, and where it is answered.
     fn question_entry<'a>(&'a self, item: &'a Item, ask: &'a Ask, column_width: f32) -> Element<'a, Message> {
         let room = column_width - 2.0 * PAD - INDENT;
         let is_open = self.open_thing().is_some_and(|open| open.id == item.id);
+        let square = if is_open { Square::Open } else { Square::Asks };
+        let ink = square.ink();
         let words = self.headline(item, ask);
         let asked = match look::span(self.now_secs().saturating_sub(ask.at)) {
             ago if ago.starts_with("under") => "asked just now".to_owned(),
@@ -662,75 +669,87 @@ impl App {
         };
         let lines = column![
             row![
-                container(look::dot(true, false))
+                container(square.dash())
                     .width(INDENT)
                     .height(24)
                     .padding(Padding::ZERO.top(10)),
-                container(name(cut(&item.name, look::fits(room, look::BODY)), INK)).clip(true),
+                container(name(cut(&item.name, look::fits(room, look::BODY)), ink)).clip(true),
             ],
             row![
                 space().width(INDENT),
-                container(fact(cut(&words, look::fits(room, look::SMALL)), INK)).clip(true)
+                container(fact(cut(&words, look::fits(room, look::SMALL)), ink)).clip(true)
             ],
             row![
                 space().width(INDENT),
-                container(fact(cut(&place, look::fits(room, look::SMALL)), INK_SOFT)).clip(true)
+                container(fact(cut(&place, look::fits(room, look::SMALL)), ink)).clip(true)
             ],
         ];
         button(lines.spacing(1))
             .padding(PAD)
-            .width(column_width)
-            .style(look::thing(is_open))
+            .width(Fill)
+            .height(ASKING_HEIGHT)
+            .style(look::square(square))
             .on_press(Message::Open(Open::Thing(item.id.clone())))
             .into()
     }
 
-    /// One thing on the wall. A click opens its view.
+    /// One thing on the wall: a square in the colour of what it is doing. A click opens its view.
     fn thing<'a>(&'a self, item: &'a Item, column_width: f32) -> Element<'a, Message> {
         let room = column_width - 2.0 * PAD - INDENT;
         let doing = self.doing(item);
-        let is_open = self.open_thing().is_some_and(|open| open.id == item.id);
+        let square = self.square(item, &doing);
+        let ink = square.ink();
         let indented = |line: iced::widget::Text<'a>| row![space().width(INDENT), container(line).clip(true)];
 
-        // An open thing lies on the sheet's tone, where the faint ink is too weak to read.
-        let least = if is_open { INK_SOFT } else { INK_FAINT };
-        let name_tone = if item.running { INK } else { least };
         let mut lines = column![
             row![
-                container(look::dot(item.running, doing.at_work))
+                container(square.dash())
                     .width(INDENT)
                     .height(24)
                     .padding(Padding::ZERO.top(10)),
-                container(name(cut(&item.name, look::fits(room, look::BODY)), name_tone)).clip(true),
+                container(name(cut(&item.name, look::fits(room, look::BODY)), ink)).clip(true),
             ],
             indented(fact(
                 cut(
                     &format!("{}, {}", what(item), doing.words),
                     look::fits(room, look::SMALL)
                 ),
-                if doing.at_work { ACCENT } else { INK_SOFT },
+                ink,
             )),
         ];
         if let Some((note, is_typed)) = doing.note {
             lines = lines.push(indented(match is_typed {
-                true => typed(cut(&note, look::fits_typed(room)), INK_SOFT),
-                false => fact(cut(&note, look::fits(room, look::SMALL)), INK_SOFT),
+                true => typed(cut(&note, look::fits_typed(room)), ink),
+                false => fact(cut(&note, look::fits(room, look::SMALL)), ink),
             }));
         }
         if item.running {
-            lines = lines.push(indented(fact(cut(&who(item), look::fits(room, look::SMALL)), least)));
-            lines = lines.push(indented(fact(numbers(item, true).join("    "), least)));
+            lines = lines.push(indented(fact(cut(&who(item), look::fits(room, look::SMALL)), ink)));
+            lines = lines.push(indented(fact(numbers(item, true).join("    "), ink)));
         }
-        let key = item.id.clone();
-        column![
-            button(lines.spacing(1))
-                .padding(PAD)
-                .width(Fill)
-                .style(look::thing(is_open))
-                .on_press(Message::Open(Open::Thing(key))),
-            space().height(if item.running { 6 } else { 0 }),
-        ]
-        .into()
+        button(lines.spacing(1))
+            .padding(PAD)
+            .width(Fill)
+            .style(look::square(square))
+            .on_press(Message::Open(Open::Thing(item.id.clone())))
+            .into()
+    }
+
+    /// What `item` is doing, as the colour of its square.
+    fn square(&self, item: &Item, doing: &Doing) -> Square {
+        let is_open = self.open_thing().is_some_and(|open| open.id == item.id);
+        match &item.detail {
+            _ if is_open => Square::Open,
+            Detail::Agent { asks, .. } if !asks.is_empty() => Square::Asks,
+            Detail::Agent {
+                worker: Some(worker), ..
+            } if !item.running && worker.ended.is_some() => Square::Ended,
+            _ if !item.running => Square::Stopped,
+            _ if doing.at_work => Square::AtWork,
+            // An agent that is not at work has finished, and it is the person's turn.
+            Detail::Agent { worker: Some(_), .. } | Detail::Agent { pane: Some(_), .. } => Square::Waits,
+            _ => Square::Runs,
+        }
     }
 
     fn doing(&self, item: &Item) -> Doing {
@@ -797,7 +816,7 @@ impl App {
 
     /// The line under everything: what could not be looked at, else how much of their shared
     /// budget the sandboxes use; and the ways to a new task and to the log of what agents did.
-    fn foot(&self) -> Element<'_, Message> {
+    fn foot(&self, width: f32) -> Element<'_, Message> {
         let left = match &self.sight {
             None => "Looking at what runs on this PC".to_owned(),
             Some(sight) => {
@@ -826,16 +845,19 @@ impl App {
                 }
             }
         };
+        let room = width - 2.0 * PAD - 2.0 * BETWEEN - look::takes(NEW_TASK.len() + LOG.len(), look::SMALL);
         container(
             row![
-                container(fact(cut(&left, 110), INK_FAINT)).clip(true),
-                space().width(Fill),
-                action("Give an agent a task", Message::Open(Open::NewTask)),
-                action("What agents did in sandboxes", Message::Open(Open::Log)),
+                container(fact(cut(&left, look::fits(room, look::SMALL)), PAPER))
+                    .width(Fill)
+                    .clip(true),
+                foot_action(NEW_TASK, Message::Open(Open::NewTask)),
+                foot_action(LOG, Message::Open(Open::Log)),
             ]
-            .spacing(GUTTER),
+            .spacing(BETWEEN),
         )
-        .padding(Padding::ZERO.left(MARGIN).right(MARGIN).bottom(18))
+        .padding([13.0, PAD])
+        .style(look::ground(INK))
         .into()
     }
 
@@ -844,12 +866,12 @@ impl App {
     fn side<'a>(&'a self, open: &'a Open, width: f32) -> Element<'a, Message> {
         let room = width - 2.0 * VIEW_PAD - look::SCROLLBAR_ROOM;
         let (heading, body) = match open {
-            Open::Log => ("What agents did in sandboxes".to_owned(), self.log(room)),
-            Open::NewTask => ("Give an agent a task".to_owned(), self.new_task()),
+            Open::Log => (LOG.to_owned(), self.log(room)),
+            Open::NewTask => (NEW_TASK.to_owned(), self.new_task()),
             Open::Thing(key) => match self.find(key) {
                 Some(item) => (item.name.clone(), self.about(item, room)),
                 None if self.starting.as_ref() == Some(key) => {
-                    ("A new agent".to_owned(), fact("It is starting.", INK_SOFT).into())
+                    ("A new agent".to_owned(), fact("It is starting.", ON_VIEW_SOFT).into())
                 }
                 None => (key.clone(), self.gone(key, room)),
             },
@@ -859,17 +881,17 @@ impl App {
             title(heading).wrapping(Wrapping::WordOrGlyph).width(Fill),
             container(close).padding(Padding::ZERO.top(10).left(12))
         ];
-        let page = column![head, space().height(12), body].padding([MARGIN - 4.0, VIEW_PAD]);
+        let page = column![head, space().height(12), body].padding(VIEW_PAD);
         container(
             scrollable(page)
                 .direction(look::scrollbar())
                 .width(Fill)
                 .height(Fill)
-                .style(look::scroll),
+                .style(look::scroll(ON_VIEW_SOFT)),
         )
         .width(width)
         .height(Fill)
-        .style(look::sheet)
+        .style(look::ground(Square::Open.ground()))
         .into()
     }
 
@@ -882,19 +904,19 @@ impl App {
         page = page.push(
             fact(
                 format!("{}, {}", what(item), doing.words),
-                if doing.at_work { ACCENT } else { INK_SOFT },
+                if doing.at_work { ON_VIEW } else { ON_VIEW_SOFT },
             )
             .wrapping(Wrapping::WordOrGlyph),
         );
         if let Some((note, is_typed)) = doing.note {
             page = page.push(match is_typed {
-                true => typed(note, INK_SOFT).wrapping(Wrapping::WordOrGlyph),
-                false => fact(note, INK_SOFT).wrapping(Wrapping::WordOrGlyph),
+                true => typed(note, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph),
+                false => fact(note, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph),
             });
         }
-        page = page.push(fact(who(item), INK_SOFT).wrapping(Wrapping::WordOrGlyph));
+        page = page.push(fact(who(item), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
         if item.running {
-            page = page.push(fact(numbers(item, false).join(", "), INK_SOFT).wrapping(Wrapping::WordOrGlyph));
+            page = page.push(fact(numbers(item, false).join(", "), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
         }
 
         match &item.detail {
@@ -908,9 +930,12 @@ impl App {
                 worker,
                 ..
             } => {
-                page = page.push(fact(format!("a session of {harness}"), INK_SOFT));
+                page = page.push(fact(format!("a session of {harness}"), ON_VIEW_SOFT));
                 if let Some(folder) = folder {
-                    page = page.push(typed(cut(&look::short_path(folder), look::fits_typed(room)), INK_SOFT));
+                    page = page.push(typed(
+                        cut(&look::short_path(folder), look::fits_typed(room)),
+                        ON_VIEW_SOFT,
+                    ));
                 }
                 page = self.actions(page, item);
                 for ask in asks {
@@ -919,16 +944,16 @@ impl App {
                 if let Some(worker) = worker {
                     page = page
                         .push(heading("Its task"))
-                        .push(fact(worker.task.as_str(), INK).wrapping(Wrapping::WordOrGlyph));
+                        .push(fact(worker.task.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph));
                     if let Some(said) = &worker.said {
                         page = page
                             .push(heading("What it said last"))
-                            .push(fact(said.as_str(), INK).wrapping(Wrapping::WordOrGlyph));
+                            .push(fact(said.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph));
                     }
                     if let Some(why) = &worker.ended {
                         page = page
                             .push(heading("Why it ended"))
-                            .push(fact(why.as_str(), INK).wrapping(Wrapping::WordOrGlyph));
+                            .push(fact(why.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph));
                     }
                     if item.running {
                         let id = worker.id.clone();
@@ -944,10 +969,10 @@ impl App {
                                 .size(look::SMALL)
                                 .style(look::field),
                         );
-                        let send = row![action("Send", Message::Say(id))].spacing(GUTTER);
+                        let send = row![action("Send", Message::Say(id))].spacing(BETWEEN);
                         page = page.push(space().height(4)).push(send);
                         if item.active {
-                            page = page.push(fact("It takes it in at its next step.", INK_SOFT));
+                            page = page.push(fact("It takes it in at its next step.", ON_VIEW_SOFT));
                         }
                     }
                 }
@@ -968,20 +993,20 @@ impl App {
                             };
                             let what = look::short_path(&deed.what);
                             page = page.push(row![
-                                container(fact(ago, INK_SOFT)).width(54),
-                                container(fact(deed.tool.clone(), INK_SOFT)).width(46),
-                                container(typed(cut(&what, look::fits_typed(room - 100.0)), INK)).clip(true)
+                                container(fact(ago, ON_VIEW_SOFT)).width(54),
+                                container(fact(deed.tool.clone(), ON_VIEW_SOFT)).width(46),
+                                container(typed(cut(&what, look::fits_typed(room - 100.0)), ON_VIEW)).clip(true)
                             ]);
                         }
                     }
-                    _ => page = page.push(fact("Nothing that is written down.", INK_SOFT)),
+                    _ => page = page.push(fact("Nothing that is written down.", ON_VIEW_SOFT)),
                 }
                 if !helpers.is_empty() {
                     page = page.push(heading("Running under it"));
                     for helper in helpers {
                         let command = cut(&look::short_path(&helper.command), look::fits_typed(room - 40.0));
                         page = page.push(row![
-                            container(typed(command, INK_SOFT)).width(Fill).clip(true),
+                            container(typed(command, ON_VIEW_SOFT)).width(Fill).clip(true),
                             action(
                                 "end",
                                 Message::End {
@@ -1011,44 +1036,46 @@ impl App {
                 page = self.actions(page, item);
                 page = page.push(heading("Models in memory"));
                 if loaded.is_empty() {
-                    page = page.push(fact("None that it tells about.", INK_SOFT));
+                    page = page.push(fact("None that it tells about.", ON_VIEW_SOFT));
                 }
                 for model in loaded {
                     let kept = model
                         .unloads_at
                         .map(|at| format!(", kept for {}", look::span(at.saturating_sub(self.now_secs()))));
                     page = page
-                        .push(container(name(cut(&model.name, look::fits(room, look::BODY)), INK)).clip(true))
+                        .push(container(name(cut(&model.name, look::fits(room, look::BODY)), ON_VIEW)).clip(true))
                         .push(fact(
                             format!(
                                 "{} in memory, {} of it on a graphics card",
                                 look::memory(model.memory_mib),
                                 look::memory(model.gpu_mib)
                             ),
-                            INK_SOFT,
+                            ON_VIEW_SOFT,
                         ))
                         .push(fact(
                             format!("reads {} tokens at once{}", model.context, kept.unwrap_or_default()),
-                            INK_SOFT,
+                            ON_VIEW_SOFT,
                         ));
                 }
                 page = page.push(heading("Graphics cards"));
                 match self.seen.get(&Want::Cards) {
                     Some(Seen::Cards(cards)) => {
                         for (number, card) in cards.iter().enumerate() {
-                            page = page.push(fact(format!("{}, card {number}", card.name), INK)).push(fact(
-                                format!(
-                                    "{} of {} in use, {}% busy",
-                                    look::memory(card.used_mib),
-                                    look::memory(card.total_mib),
-                                    card.busy_percent
-                                ),
-                                INK_SOFT,
-                            ));
+                            page = page
+                                .push(fact(format!("{}, card {number}", card.name), ON_VIEW))
+                                .push(fact(
+                                    format!(
+                                        "{} of {} in use, {}% busy",
+                                        look::memory(card.used_mib),
+                                        look::memory(card.total_mib),
+                                        card.busy_percent
+                                    ),
+                                    ON_VIEW_SOFT,
+                                ));
                         }
                     }
                     Some(Seen::Nothing(why)) => {
-                        page = page.push(fact(why.clone(), INK_SOFT).wrapping(Wrapping::WordOrGlyph))
+                        page = page.push(fact(why.clone(), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph))
                     }
                     _ => {}
                 }
@@ -1063,10 +1090,11 @@ impl App {
                     Some(template) => format!("made from {template}"),
                     None => format!("in the Incus project {project}"),
                 };
-                page = page.push(fact(made_from, INK_SOFT));
+                page = page.push(fact(made_from, ON_VIEW_SOFT));
                 if !snapshots.is_empty() {
                     page = page.push(
-                        fact(format!("snapshots: {}", snapshots.join(", ")), INK_SOFT).wrapping(Wrapping::WordOrGlyph),
+                        fact(format!("snapshots: {}", snapshots.join(", ")), ON_VIEW_SOFT)
+                            .wrapping(Wrapping::WordOrGlyph),
                     );
                 }
                 page = self.story(page, &item.name, room);
@@ -1077,9 +1105,9 @@ impl App {
                 page = self.printed(page, "On its console", self.seen.get(&console), room);
             }
             Detail::Docker { image, ports, .. } => {
-                page = page.push(container(typed(cut(image, look::fits_typed(room)), INK_SOFT)).clip(true));
+                page = page.push(container(typed(cut(image, look::fits_typed(room)), ON_VIEW_SOFT)).clip(true));
                 if !ports.is_empty() {
-                    page = page.push(fact(format!("ports: {ports}"), INK_SOFT).wrapping(Wrapping::WordOrGlyph));
+                    page = page.push(fact(format!("ports: {ports}"), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
                 }
                 let log = Want::DockerLog {
                     name: item.name.clone(),
@@ -1123,13 +1151,16 @@ impl App {
         if !links.is_empty() {
             page = page
                 .push(space().height(12))
-                .push(Row::with_children(links).spacing(GUTTER));
+                .push(Row::with_children(links).spacing(BETWEEN));
         }
         if let Some(Ending::SystemService { unit }) = &item.ending {
             page = page
                 .push(space().height(12))
-                .push(fact("The system keeps it running; only root can stop it:", INK_SOFT))
-                .push(typed(format!("sudo systemctl stop {unit}"), INK));
+                .push(fact(
+                    "The system keeps it running; only root can stop it:",
+                    ON_VIEW_SOFT,
+                ))
+                .push(typed(format!("sudo systemctl stop {unit}"), ON_VIEW));
         }
         if let Some(asking) = item.ending.as_ref().and_then(|ending| self.asks_to_end(item, ending)) {
             page = page.push(asking);
@@ -1141,7 +1172,7 @@ impl App {
         {
             page = page
                 .push(space().height(6))
-                .push(fact(words.as_str(), INK).wrapping(Wrapping::WordOrGlyph));
+                .push(fact(words.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph));
         }
         page
     }
@@ -1164,8 +1195,8 @@ impl App {
         Some(
             column![
                 space().height(6),
-                fact(question, INK).wrapping(Wrapping::WordOrGlyph),
-                row![action("Yes, end it", Message::EndNow), action("No", Message::KeepIt)].spacing(GUTTER),
+                fact(question, ON_VIEW).wrapping(Wrapping::WordOrGlyph),
+                row![action("Yes, end it", Message::EndNow), action("No", Message::KeepIt)].spacing(BETWEEN),
             ]
             .spacing(4)
             .into(),
@@ -1185,13 +1216,13 @@ impl App {
         let key = ask_key(item, ask);
         page = page.push(heading("It asks you"));
         if self.sent.contains(&key) {
-            return page.push(fact("Your answer is on its way.", INK_SOFT));
+            return page.push(fact("Your answer is on its way.", ON_VIEW_SOFT));
         }
         let wrapped = |words: String, tone| fact(words, tone).wrapping(Wrapping::WordOrGlyph);
         if ask.id.is_none() {
             if let Some((form, _)) = self.forms.get(&key) {
                 for (depth, line) in form.lines() {
-                    let tone = if depth == 0 { INK } else { INK_SOFT };
+                    let tone = if depth == 0 { ON_VIEW } else { ON_VIEW_SOFT };
                     page =
                         page.push(container(wrapped(line, tone)).padding(Padding::ZERO.left(12.0 * f32::from(depth))));
                 }
@@ -1205,7 +1236,7 @@ impl App {
                         pane,
                     },
                 ),
-                None => fact("Answer it in its terminal.", INK_SOFT).into(),
+                None => fact("Answer it in its terminal.", ON_VIEW_SOFT).into(),
             });
         }
         let reply = |pairs: Value| pairs.as_object().cloned();
@@ -1220,7 +1251,7 @@ impl App {
                 ),
                 action("Do not answer", Message::Decline(key.clone())),
             ]
-            .spacing(GUTTER)
+            .spacing(BETWEEN)
         };
         match &ask.prompt {
             Prompt::Form { .. } => {
@@ -1236,7 +1267,7 @@ impl App {
                 }
             }
             Prompt::Pick { title, options } => {
-                page = page.push(wrapped(title.clone(), INK)).push(space().height(4));
+                page = page.push(wrapped(title.clone(), ON_VIEW)).push(space().height(4));
                 for option in options {
                     let pick = Message::Answer {
                         key: key.clone(),
@@ -1254,10 +1285,10 @@ impl App {
                     reply: reply(json!({ "confirmed": confirmed })),
                 };
                 page = page
-                    .push(wrapped(title.clone(), INK))
-                    .push(wrapped(message.clone(), INK_SOFT))
+                    .push(wrapped(title.clone(), ON_VIEW))
+                    .push(wrapped(message.clone(), ON_VIEW_SOFT))
                     .push(space().height(8))
-                    .push(row![action("Yes", yes_or_no(true)), action("No", yes_or_no(false))].spacing(GUTTER));
+                    .push(row![action("Yes", yes_or_no(true)), action("No", yes_or_no(false))].spacing(BETWEEN));
             }
             Prompt::Write {
                 title,
@@ -1267,7 +1298,7 @@ impl App {
             } => {
                 if let Some(content) = self.writings.get(&key) {
                     let typing = key.clone();
-                    page = page.push(wrapped(title.clone(), INK)).push(space().height(4)).push(
+                    page = page.push(wrapped(title.clone(), ON_VIEW)).push(space().height(4)).push(
                         text_editor(content)
                             .placeholder(placeholder.clone().unwrap_or_default())
                             .on_action(move |change| Message::Writing(typing.clone(), change))
@@ -1291,7 +1322,7 @@ impl App {
                 "OMP works on it in the folder you pick, with your usual settings, models, skills and tools. \
                  It goes on when this window is closed. Its view is where you answer its questions, tell it \
                  more, or end it.",
-                INK_SOFT
+                ON_VIEW_SOFT
             )
             .wrapping(Wrapping::WordOrGlyph),
             heading("Folder"),
@@ -1323,20 +1354,20 @@ impl App {
                 .style(look::area),
         );
         page = page.push(space().height(14)).push(match draft.sending {
-            true => Element::from(fact("Starting…", INK_SOFT)),
+            true => Element::from(fact("Starting…", ON_VIEW_SOFT)),
             false => action("Start", Message::Start),
         });
         if let Some(problem) = &draft.problem {
             page = page
                 .push(space().height(6))
-                .push(fact(problem.as_str(), INK).wrapping(Wrapping::WordOrGlyph));
+                .push(fact(problem.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph));
         }
         page.spacing(2).into()
     }
 
     /// The view of a sandbox that no longer exists: what was done in it is still known.
     fn gone<'a>(&'a self, name: &'a str, room: f32) -> Element<'a, Message> {
-        let page = column![fact("It no longer exists.", INK_SOFT)];
+        let page = column![fact("It no longer exists.", ON_VIEW_SOFT)];
         self.story(page, name, room).spacing(2).into()
     }
 
@@ -1362,7 +1393,7 @@ impl App {
         if happenings.peek().is_none() {
             return fact(
                 "Nothing yet. Every tool call an agent makes in a sandbox is listed here.",
-                INK_SOFT,
+                ON_VIEW_SOFT,
             )
             .wrapping(Wrapping::WordOrGlyph)
             .into();
@@ -1392,25 +1423,25 @@ impl App {
         }
         let entry = match happening {
             Happening::Reaped { .. } => column![
-                fact(cut(&when, look::fits(room, look::SMALL)), INK_SOFT),
-                fact("deleted: its time was up", INK)
+                fact(cut(&when, look::fits(room, look::SMALL)), ON_VIEW_SOFT),
+                fact("deleted: its time was up", ON_VIEW)
             ],
             Happening::Action(action) => {
                 let (ended, tone) = ending(action, self.now);
                 let when_room = room - 110.0;
                 let first = row![
-                    container(fact(cut(&when, look::fits(when_room, look::SMALL)), INK_SOFT)).clip(true),
+                    container(fact(cut(&when, look::fits(when_room, look::SMALL)), ON_VIEW_SOFT)).clip(true),
                     space().width(Fill),
                     fact(ended, tone)
                 ];
                 let command = match (in_log, &action.whole) {
-                    (false, Some(whole)) => typed(whole.as_str(), INK).wrapping(Wrapping::WordOrGlyph),
-                    (false, None) => typed(action.what.as_str(), INK).wrapping(Wrapping::WordOrGlyph),
-                    (true, _) => typed(cut(&action.what, look::fits_typed(room)), INK),
+                    (false, Some(whole)) => typed(whole.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph),
+                    (false, None) => typed(action.what.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph),
+                    (true, _) => typed(cut(&action.what, look::fits_typed(room)), ON_VIEW),
                 };
                 let entry = column![first, command];
                 match action.verdict(self.now) {
-                    Verdict::Failed(why) => entry.push(fact(why, INK).wrapping(Wrapping::WordOrGlyph)),
+                    Verdict::Failed(why) => entry.push(fact(why, ON_VIEW).wrapping(Wrapping::WordOrGlyph)),
                     _ => entry,
                 }
             }
@@ -1439,13 +1470,13 @@ impl App {
                 page = page.push(heading(label));
                 let from = lines.len().saturating_sub(SHOWN);
                 for line in &lines[from..] {
-                    page = page.push(container(typed(cut(line, look::fits_typed(room)), INK)).clip(true));
+                    page = page.push(container(typed(cut(line, look::fits_typed(room)), ON_VIEW)).clip(true));
                 }
             }
             Some(Seen::Nothing(why)) => {
                 page = page
                     .push(heading(label))
-                    .push(fact(why.clone(), INK_SOFT).wrapping(Wrapping::WordOrGlyph));
+                    .push(fact(why.clone(), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
             }
             _ => {}
         }
@@ -1464,16 +1495,40 @@ impl App {
 
 /// The name of a part of a view. Space above it is what sets the part off.
 fn heading<'a>(label: &'a str) -> Element<'a, Message> {
-    column![space().height(22), fact(label, INK_SOFT), space().height(6)].into()
+    column![space().height(22), fact(label, ON_VIEW_SOFT), space().height(6)].into()
 }
 
-/// Words that do something when clicked.
+/// Words in a view that do something when clicked.
 fn action<'a>(words: impl iced::widget::text::IntoFragment<'a>, message: Message) -> Element<'a, Message> {
     button(look::linked(words))
         .padding(0)
         .style(look::link)
         .on_press(message)
         .into()
+}
+
+/// The same in the foot of the wall.
+fn foot_action<'a>(words: &'a str, message: Message) -> Element<'a, Message> {
+    button(look::linked(words))
+        .padding(0)
+        .style(look::foot_link)
+        .on_press(message)
+        .into()
+}
+
+/// Up to three parts side by side, each as wide as a column of the wall. The third takes
+/// the pixels that are left over when the wall's width is not a multiple of three.
+fn in_columns<'a>(
+    parts: impl IntoIterator<Item = impl Into<Element<'a, Message>>>,
+    column_width: f32,
+) -> Row<'a, Message> {
+    let widths = [Length::Fixed(column_width), Length::Fixed(column_width), Fill];
+    Row::with_children(
+        parts
+            .into_iter()
+            .zip(widths)
+            .map(|(part, width)| container(part).width(width).into()),
+    )
 }
 
 /// What names one question of one agent for as long as it is open.
@@ -1562,16 +1617,16 @@ fn numbers(item: &Item, brief: bool) -> Vec<String> {
     numbers
 }
 
-/// How a call ended, in words, and the tone for them. Only one that is still running gets
-/// the accent; one that went wrong is said in full ink, not in another colour.
+/// How a call ended, in words, and the tone for them: what is still running or went wrong
+/// is said in the view's full ink, what went well steps back.
 fn ending(action: &Action, now: SystemTime) -> (String, Color) {
     match action.verdict(now) {
-        Verdict::Running(age) => (format!("{}:{:02}", age.as_secs() / 60, age.as_secs() % 60), ACCENT),
-        Verdict::ExitCode("0") | Verdict::Done => ("done".to_owned(), INK_SOFT),
-        Verdict::ExitCode(code) => (format!("exit code {code}"), INK),
-        Verdict::TimedOut => ("timed out".to_owned(), INK),
-        Verdict::Failed(_) => ("refused".to_owned(), INK),
-        Verdict::Lost => ("no answer".to_owned(), INK_SOFT),
+        Verdict::Running(age) => (format!("{}:{:02}", age.as_secs() / 60, age.as_secs() % 60), ON_VIEW),
+        Verdict::ExitCode("0") | Verdict::Done => ("done".to_owned(), ON_VIEW_SOFT),
+        Verdict::ExitCode(code) => (format!("exit code {code}"), ON_VIEW),
+        Verdict::TimedOut => ("timed out".to_owned(), ON_VIEW),
+        Verdict::Failed(_) => ("refused".to_owned(), ON_VIEW),
+        Verdict::Lost => ("no answer".to_owned(), ON_VIEW_SOFT),
     }
 }
 
@@ -1769,5 +1824,49 @@ mod tests {
         assert!(matches!(&keep[..], [Message::KeepIt]));
         feed(&mut app, keep);
         assert!(app.ending.is_none());
+    }
+
+    #[test]
+    fn a_square_is_in_the_colour_of_what_its_thing_does() {
+        let mut app = App::new(None);
+        let square = |app: &App, item: &Item| app.square(item, &app.doing(item));
+
+        let asking = asking_worker();
+        assert_eq!(square(&app, &asking), Square::Asks);
+        // With its question answered it goes on working, then has finished and waits.
+        let mut working = asking_worker();
+        working.active = true;
+        if let Detail::Agent { asks, .. } = &mut working.detail {
+            asks.clear();
+        }
+        assert_eq!(square(&app, &working), Square::AtWork);
+        let mut waiting = working.clone();
+        waiting.active = false;
+        assert_eq!(square(&app, &waiting), Square::Waits);
+        // One that ended by itself says why, and is marked for it.
+        let mut ended = waiting.clone();
+        ended.running = false;
+        if let Detail::Agent {
+            worker: Some(worker), ..
+        } = &mut ended.detail
+        {
+            worker.ended = Some("OMP closed.".to_owned());
+        }
+        assert_eq!(square(&app, &ended), Square::Ended);
+
+        // A sandbox is no agent: with nothing to do it runs, and nobody's turn it is.
+        let idle = sandbox("debian-13-abc123");
+        assert_eq!(square(&app, &idle), Square::Runs);
+        let mut stopped = idle.clone();
+        stopped.running = false;
+        assert_eq!(square(&app, &stopped), Square::Stopped);
+
+        // Whatever it does, the thing whose view is open takes the view's colour.
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![asking_worker()],
+            ..Sight::default()
+        })));
+        let _ = app.update(Message::Open(Open::Thing("worker:ab12".to_owned())));
+        assert_eq!(square(&app, &asking), Square::Open);
     }
 }

@@ -1,6 +1,6 @@
-//! The look: paper, ink and one accent. `LOOK.md` has the rules; this file is where they
-//! are kept, so that the rest of the window cannot break them by accident: every colour,
-//! size and typeface used anywhere is named here.
+//! The look: the colours of the logo, laid out in squares, and the lettering of its name.
+//! `LOOK.md` has the rules; this file is where they are kept, so that the rest of the window
+//! cannot break them by accident: every colour, size and typeface used anywhere is named here.
 
 use iced::{
     Background, Border, Color, Element, Font, Length, Shadow, Theme, color,
@@ -13,29 +13,45 @@ use iced::{
     },
 };
 
-/// The ground everything lies on.
+// The eight colours of the icon. Nothing in the window is in any other, but for the three
+// tones named after them below.
 pub const PAPER: Color = color!(0xeeefec);
-/// The one other surface: the open view, and the thing on the wall it belongs to.
-pub const SHEET: Color = color!(0xe2e4df);
-/// Names, and whatever is read first.
 pub const INK: Color = color!(0x1f2421);
-/// Facts.
-pub const INK_SOFT: Color = color!(0x434b46);
-/// What matters least: things that are not running, explanations. Only on `PAPER`: on
-/// `SHEET` thin letters in it fall under a contrast of 4.5 to 1.
+pub const NAVY: Color = color!(0x223a70);
+pub const RED: Color = color!(0xe2452b);
+pub const YELLOW: Color = color!(0xf5b61a);
+pub const PINK: Color = color!(0xf3a0b6);
+pub const MINT: Color = color!(0x58bfae);
+pub const GREEN: Color = color!(0x23603f);
+
+/// On paper only, for what is not running: an ink weak enough to step back.
 pub const INK_FAINT: Color = color!(0x515853);
-/// Something is at work right now. Nothing else is in this colour.
-pub const ACCENT: Color = color!(0x23603f);
+/// What is read first in a view. A view lies on navy.
+pub const ON_VIEW: Color = PAPER;
+/// Facts and the names of parts in a view.
+pub const ON_VIEW_SOFT: Color = color!(0xb9c3dc);
+/// What a field in a view lies on: the navy a step darker. No frame: the change of tone is
+/// the field's edge, and the text cursor says which one is being typed into.
+const FIELD: Color = color!(0x1a2d58);
 
 /// The three sizes, far enough apart to be told from one another at a glance.
 pub const SMALL: f32 = 12.0;
 pub const BODY: f32 = 17.0;
 pub const LARGE: f32 = 24.0;
+/// The size the headings are set at: their typeface is all capitals, and at this size they
+/// are as tall as the capitals of a name in the large size.
+const HEADING: f32 = 26.0;
 
 const SANS: &str = "Zen Kaku Gothic New";
 /// For what is typed into a shell; fields that take a path use it too.
 pub const MONO: Font = Font {
     family: Family::Name("JetBrains Mono"),
+    ..Font::DEFAULT
+};
+/// The lettering of the name in the logo, for the few headings that name a part of the
+/// window. It has the letters A to Z only, and shows small letters as capitals.
+const CAPS: Font = Font {
+    family: Family::Name("Heron Caps"),
     ..Font::DEFAULT
 };
 
@@ -52,6 +68,55 @@ pub const DEFAULT_FONT: Font = Font {
     family: Family::Name(SANS),
     ..Font::DEFAULT
 };
+
+/// What a thing on the wall is doing. It decides the colour of its square.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Square {
+    /// Work is going on in it right now.
+    AtWork,
+    /// It waits on an answer to a question.
+    Asks,
+    /// An agent that has finished and waits for what it is told next.
+    Waits,
+    /// It runs and has nothing to do.
+    Runs,
+    Stopped,
+    /// It ended by itself and says why.
+    Ended,
+    /// Its view is open: it takes the view's colour.
+    Open,
+}
+
+impl Square {
+    pub fn ground(self) -> Color {
+        match self {
+            Self::AtWork => GREEN,
+            Self::Asks => YELLOW,
+            Self::Waits => PINK,
+            Self::Runs => MINT,
+            Self::Stopped | Self::Ended => PAPER,
+            Self::Open => NAVY,
+        }
+    }
+
+    /// The one ink everything on the square is written in.
+    pub fn ink(self) -> Color {
+        match self {
+            Self::AtWork | Self::Open => PAPER,
+            Self::Asks | Self::Waits | Self::Runs | Self::Ended => INK,
+            Self::Stopped => INK_FAINT,
+        }
+    }
+
+    /// The dash before the name. Red is never a ground for words: it only marks what ended.
+    pub fn dash<'a, Message: 'a>(self) -> Element<'a, Message> {
+        match self {
+            Self::Stopped => dash(INK_FAINT, false),
+            Self::Ended => dash(RED, true),
+            _ => dash(self.ink(), true),
+        }
+    }
+}
 
 fn words<'a>(words: impl text::IntoFragment<'a>, size: f32, line: f32, font: Font) -> Text<'a> {
     iced::widget::text(words)
@@ -77,9 +142,14 @@ pub fn name<'a>(text: impl text::IntoFragment<'a>, tone: Color) -> Text<'a> {
     words(text, BODY, 24.0, sans(Weight::Medium)).color(tone)
 }
 
-/// The one name a part of the window is about.
+/// The one name a view is about.
 pub fn title<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
-    words(text, LARGE, 31.0, sans(Weight::Medium)).color(INK)
+    words(text, LARGE, 31.0, sans(Weight::Medium)).color(ON_VIEW)
+}
+
+/// The name of a part of the wall, in the lettering of the logo.
+pub fn heading<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
+    words(text, HEADING, 31.0, CAPS).color(PAPER)
 }
 
 /// Something that is typed into a shell: a command, a path, a line a program printed.
@@ -92,80 +162,83 @@ pub fn typed_linked<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
     words(text, SMALL, 17.0, MONO)
 }
 
-/// A filled circle for what runs, in the accent while it is at work; a ring for what does not.
-pub fn dot<'a, Message: 'a>(running: bool, at_work: bool) -> Element<'a, Message> {
-    let (fill, edge) = match (running, at_work) {
-        (true, true) => (Some(ACCENT), ACCENT),
-        (true, false) => (Some(INK_SOFT), INK_SOFT),
-        (false, _) => (None, INK_FAINT),
-    };
+/// The dash of the logo's name, before the name of a thing: filled for what runs, an
+/// outline for what does not.
+fn dash<'a, Message: 'a>(ink: Color, filled: bool) -> Element<'a, Message> {
     container(space())
-        .width(Length::Fixed(8.0))
-        .height(Length::Fixed(8.0))
+        .width(Length::Fixed(14.0))
+        .height(Length::Fixed(5.0))
         .style(move |_: &Theme| container::Style {
-            background: fill.map(Background::Color),
+            background: filled.then_some(Background::Color(ink)),
             border: Border {
-                color: edge,
+                color: ink,
                 width: 1.0,
-                radius: 4.0.into(),
+                radius: 0.0.into(),
             },
             ..Default::default()
         })
         .into()
 }
 
-pub fn sheet(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(SHEET.into()),
+/// A flat ground of one colour.
+pub fn ground(colour: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(colour.into()),
         ..Default::default()
     }
 }
 
-/// Something on the wall that can be opened. It lies on the sheet's tone while its view is
-/// open. Under the pointer nothing changes but the pointer itself: a tone there would put
-/// the faint ink on the sheet, where it cannot be read well enough.
-pub fn thing(open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// A thing on the wall: a square of its colour that can be opened. Under the pointer nothing
+/// changes but the pointer itself: the colour is what the thing is doing, and stays.
+pub fn square(of: Square) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, _| button::Style {
-        background: open.then(|| SHEET.into()),
-        text_color: INK,
+        background: Some(of.ground().into()),
+        text_color: of.ink(),
         ..Default::default()
     }
 }
 
-/// Words that can be clicked: they get stronger under the pointer, and nothing else changes.
+/// Words in a view that do something: yellow, and the view's own ink under the pointer.
 pub fn link(_: &Theme, status: button::Status) -> button::Style {
     let lit = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
         background: None,
-        text_color: if lit { INK } else { INK_SOFT },
+        text_color: if lit { ON_VIEW } else { YELLOW },
         ..Default::default()
     }
 }
 
-/// An entry on the sheet that can be clicked: under the pointer it lies on the paper's tone.
+/// Words in the foot of the wall that do something: the other way round.
+pub fn foot_link(_: &Theme, status: button::Status) -> button::Style {
+    let lit = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: None,
+        text_color: if lit { YELLOW } else { PAPER },
+        ..Default::default()
+    }
+}
+
+/// An entry in a view that can be clicked: under the pointer it lies on the field's tone.
 pub fn entry(_: &Theme, status: button::Status) -> button::Style {
     let lit = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
-        background: lit.then(|| PAPER.into()),
-        text_color: INK,
+        background: lit.then(|| FIELD.into()),
+        text_color: ON_VIEW,
         ..Default::default()
     }
 }
 
-/// What a field is drawn with: the paper's tone, lying on the sheet. No frame: the change
-/// of tone is the field's edge, and the text cursor says which one is being typed into.
-const FIELD: Background = Background::Color(PAPER);
 /// Text marked in a field.
-const MARKED: Color = Color::from_rgba(0.12, 0.14, 0.13, 0.18);
+const MARKED: Color = Color::from_rgba(0.93, 0.94, 0.93, 0.28);
 
 /// A field to type a line into.
 pub fn field(_: &Theme, _: text_input::Status) -> text_input::Style {
     text_input::Style {
-        background: FIELD,
+        background: FIELD.into(),
         border: Border::default(),
-        icon: INK_SOFT,
-        placeholder: INK_FAINT,
-        value: INK,
+        icon: ON_VIEW_SOFT,
+        placeholder: ON_VIEW_SOFT,
+        value: ON_VIEW,
         selection: MARKED,
     }
 }
@@ -173,10 +246,10 @@ pub fn field(_: &Theme, _: text_input::Status) -> text_input::Style {
 /// A field to type several lines into.
 pub fn area(_: &Theme, _: text_editor::Status) -> text_editor::Style {
     text_editor::Style {
-        background: FIELD,
+        background: FIELD.into(),
         border: Border::default(),
-        placeholder: INK_FAINT,
-        value: INK,
+        placeholder: ON_VIEW_SOFT,
+        value: ON_VIEW,
         selection: MARKED,
     }
 }
@@ -185,11 +258,11 @@ pub fn area(_: &Theme, _: text_editor::Status) -> text_editor::Style {
 pub fn choice(_: &Theme, status: radio::Status) -> radio::Style {
     let hovered = matches!(status, radio::Status::Hovered { .. });
     radio::Style {
-        background: FIELD,
-        dot_color: INK,
+        background: FIELD.into(),
+        dot_color: ON_VIEW,
         border_width: 1.0,
-        border_color: if hovered { INK } else { INK_SOFT },
-        text_color: Some(INK),
+        border_color: if hovered { ON_VIEW } else { ON_VIEW_SOFT },
+        text_color: Some(ON_VIEW),
     }
 }
 
@@ -200,63 +273,79 @@ pub fn tick(_: &Theme, status: checkbox::Status) -> checkbox::Style {
         checkbox::Status::Hovered { is_checked } => (is_checked, true),
     };
     checkbox::Style {
-        background: if checked { INK.into() } else { FIELD },
-        icon_color: PAPER,
+        background: if checked { ON_VIEW } else { FIELD }.into(),
+        icon_color: NAVY,
         border: Border {
-            color: if checked || hovered { INK } else { INK_SOFT },
+            color: if checked || hovered { ON_VIEW } else { ON_VIEW_SOFT },
             width: 1.0,
             radius: 0.0.into(),
         },
-        text_color: Some(INK),
+        text_color: Some(ON_VIEW),
     }
 }
 
 /// A list that opens to pick one answer from.
 pub fn list(_: &Theme, _: pick_list::Status) -> pick_list::Style {
     pick_list::Style {
-        text_color: INK,
-        placeholder_color: INK_FAINT,
-        handle_color: INK_SOFT,
-        background: FIELD,
+        text_color: ON_VIEW,
+        placeholder_color: ON_VIEW_SOFT,
+        handle_color: ON_VIEW_SOFT,
+        background: FIELD.into(),
         border: Border::default(),
     }
 }
 
-/// The answers of an open list: on the paper's tone, the one under the pointer on the sheet's.
+/// The answers of an open list: on the field's tone, the one under the pointer on the view's.
 pub fn menu(_: &Theme) -> menu::Style {
     menu::Style {
-        background: FIELD,
+        background: FIELD.into(),
         border: Border::default(),
-        text_color: INK,
-        selected_text_color: INK,
-        selected_background: SHEET.into(),
+        text_color: ON_VIEW,
+        selected_text_color: ON_VIEW,
+        selected_background: NAVY.into(),
         shadow: Shadow::default(),
     }
 }
 
-/// Width a list gives up to its scroll bar: the bar itself and the gap beside it.
+/// Width a view gives up to its scroll bar: the bar itself and the gap beside it.
 pub const SCROLLBAR_ROOM: f32 = 3.0 + 9.0;
 
-/// A thin bar beside the list, not on top of it.
+/// A thin bar beside a view, not on top of it.
 pub fn scrollbar() -> scrollable::Direction {
     scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(3).scroller_width(3).spacing(9))
 }
 
-pub fn scroll(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
-    let mut style = scrollable::default(theme, status);
-    style.container = container::Style::default();
-    for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
-        rail.background = None;
-        rail.border = Border::default();
-        rail.scroller.background = INK_FAINT.scale_alpha(0.5).into();
-        rail.scroller.border = Border::default();
-    }
-    style
+/// A thin bar over the right edge of the wall, whose squares run from edge to edge.
+pub fn scrollbar_over() -> scrollable::Direction {
+    scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(3).scroller_width(3))
 }
+
+/// A scroll bar with no rail, in `colour`.
+pub fn scroll(colour: Color) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
+    move |theme, status| {
+        let mut style = scrollable::default(theme, status);
+        style.container = container::Style::default();
+        for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
+            rail.background = None;
+            rail.border = Border::default();
+            rail.scroller.background = colour.scale_alpha(0.5).into();
+            rail.scroller.border = Border::default();
+        }
+        style
+    }
+}
+
+/// How wide a letter of the proportional typeface is, about, as a part of its size.
+const LETTER: f32 = 0.54;
 
 /// How many characters of the proportional typeface fit in `width` at `size`, about.
 pub fn fits(width: f32, size: f32) -> usize {
-    (width / (size * 0.54)) as usize
+    (width / (size * LETTER)) as usize
+}
+
+/// How wide `letters` characters of the proportional typeface are at `size`, about.
+pub fn takes(letters: usize, size: f32) -> f32 {
+    letters as f32 * size * LETTER
 }
 
 /// How many characters of the mono typeface fit in `width` at the small size.
@@ -321,10 +410,11 @@ mod tests {
         assert_eq!(span(3 * 86_400), "3 d");
     }
 
-    /// Rule 4 of LOOK.md, for the colours as they are asked for. `measure-look.py` checks
-    /// them again as they are drawn.
+    /// The rule of LOOK.md that every text can be read, for the colours as they are asked
+    /// for. `measure-look.py` checks them again as they are drawn, which is a little weaker:
+    /// hence more is asked for here than the 4.5 to 1 of the rule.
     #[test]
-    fn every_ink_can_be_read_on_the_paper_it_is_used_on() {
+    fn every_ink_can_be_read_on_the_ground_it_is_used_on() {
         fn luminance(colour: Color) -> f32 {
             let linear = |c: f32| {
                 if c <= 0.03928 {
@@ -335,20 +425,34 @@ mod tests {
             };
             0.2126 * linear(colour.r) + 0.7152 * linear(colour.g) + 0.0722 * linear(colour.b)
         }
-        let contrast = |ink, paper| (luminance(paper) + 0.05) / (luminance(ink) + 0.05);
-        for (ink, paper) in [
-            (INK, PAPER),
-            (INK_SOFT, PAPER),
-            (INK_FAINT, PAPER),
-            (ACCENT, PAPER),
-            (INK, SHEET),
-            (INK_SOFT, SHEET),
-            (ACCENT, SHEET),
-        ] {
+        let contrast = |a, b| {
+            let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
+            a.max(b) / a.min(b)
+        };
+        let squares = [
+            Square::AtWork,
+            Square::Asks,
+            Square::Waits,
+            Square::Runs,
+            Square::Stopped,
+            Square::Ended,
+            Square::Open,
+        ];
+        let on_squares = squares.map(|square| (square.ink(), square.ground()));
+        let elsewhere = [
+            (PAPER, INK),
+            (YELLOW, INK),
+            (ON_VIEW, NAVY),
+            (ON_VIEW_SOFT, NAVY),
+            (YELLOW, NAVY),
+            (ON_VIEW, FIELD),
+            (ON_VIEW_SOFT, FIELD),
+        ];
+        for (ink, ground) in on_squares.into_iter().chain(elsewhere) {
             assert!(
-                contrast(ink, paper) >= 5.5,
-                "{ink:?} on {paper:?} is {}",
-                contrast(ink, paper)
+                contrast(ink, ground) >= 5.5,
+                "{ink:?} on {ground:?} is {}",
+                contrast(ink, ground)
             );
         }
     }
