@@ -73,6 +73,34 @@ pub fn cards() -> Result<Vec<Card>> {
     Ok(cards.collect())
 }
 
+/// What `nvidia-smi` is asked every two seconds while the window is open: it keeps running
+/// and prints a line per card each time, which costs far less than starting it each time.
+pub const EVERY_TWO_SECONDS: &[&str] = &[
+    "--query-gpu=index,memory.used,memory.total,utilization.gpu",
+    "--format=csv,noheader,nounits",
+    "--loop-ms=2000",
+];
+
+/// One card at one moment.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Now {
+    pub index: u32,
+    pub used_mib: u64,
+    pub total_mib: u64,
+    pub busy_percent: u8,
+}
+
+/// One line `EVERY_TWO_SECONDS` prints: "0, 3080, 11264, 35".
+pub fn now(line: &str) -> Option<Now> {
+    let mut fields = line.split(',').map(str::trim);
+    Some(Now {
+        index: fields.next()?.parse().ok()?,
+        used_mib: fields.next()?.parse().ok()?,
+        total_mib: fields.next()?.parse().ok()?,
+        busy_percent: fields.next()?.parse::<u8>().ok()?.min(100),
+    })
+}
+
 fn nvidia_smi(args: &[&str]) -> Result<String> {
     let out = Command::new("nvidia-smi")
         .args(args)
@@ -123,5 +151,20 @@ mod tests {
         assert_eq!((apps[0].pid, apps[0].mib, apps[0].computes_only), (5197, 1296, true));
         assert!(!apps[1].computes_only && !apps[2].computes_only);
         assert_eq!((apps[3].pid, apps[3].mib, apps[3].computes_only), (6892, 868, true));
+    }
+
+    #[test]
+    fn a_line_of_the_running_query_is_one_card_at_one_moment() {
+        assert_eq!(
+            now("1, 876, 11264, 7"),
+            Some(Now {
+                index: 1,
+                used_mib: 876,
+                total_mib: 11264,
+                busy_percent: 7
+            })
+        );
+        // What it prints when a card cannot be asked.
+        assert_eq!(now("0, [N/A], 11264, [N/A]"), None);
     }
 }

@@ -14,6 +14,7 @@
 mod app;
 mod end;
 mod form;
+mod graph;
 mod history;
 mod look;
 mod lookout;

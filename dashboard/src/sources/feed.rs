@@ -14,10 +14,14 @@ use std::{
 /// restarted, or is not installed.
 const RETRY: Duration = Duration::from_secs(60);
 
-/// Starts `program` and calls `changed` for every line it prints, and once whenever the
-/// program has just been started, because anything may have happened while it was away.
-/// Ends, and ends the program, as soon as `changed` returns false.
-pub fn follow(program: &'static str, args: &'static [&'static str], changed: impl Fn() -> bool + Send + 'static) {
+/// Starts `program` and calls `told` with every line it prints, and once with `None` whenever
+/// the program has just been started, because anything may have happened while it was away.
+/// Ends, and ends the program, as soon as `told` returns false.
+pub fn follow(
+    program: &'static str,
+    args: &'static [&'static str],
+    mut told: impl FnMut(Option<&str>) -> bool + Send + 'static,
+) {
     thread::spawn(move || {
         loop {
             if let Ok(mut child) = start(program, args) {
@@ -27,7 +31,7 @@ pub fn follow(program: &'static str, args: &'static [&'static str], changed: imp
                     .map(BufReader::new)
                     .into_iter()
                     .flat_map(BufRead::lines);
-                let wanted = changed() && lines.map_while(Result::ok).all(|_| changed());
+                let wanted = told(None) && lines.map_while(Result::ok).all(|line| told(Some(&line)));
                 let _ = child.kill();
                 let _ = child.wait();
                 if !wanted {
@@ -35,7 +39,7 @@ pub fn follow(program: &'static str, args: &'static [&'static str], changed: imp
                 }
             }
             thread::sleep(RETRY);
-            if !changed() {
+            if !told(None) {
                 return;
             }
         }

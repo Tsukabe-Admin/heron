@@ -211,6 +211,28 @@ fn parse_memory(meminfo: &str) -> Option<(u64, u64)> {
     Some((all.saturating_sub(available) >> 10, all >> 10))
 }
 
+/// Processor time spent working and in all since boot, in clock ticks, for all processors:
+/// `(working, all)`. How busy the processor was between two readings is the share of the
+/// time between them that it worked.
+pub fn processor() -> Option<(u64, u64)> {
+    parse_processor(&fs::read_to_string("/proc/stat").ok()?)
+}
+
+/// The first line of `/proc/stat`: "cpu  user nice system idle iowait irq softirq steal …".
+/// Waiting for a disk is not working. The fields after `steal` are already counted in `user`.
+fn parse_processor(stat: &str) -> Option<(u64, u64)> {
+    let line = stat.lines().next()?.strip_prefix("cpu ")?;
+    let ticks: Vec<u64> = line
+        .split_whitespace()
+        .take(8)
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let all: u64 = ticks.iter().sum();
+    let resting = ticks.get(3)? + ticks.get(4)?;
+    Some((all - resting, all))
+}
+
 /// When process `pid` started, in clock ticks since boot; `None` when there is no such process.
 pub fn started(pid: u32) -> Option<u64> {
     parse(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?).map(|proc| proc.started)
@@ -307,5 +329,12 @@ Cached:         11798736 kB
             look.ancestors(40).map(|proc| proc.pid).collect::<Vec<_>>(),
             [30, 20, 10]
         );
+    }
+
+    #[test]
+    fn the_processor_works_when_it_is_neither_idle_nor_waiting_for_a_disk() {
+        let stat = "cpu  100 10 50 800 40 0 0 0 7 0\ncpu0 50 5 25 400 20 0 0 0 0 0\n";
+        assert_eq!(parse_processor(stat), Some((160, 1000)));
+        assert_eq!(parse_processor("intr 5 6 7\n"), None);
     }
 }

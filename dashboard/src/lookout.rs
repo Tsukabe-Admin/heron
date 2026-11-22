@@ -7,7 +7,7 @@
 //! Ollama, and the numbers that move by themselves (how busy things are).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     sync::{
         Mutex,
@@ -24,7 +24,7 @@ use heron_core::{
 use iced::futures::channel::mpsc;
 
 use crate::{
-    model::{Meter, Sight, SourceState},
+    model::{Meter, Sight, SourceState, Trace},
     sight::{self, Facts, Load},
     sources::{
         docker, feed, gpu, ollama, omp,
@@ -47,9 +47,13 @@ const AGAIN: Duration = Duration::from_secs(3);
 /// How often Tern is asked whether an agent that was working still is, when its session
 /// is silent: a long command keeps an agent working without a word.
 const STILL: Duration = Duration::from_secs(20);
-/// How often the graphics cards are asked while nothing on them moves, and a source is
-/// tried again that did not answer.
+/// How often the graphics cards are asked who holds memory on them, and a source is tried
+/// again that did not answer.
 const NOW_AND_THEN: Duration = Duration::from_secs(60);
+/// How often how busy the processor and the cards are is sampled, and how many samples are
+/// kept: five minutes.
+const SAMPLE: Duration = Duration::from_secs(2);
+const HISTORY: usize = 150;
 /// How often a source is asked that tells of its changes itself, in case one was missed.
 const SELDOM: Duration = Duration::from_secs(300);
 
@@ -133,8 +137,16 @@ fn run(sender: &mpsc::UnboundedSender<Update>) {
     }
     for (source, program, args) in FEEDS {
         let poke = poke.clone();
-        feed::follow(program, args, move || poke.send(source).is_ok());
+        feed::follow(program, args, move |_| poke.send(source).is_ok());
     }
+    let (card_now, cards) = wake::channel();
+    feed::follow("nvidia-smi", gpu::EVERY_TWO_SECONDS, move |line| {
+        match line.map(gpu::now) {
+            Some(Some(card)) => card_now.send(card).is_ok(),
+            _ => true,
+        }
+    });
+    lookout.cards_feed = Some(cards);
     let mut log = audit::Tail::of_log(BACKLOG_BYTES).ok();
     let mut news: HashSet<Src> = ALL.into();
     let mut shown = None;
@@ -180,9 +192,21 @@ fn run(sender: &mpsc::UnboundedSender<Update>) {
 /// something is can only be told from two looks.
 pub fn once() -> anyhow::Result<Sight> {
     let mut lookout = Lookout::new()?;
+    // No feed runs for one look: the cards are asked once.
+    let cards = gpu::cards().unwrap_or_default();
+    for (index, card) in (0..).zip(&cards) {
+        let now = gpu::Now {
+            index,
+            used_mib: card.used_mib,
+            total_mib: card.total_mib,
+            busy_percent: card.busy_percent.min(100) as u8,
+        };
+        lookout.cards.insert(index, now);
+    }
     lookout.refresh(&mut ALL.into());
     thread::sleep(Duration::from_millis(500));
     lookout.meters_at = None;
+    lookout.sampled_at = None;
     lookout.refresh(&mut [Src::Processes, Src::Incus].into());
     Ok(lookout.sight())
 }
@@ -211,11 +235,16 @@ struct Lookout {
     cards_for: (Vec<u32>, Vec<String>),
     /// How much of the PC's memory is in use.
     memory: Option<Meter>,
-    /// How much of each graphics card's memory is in use.
-    cards: Vec<Meter>,
-    /// The cards' numbers were not the same the last two times they were asked: something
-    /// is loading or unloading, and they are asked again sooner.
-    cards_move: bool,
+    /// Each graphics card as it was told last, by its number.
+    cards: BTreeMap<u32, gpu::Now>,
+    /// Where the cards are told from, every two seconds while the window is open.
+    cards_feed: Option<wake::Receiver<gpu::Now>>,
+    /// When the last sample was taken, and the processor's time then.
+    sampled_at: Option<Instant>,
+    processor_then: Option<(u64, u64)>,
+    /// How busy the processor and each card were, one value per sample, oldest first.
+    processor_busy: VecDeque<u8>,
+    cards_busy: BTreeMap<u32, VecDeque<u8>>,
 }
 
 impl Lookout {
@@ -236,8 +265,12 @@ impl Lookout {
             kinds: gpu::Kinds::default(),
             cards_for: Default::default(),
             memory: None,
-            cards: Vec::new(),
-            cards_move: false,
+            cards: BTreeMap::new(),
+            cards_feed: None,
+            sampled_at: None,
+            processor_then: None,
+            processor_busy: VecDeque::new(),
+            cards_busy: BTreeMap::new(),
         })
     }
 
@@ -281,6 +314,11 @@ impl Lookout {
             self.read_meters();
             asked = true;
         }
+        if self.sampled_at.is_none_or(|at| at.elapsed() >= SAMPLE) {
+            self.sampled_at = Some(Instant::now());
+            self.sample();
+            asked = true;
+        }
         asked
     }
 
@@ -321,7 +359,6 @@ impl Lookout {
             Src::Docker if facts.containers.is_ok() => SELDOM,
             // A keeper that dies says nothing: the process table is looked at as often.
             Src::Workers => GLANCE,
-            Src::Cards if self.cards_move => GLANCE,
             _ => NOW_AND_THEN,
         }
     }
@@ -335,7 +372,6 @@ impl Lookout {
         match source {
             Src::Processes => {
                 self.facts.procs = self.scanner.look();
-                self.memory = procs::memory().map(|(used, all)| Meter::new("Memory (RAM)", used, all));
                 self.read_deeds();
                 // A model runtime that came or went changes what is on the cards.
                 let runtimes = sight::runtime_roots(&self.facts.procs, &[]);
@@ -389,16 +425,29 @@ impl Lookout {
                     self.asked.remove(&Src::Cards);
                 }
             }
-            Src::Cards => {
-                self.facts.gpu = self.kinds.apps().map_err(said);
-                let cards = gpu::cards().unwrap_or_default();
-                let meter = |(number, card): (usize, &gpu::Card)| {
-                    Meter::new(format!("Graphics card {number}"), card.used_mib, card.total_mib)
-                };
-                let cards: Vec<Meter> = cards.iter().enumerate().map(meter).collect();
-                self.cards_move = cards != self.cards;
-                self.cards = cards;
+            Src::Cards => self.facts.gpu = self.kinds.apps().map_err(said),
+        }
+    }
+
+    /// One sample: how busy the processor and the cards are now, and how much memory is in
+    /// use. The processor is told by its time since the sample before.
+    fn sample(&mut self) {
+        self.memory = procs::memory().map(|(used, all)| Meter::new("Memory (RAM)", used, all));
+        if let Some(feed) = &self.cards_feed {
+            for card in feed.try_iter() {
+                self.cards.insert(card.index, card);
             }
+        }
+        let now = procs::processor();
+        if let (Some((worked, all)), Some((worked_then, all_then))) = (now, self.processor_then)
+            && all > all_then
+        {
+            let busy = worked.saturating_sub(worked_then) * 100 / (all - all_then);
+            keep(&mut self.processor_busy, busy.min(100) as u8);
+        }
+        self.processor_then = now;
+        for card in self.cards.values() {
+            keep(self.cards_busy.entry(card.index).or_default(), card.busy_percent);
         }
     }
 
@@ -537,7 +586,33 @@ impl Lookout {
                 state("graphics cards", facts.gpu.as_ref().err()),
             ],
             budget: self.budget.clone(),
-            meters: self.memory.iter().chain(&self.cards).cloned().collect(),
+            meters: self
+                .memory
+                .iter()
+                .cloned()
+                .chain(
+                    self.cards
+                        .values()
+                        .map(|card| Meter::new(format!("Card {} memory", card.index), card.used_mib, card.total_mib)),
+                )
+                .collect(),
+            busy: std::iter::once(Trace {
+                name: "Processor".to_owned(),
+                percent: self.processor_busy.iter().copied().collect(),
+            })
+            .chain(self.cards_busy.iter().map(|(index, busy)| Trace {
+                name: format!("Card {index}"),
+                percent: busy.iter().copied().collect(),
+            }))
+            .collect(),
         }
     }
+}
+
+/// Adds `value` to `history`, and lets the oldest go once it holds five minutes.
+fn keep(history: &mut VecDeque<u8>, value: u8) {
+    if history.len() == HISTORY {
+        history.pop_front();
+    }
+    history.push_back(value);
 }

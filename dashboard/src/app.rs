@@ -19,11 +19,11 @@ use std::{
 
 use heron_core::config::{Budget, Config};
 use iced::{
-    Center, Color, Element, Fill, Padding, Size, Subscription, Task,
+    Center, Color, Element, Fill, Length, Padding, Size, Subscription, Task,
     futures::channel::{mpsc, oneshot},
     widget::{
-        Column, Row, button, column, container, image, responsive, row, scrollable, space, text::Wrapping, text_editor,
-        text_input,
+        Column, Row, button, canvas, column, container, image, responsive, row, scrollable, space, stack,
+        text::Wrapping, text_editor, text_input,
     },
 };
 use serde_json::{Map, Value, json};
@@ -31,10 +31,11 @@ use serde_json::{Map, Value, json};
 use crate::{
     end,
     form::{self, Answers, Form},
+    graph,
     history::{Action, History, Item as Happening, Verdict},
     look::{self, FIELD_PAD, Mode, ON_VIEW, ON_VIEW_SOFT, Press, Square, Tone, cut, fact, name, title, typed},
     lookout::{self, Update},
-    model::{Ask, Detail, Ending, Isolation, Item, Kind, Prompt, Sight},
+    model::{Ask, Detail, Ending, Isolation, Item, Kind, Meter, Prompt, Sight},
     sources::workers,
     view::{self, Seen, Want},
     worker::Order,
@@ -51,6 +52,9 @@ const PAD: f32 = 14.0;
 const INDENT: f32 = 18.0;
 /// How large the app's picture is at the top of the wall.
 const ICON: f32 = 32.0;
+/// How tall the waves of the panel at the top of the wall are, and how wide a dial is.
+const WAVES: f32 = 132.0;
+const DIAL: f32 = 88.0;
 const VIEW_WIDTH: f32 = 420.0;
 /// Paper around the view, and room around its words.
 const VIEW_GAP: f32 = 12.0;
@@ -161,6 +165,8 @@ pub struct App {
     screen: Option<image::Handle>,
     /// The app's own picture, at the top of the wall.
     icon: image::Handle,
+    /// The waves of the panel at the top of the wall, as last drawn.
+    waves: canvas::Cache,
     now: SystemTime,
     /// Every open question that is a form, read once, by its key; with the answer so far
     /// when the window can give one.
@@ -217,6 +223,7 @@ impl App {
             seen: HashMap::new(),
             screen: None,
             icon: image::Handle::from_bytes(include_bytes!("../assets/heron-icon-64.png").as_slice()),
+            waves: canvas::Cache::new(),
             now: SystemTime::now(),
             forms: HashMap::new(),
             writings: HashMap::new(),
@@ -245,6 +252,9 @@ impl App {
                 Task::none()
             }
             Message::Watch(Update::Sight(sight)) => {
+                if self.sight.as_ref().is_none_or(|seen| seen.busy != sight.busy) {
+                    self.waves.clear();
+                }
                 self.sight = Some(sight);
                 self.keep_questions();
                 if self.starting.as_deref().is_some_and(|id| self.find(id).is_some()) {
@@ -647,34 +657,71 @@ impl App {
         ]
         .spacing(BETWEEN)
         .align_y(Center);
-        let head = self.meters().into_iter().fold(column![top].spacing(14), Column::push);
+        let mut head = column![top].spacing(14);
+        if let Some(sight) = &self.sight {
+            head = head.push(self.panel(sight));
+        }
         container(head).padding([14.0, MARGIN]).into()
     }
 
-    /// How much of the PC's memory and of each graphics card's is in use, three to a row on
-    /// the columns of the wall. A row that is not full keeps the columns.
-    fn meters(&self) -> Vec<Element<'_, Message>> {
-        let meters = self.sight.as_ref().map_or(&[][..], |sight| &sight.meters);
-        let rows = meters.chunks(3).map(|three| {
-            let cells = three.iter().map(|meter| {
-                let share = meter.used_mib as f32 / meter.total_mib.max(1) as f32;
-                let in_use = format!("{} of {}", look::memory(meter.used_mib), look::memory(meter.total_mib));
-                column![
-                    row![
-                        fact(meter.name.as_str(), Tone::Soft),
-                        space().width(Fill),
-                        fact(in_use, Tone::Ink)
-                    ],
-                    look::meter(share),
-                ]
-                .spacing(4)
-                .width(Fill)
-                .into()
+    /// The panel under the top line: how busy the processor and each graphics card were over
+    /// the last five minutes, as waves, and how full the PC's memory and each card's are, as
+    /// dials. A wave and a dial of the same colour are of the same thing.
+    fn panel<'a>(&'a self, sight: &'a Sight) -> Element<'a, Message> {
+        let legend = sight
+            .busy
+            .iter()
+            .zip(look::TRACES.iter().cycle())
+            .map(|(trace, &colour)| {
+                let now = trace
+                    .percent
+                    .last()
+                    .map_or_else(|| "…".to_owned(), |busy| format!("{busy}%"));
+                row![look::chip(colour), fact(format!("{} {now}", trace.name), ON_VIEW)]
+                    .spacing(6)
+                    .align_y(Center)
+                    .into()
             });
-            let empty = (three.len()..3).map(|_| space().width(Fill).into());
-            Row::with_children(cells.chain(empty)).spacing(GUTTER).into()
-        });
-        rows.collect()
+        let head = row![
+            name("How busy, last 5 minutes", ON_VIEW),
+            space().width(Fill),
+            Row::with_children(legend).spacing(16).align_y(Center),
+        ]
+        .align_y(Center);
+        let ticks = ["5 min ago", "4 min", "3 min", "2 min", "1 min", "now"]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(at, words)| {
+                let gap = (at > 0).then(|| space().width(Fill).into());
+                gap.into_iter().chain([fact(words, ON_VIEW_SOFT).into()])
+            });
+        let waves = column![
+            canvas(graph::Waves {
+                traces: &sight.busy,
+                cache: &self.waves,
+            })
+            .width(Fill)
+            .height(WAVES),
+            Row::with_children(ticks),
+        ]
+        .spacing(4)
+        .width(Length::FillPortion(62));
+        let dials = sight
+            .meters
+            .iter()
+            .zip(look::TRACES.iter().cycle())
+            .map(|(meter, &colour)| dial(meter, colour));
+        let body = row![waves, Row::with_children(dials).width(Length::FillPortion(38))]
+            .spacing(24)
+            .align_y(Center);
+        let face = container(column![head, body].spacing(14))
+            .padding([16.0, 20.0])
+            .width(Fill)
+            .style(look::panel);
+        container(face)
+            .padding(Padding::ZERO.top(1))
+            .style(look::panel_rim)
+            .into()
     }
 
     /// What is going on, in one line: what could not be looked at, else how many agents there
@@ -1627,6 +1674,27 @@ fn heading<'a>(label: &'a str) -> Element<'a, Message> {
     .into()
 }
 
+/// How full a memory is: a ring filled in `colour`, the gigabytes in use in its middle, and
+/// its name under it.
+fn dial(meter: &Meter, colour: Color) -> Element<'_, Message> {
+    let share = meter.used_mib as f32 / meter.total_mib.max(1) as f32;
+    let ring = canvas(graph::Ring { share, colour }).width(DIAL).height(DIAL);
+    let middle = column![
+        name(format!("{:.1}", meter.used_mib as f64 / 1024.0), ON_VIEW),
+        fact(format!("of {}", look::memory(meter.total_mib)), ON_VIEW_SOFT),
+    ]
+    .align_x(Center);
+    let middle = container(middle)
+        .width(DIAL)
+        .height(DIAL)
+        .align_x(Center)
+        .align_y(Center);
+    column![stack![ring, middle], fact(meter.name.as_str(), ON_VIEW_SOFT)]
+        .align_x(Center)
+        .width(Fill)
+        .into()
+}
+
 /// A card on the wall. Its face is a button that opens the view of `opens`; its rim stands
 /// one pixel above the face.
 fn card<'a>(lines: Column<'a, Message>, of: Square, opens: String) -> Element<'a, Message> {
@@ -1782,18 +1850,25 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::model::{Source, Uses, Worker};
+    use crate::model::{Source, Trace, Uses, Worker};
 
-    /// The messages a click on the words `on` sends. One simulated window at a time: two
-    /// at once on the graphics card end the test program.
+    /// One simulated window at a time: two at once on the graphics card end the test program.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The messages a click on the words `on` sends.
     fn clicks(app: &App, on: &str) -> Vec<Message> {
-        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut window = iced_test::simulator(app.view());
         window
             .click(on)
             .unwrap_or_else(|error| panic!("nothing to click that says {on:?}: {error:?}"));
         window.into_messages().collect()
+    }
+
+    /// Whether the window shows the words `text` somewhere.
+    fn shows(app: &App, text: &str) -> bool {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        iced_test::simulator(app.view()).find(text).is_ok()
     }
 
     fn sandbox(name: &str) -> Item {
@@ -2041,5 +2116,37 @@ mod tests {
         assert!(dark.theme().extended_palette().is_dark);
         let to_light = clicks(&dark, "Light grey");
         assert!(matches!(&to_light[..], [Message::Look(Mode::LightGrey)]));
+    }
+
+    #[test]
+    fn the_panel_names_each_wave_with_its_newest_value_and_each_memory_under_its_dial() {
+        let mut app = App::new(None, Mode::LightGrey);
+        let trace = |name: &str, percent: &[u8]| Trace {
+            name: name.to_owned(),
+            percent: percent.to_vec(),
+        };
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            busy: vec![
+                trace("Processor", &[12, 31]),
+                trace("Card 0", &[90, 6]),
+                trace("Card 1", &[]),
+            ],
+            meters: vec![
+                Meter::new("Memory (RAM)", 11_878, 30_983),
+                Meter::new("Card 0 memory", 3_092, 11_264),
+            ],
+            ..Sight::default()
+        })));
+        for words in [
+            "Processor 31%",
+            "Card 0 6%",
+            "Card 1 …",
+            "11.6",
+            "of 30.3 GB",
+            "Card 0 memory",
+            "3.0",
+        ] {
+            assert!(shows(&app, words), "the panel does not show {words:?}");
+        }
     }
 }

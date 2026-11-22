@@ -14,7 +14,7 @@ use iced::{
     font::{Family, Weight},
     overlay::menu,
     widget::{
-        Row, button, checkbox, container, pick_list, radio, scrollable, space,
+        button, checkbox, container, pick_list, radio, scrollable, space,
         text::{self, LineHeight, Text, Wrapping},
         text_editor, text_input,
     },
@@ -35,10 +35,20 @@ pub const GREEN: Color = color!(0x23603f);
 pub const ON_VIEW: Color = PAPER;
 /// Facts and the names of parts in a view.
 pub const ON_VIEW_SOFT: Color = color!(0xb9c3dc);
-/// What a field in a view lies in: the navy a step darker, like a hollow.
-const WELL: Color = color!(0x1a2d58);
+/// What a field in a view lies in: the navy a step darker, like a hollow. Also the empty part
+/// of a dial.
+pub const WELL: Color = color!(0x1a2d58);
 /// A button in a view that is not the one thing to do next: the navy a step lighter.
 const GHOST: Color = color!(0x2e4783);
+
+/// The waves and dials of the panel at the top of the wall, in order: the processor and the
+/// PC's memory, then each graphics card. Inside the panel these colours name what is
+/// measured, and the panel names them in words beside them; on cards they keep their
+/// meaning of rule 2.
+pub const TRACES: [Color; 3] = [PINK, MINT, YELLOW];
+/// The faint lines across the waves at a quarter, a half and three quarters: navy a step
+/// towards paper.
+pub const GRID: Color = color!(0x364c7c);
 
 /// The colours of the wall and of what lies on it directly, in one mode.
 pub struct Palette {
@@ -50,7 +60,7 @@ pub struct Palette {
     pub soft: Color,
     /// A card of what is not running or ended by itself, and the button beside the main one.
     pub card: Color,
-    /// What a meter lies in.
+    /// What the switch between the modes lies in under the pointer.
     pub groove: Color,
     /// What shadows are made of, and how much stronger they are than in light grey.
     shade: Color,
@@ -434,33 +444,23 @@ fn dash<'a, Message: 'a>(tone: Tone, filled: bool) -> Element<'a, Message> {
         .into()
 }
 
-/// How full something is: a groove with ink in it for `share` of its length, from 0 to 1.
-/// It takes no colour, because colours say what a thing does: how full is said by length,
-/// and in numbers beside it.
-pub fn meter<'a, Message: 'a>(share: f32) -> Element<'a, Message> {
-    let filled = (share.clamp(0.0, 1.0) * 1000.0).round() as u16;
-    let part = |of: fn(&Palette) -> Color| {
-        move |theme: &Theme| container::Style {
-            background: Some(of(palette(theme)).into()),
+/// A small square of a wave's colour, beside its name.
+pub fn chip<'a, Message: 'a>(colour: Color) -> Element<'a, Message> {
+    container(space())
+        .width(Length::Fixed(10.0))
+        .height(Length::Fixed(10.0))
+        .style(move |_: &Theme| container::Style {
+            background: Some(colour.into()),
             border: border::rounded(3),
             snap: true,
             ..Default::default()
-        }
-    };
-    let mut bar = Row::new().height(Length::Fixed(6.0));
-    if filled > 0 {
-        let ink = container(space())
-            .width(Length::FillPortion(filled))
-            .height(Length::Fill);
-        bar = bar.push(ink.style(part(|palette| palette.ink)));
-    }
-    if filled < 1000 {
-        bar = bar.push(space().width(Length::FillPortion(1000 - filled)));
-    }
-    container(bar)
-        .width(Length::Fill)
-        .style(part(|palette| palette.groove))
+        })
         .into()
+}
+
+/// The bright line on top of a wave: its colour, lighter.
+pub fn lighter(colour: Color) -> Color {
+    mixed(colour, Color::WHITE, 0.25)
 }
 
 fn mixed(colour: Color, with: Color, share: f32) -> Color {
@@ -542,6 +542,20 @@ pub fn view(theme: &Theme) -> container::Style {
         background: Some(NAVY.into()),
         border: border::rounded(ROUND_VIEW),
         shadow: shade(palette(theme), 0.25, 2.0, 6.0),
+        ..Default::default()
+    }
+}
+
+/// The panel at the top of the wall: navy, like a view, and raised like a card.
+pub fn panel_rim(theme: &Theme) -> container::Style {
+    rim(NAVY, ROUND_CARD, shade(palette(theme), 0.13, 8.0, 28.0))
+}
+
+pub fn panel(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(NAVY.into()),
+        border: border::rounded(ROUND_CARD),
+        shadow: shade(palette(theme), 0.20, 1.5, 4.0),
         ..Default::default()
     }
 }

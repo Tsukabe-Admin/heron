@@ -16,6 +16,7 @@ iced = { version = "=0.14.0", default-features = false, features = [
     "crisp",       # snap shapes and text to whole pixels
     "thread-pool", # Iced's default runner for background work
     "image-without-codecs", # pictures: a virtual machine's screen
+    "canvas",      # the waves and dials at the top of the wall
 ] }
 # Incus hands a screen over as PNG; no other kind of picture is read.
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -13,8 +13,9 @@ in both.
 1. **A thing is a card, and a card stands off the wall.** It has round corners, two shadows
    under it (a wide soft one and a tight one) and a line of light along its top. Space
    separates cards; there are no frames and no lines between things.
-2. **A colour says one thing, everywhere.** The key at the foot of the wall says it in words,
-   always, so that nobody has to remember it.
+2. **A colour says one thing, everywhere on the wall.** The key at the foot of the wall says it
+   in words, always, so that nobody has to remember it. The one place where colours name
+   something else is the panel at the top (rule 13), which names its colours itself.
 
    | Colour | Says |
    | --- | --- |
@@ -48,17 +49,23 @@ in both.
 9. **What can be clicked answers the pointer.** A card or a button gets a little lighter and
    rises (its shadow grows) under the pointer, and gets darker and sinks while it is pressed.
    A card keeps its colour through this: the colour is what the thing is doing.
-10. **Nothing moves by itself.** The window is still until something on this PC changes or
-    the pointer comes. The one thing that moves is the text cursor in a field.
+10. **Nothing moves by itself, but for the panel.** The window is still until something on
+    this PC changes or the pointer comes. The waves of the panel move on by one step every
+    two seconds; the text cursor blinks in a field.
 11. **What does something is a button.** In a view one button is yellow and raised: the one
     thing to do next ("Answer", "Start"). The others lie flat in the view. Words that only
     lead to another view are yellow words. Whatever ends something asks first, in words, and
     waits for "Yes, end it".
 12. **A field is a hollow.** It lies a step darker than its view, with round corners and no
     frame; the text cursor says which field is being typed into.
-13. **A meter is a groove with ink in it.** How full something is (the PC's memory, a
-    graphics card's) is said by the length of the ink and in numbers beside it, never by a
-    colour: colours say what a thing does.
+13. **The panel at the top is the PC's own instruments**, in the manner of GlassWire: a navy
+    card like a view. On it, how busy the processor and each graphics card were over the
+    last five minutes, as waves that overlap: a smooth line that glows, over an area that
+    fades towards its foot; a dot on the newest value; faint lines at a quarter, a half and
+    three quarters. Beside them a dial for each memory: a ring three quarters round, filled
+    as far as the memory is in use, the gigabytes in its middle. A wave and a dial in the
+    same colour are of the same thing: pink the processor and the PC's memory, mint card 0,
+    yellow card 1. The legend above the waves names each colour with its newest value.
 14. **Corners are rounder the larger a thing is**: 16 for the view, 12 for a card, 8 for a
     button or a field. What lies inside another thing is never rounder than it.
 15. **Words are plain and in sentence case.** Times are "12 min" and "2 h", not timestamps.
@@ -76,8 +83,9 @@ in both.
 - A colour that is not in rule 2 or one of the tones named in `src/look.rs`, or one of them
   used for anything but what rule 2 says. No colour for decoration or for emphasis.
 - Words on red.
-- A coloured shadow or a glow; a shadow under something that cannot be clicked, other than
-  the view; a gradient; a frame around a card.
+- A coloured shadow; a glow but on a wave of the panel; a shadow under something that cannot
+  be clicked, other than the view and the panel; a gradient but in a wave's area; a frame
+  around a card.
 - The logo's lettering in the window.
 - Kanji or kana as decoration; sun, wave or blossom motifs; brush typefaces.
 - ASCII boxes, brackets as buttons, meters drawn with characters.
@@ -93,17 +101,22 @@ lettering; `logo-look-*.png`), which the user found flat and bare, and wanted wi
 logo's lettering. The values live in `src/look.rs`.
 
 - **Layout:** at the top of the wall the app's picture and name, one line that says what is
-  going on, and the two ways to something new; under them one meter for the PC's memory and
-  one for each graphics card's, on the wall's three columns. Then, when an agent asks
+  going on, and the two ways to something new; under them the panel, the waves taking about
+  three fifths of its width and the dials the rest. Then, when an agent asks
   something, a row with one card for each question. Then three columns, one for each way a
   thing can be kept apart from the rest of the PC; further right means further apart. At
   the foot, the key. The view of a clicked thing is a navy sheet at the right, standing
   higher than the cards; in a window narrower than 1150 pixels it takes the place of the wall.
 - **Colours:** those of rule 2 and rule 16, and the tones made from them: `#434b46` and
   `#b1b8b3`, the softer ink on the light grey and on the dark wall; `#b9c3dc`, the softer one
-  in a view; `#1a2d58`, what a field lies in; `#2e4783`, a button that lies flat in a view;
-  `#d3d6d1` and `#2f3532`, the groove of a meter; `#101512` and black, what shadows are made
-  of.
+  in a view and on the panel; `#1a2d58`, what a field lies in and the empty part of a dial;
+  `#2e4783`, a button that lies flat in a view; `#364c7c`, the faint lines across the waves;
+  `#d3d6d1` and `#2f3532`, where the switch lies under the pointer; `#101512` and black,
+  what shadows are made of.
+- **The panel's numbers:** sampled every two seconds, 150 samples (five minutes) kept. How
+  busy the processor is comes from `/proc/stat`; the cards from one `nvidia-smi` that keeps
+  running and prints a line per card every two seconds (about 0.1 % of a core); the PC's
+  memory in use is what `/proc/meminfo` says programs could not get.
 - **Sizes:** 12, 17 and 24 pixels. They are this far apart so that they can be told from
   one another, by eye and by `measure-look.py`.
 - **Typefaces:** Zen Kaku Gothic New (regular and medium), by a Japanese foundry, cut down
@@ -124,10 +137,10 @@ own: such a picture is measured with `--screen`. The pictures are taken of the r
 with init-native's `tools/shot.py`, in the light grey mode, and the dark ones as
 `*-dark.png`. The ones it last passed on are in `pictures/`.
 
-Three tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
-ink on every ground it is used on, in both modes, at rest, under the pointer and pressed; one
-in `src/app.rs` says which colour a thing gets for what it does; one that the switch puts
-the window in the other mode.
+Four tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
+ink on every ground it is used on, in both modes, at rest, under the pointer and pressed; in
+`src/app.rs`, one says which colour a thing gets for what it does, one that the switch puts
+the window in the other mode, and one that the panel names each wave and each dial.
 
 ## The logo
 

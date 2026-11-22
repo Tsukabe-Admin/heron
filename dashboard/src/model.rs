@@ -226,6 +226,14 @@ impl Meter {
     }
 }
 
+/// How busy something was, once every two seconds, oldest first, in percent: the processor,
+/// or one graphics card.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct Trace {
+    pub name: String,
+    pub percent: Vec<u8>,
+}
+
 /// Everything the watcher sees at one moment.
 #[derive(Serialize, Clone, PartialEq, Default, Debug)]
 pub struct Sight {
@@ -235,6 +243,8 @@ pub struct Sight {
     pub budget: Usage,
     /// The PC's memory, then that of each graphics card.
     pub meters: Vec<Meter>,
+    /// How busy the processor was over the last five minutes, then each graphics card.
+    pub busy: Vec<Trace>,
 }
 
 /// A name without the icon characters that terminals put in titles: they belong to icon
