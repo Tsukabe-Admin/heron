@@ -64,3 +64,17 @@ Picked by the user from three studies on 2026-11-21 (`pictures/studies/`). The v
 to 4: papers, empty area, strengths of ink, accents, the weakest contrast and the number of
 text sizes. It fails when one is broken. The pictures are taken of the real window with
 init-native's `tools/shot.py`. The ones it last passed on are in `pictures/`.
+
+## The logo is not the window
+
+The app icon and the name beside it (`assets/logo/`) follow a brief of their own: Japanese
+graphic design of the 1980s and 90s, few shapes and a lot of colour. The heron stands on nine
+flat colour squares, after Ikko Tanaka's 1981 poster "Nihon Buyo", and changes ink with the
+square it is on. Three of its colours are the window's own: the paper (the middle square), the
+ink (the bird) and the pine green (a square). The rules above are for the window and do not
+bind the logo; the logo's other colours never come into the window.
+
+The files are plain shapes only (no clipping, masks or filters), so GTK's and Qt's SVG code
+draw the same picture. `heron-icon.svg` is the app icon, `heron-mark.svg` the bird alone in
+the colour of the text around it, `heron-logo-light.svg` and `heron-logo-dark.svg` the icon
+with the name for light and dark pages.

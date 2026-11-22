@@ -17,7 +17,7 @@ systemctl --user enable --now heron-reap.timer
 
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 mkdir -p "$data/applications" "$data/icons/hicolor/scalable/apps"
-cp dashboard/assets/heron.svg "$data/icons/hicolor/scalable/apps/"
+cp assets/logo/heron-icon.svg "$data/icons/hicolor/scalable/apps/heron.svg"
 sed "s|@BIN@|$HOME/.cargo/bin/heron|" dashboard/assets/heron.desktop > "$data/applications/heron.desktop"
 
 echo "Installed ~/.cargo/bin/heron-server; expired sandboxes are checked every minute."
