@@ -74,6 +74,13 @@ square it is on. Three of its colours are the window's own: the paper (the middl
 ink (the bird) and the pine green (a square). The rules above are for the window and do not
 bind the logo; the logo's other colours never come into the window.
 
+The name HERON is drawn, not set in a typeface. It follows the title lettering of the anime
+Plastic Memories: wide capitals with one heavy stroke, corners cut at an angle, pieces set
+apart by small gaps like a stencil, and two short dashes that stand in for a stroke (the
+middle of the E, the top left of the R). The dashes are a pale olive `#b3b876` and a pale
+yellow `#f0dd8a` on dark pages, and a shade deeper (`#8c9150`, `#d4b23c`) on light pages, where
+the pale yellow cannot be seen against white.
+
 The files are plain shapes only (no clipping, masks or filters), so GTK's and Qt's SVG code
 draw the same picture. `heron-icon.svg` is the app icon, `heron-mark.svg` the bird alone in
 the colour of the text around it, `heron-logo-light.svg` and `heron-logo-dark.svg` the icon

@@ -1,5 +1,7 @@
-<!-- Heron logo: a heron, a wading bird that stands still and watches, on nine colour squares. -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 270 100">
+<!-- Heron logo: a heron, a wading bird that stands still and watches, on nine colour squares.
+     The name is drawn, not set in a typeface: wide capitals with cut corners, small gaps
+     and two dashes, after the title lettering of the anime Plastic Memories. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 347 100">
 <g transform="scale(0.1953125)">
 <path fill="#223a70" d="M10,174.5V133a123,123 0 0 1 123,-123H174.5V174.5Z"/>
 <rect fill="#e2452b" x="174" y="10" width="164.5" height="164.5"/>
@@ -23,5 +25,15 @@
 </g>
 <path d="M198.6,293.5L198.6,419M218.4,286.9L232.4,324.9L215.1,341.4" fill="none" stroke="#1f2421" stroke-width="7.8" stroke-linejoin="round"/>
 </g>
-<path transform="translate(114 29) scale(1.42)" d="M0,0.6V29.6M0,18.6C0,13.4 2.8,10.6 7,10.6C11.2,10.6 14,13.4 14,18.6V29.6M21.8,19.6H38.4C38.4,14.2 35,10.4 30.2,10.4C25.2,10.4 21.8,14.6 21.8,20.1C21.8,25.6 25.2,29.8 30.4,29.8C33.4,29.8 35.8,28.6 37.2,26.5M46.2,10.6V29.6M46.2,18.6C46.2,13.6 49,10.6 53.4,10.6C54.4,10.6 55.2,10.75 56,11.05M79.6,20.1C79.6,14.4 76,10.4 71.2,10.4C66.2,10.4 62.8,14.6 62.8,20.1C62.8,25.6 66.2,29.8 71.2,29.8C76,29.8 79.6,25.8 79.6,20.1ZM87.6,10.6V29.6M87.6,18.6C87.6,13.4 90.4,10.6 94.6,10.6C98.8,10.6 101.6,13.4 101.6,18.6V29.6" fill="none" stroke="#1f2421" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+<g transform="translate(118 30) scale(0.4)">
+<g fill="none" stroke="#1f2421" stroke-width="20">
+<path d="M10,0V100M86,0V100M28,50H68"/>
+<path d="M200,10H138L124,24V76L138,90H200"/>
+<path d="M228,27V100M270,10H290L304,24V40L292,52H246"/>
+<path d="M358,10H410L424,24V76L410,90H358L344,76V24Z"/>
+</g>
+<path fill="#1f2421" d="M262,62H288L316,100H290ZM452,0H478L532,73V0H552V100H526L472,27V100H452Z"/>
+<path fill="none" stroke="#8c9150" stroke-width="13" d="M150,50H206"/>
+<path fill="none" stroke="#d4b23c" stroke-width="13" d="M210,10H260"/>
+</g>
 </svg>
