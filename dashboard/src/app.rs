@@ -612,27 +612,51 @@ impl App {
 
     // ---- the wall --------------------------------------------------------------------------
 
-    /// The top of the wall: the app, what is going on in one line, and the two ways to
-    /// something new.
+    /// The top of the wall: the app, what is going on in one line, the two ways to something
+    /// new, and under them how much of the PC's memory is in use.
     fn head(&self, width: f32) -> Element<'_, Message> {
         let buttons = look::takes(NEW_TASK.len() + LOG.len(), look::SMALL) + 4.0 * BUTTON_PAD;
         let room = width - 2.0 * MARGIN - ICON - buttons - 3.0 * BETWEEN;
-        container(
-            row![
-                image(self.icon.clone()).width(ICON).height(ICON),
-                column![
-                    name("Heron", INK),
-                    container(fact(cut(&self.summary(), look::fits(room, look::SMALL)), INK_SOFT)).clip(true),
-                ]
-                .width(Fill),
-                press(NEW_TASK, Press::Main, Message::Open(Open::NewTask)),
-                press(LOG, Press::Second, Message::Open(Open::Log)),
+        let top = row![
+            image(self.icon.clone()).width(ICON).height(ICON),
+            column![
+                name("Heron", INK),
+                container(fact(cut(&self.summary(), look::fits(room, look::SMALL)), INK_SOFT)).clip(true),
             ]
-            .spacing(BETWEEN)
-            .align_y(Center),
-        )
-        .padding([14.0, MARGIN])
-        .into()
+            .width(Fill),
+            press(NEW_TASK, Press::Main, Message::Open(Open::NewTask)),
+            press(LOG, Press::Second, Message::Open(Open::Log)),
+        ]
+        .spacing(BETWEEN)
+        .align_y(Center);
+        let head = self.meters().into_iter().fold(column![top].spacing(14), Column::push);
+        container(head).padding([14.0, MARGIN]).into()
+    }
+
+    /// How much of the PC's memory and of each graphics card's is in use, three to a row on
+    /// the columns of the wall. A row that is not full keeps the columns.
+    fn meters(&self) -> Vec<Element<'_, Message>> {
+        let meters = self.sight.as_ref().map_or(&[][..], |sight| &sight.meters);
+        let rows = meters.chunks(3).map(|three| {
+            let cells = three.iter().map(|meter| {
+                let share = meter.used_mib as f32 / meter.total_mib.max(1) as f32;
+                let in_use = format!("{} of {}", look::memory(meter.used_mib), look::memory(meter.total_mib));
+                column![
+                    row![
+                        fact(meter.name.as_str(), INK_SOFT),
+                        space().width(Fill),
+                        fact(in_use, INK)
+                    ],
+                    look::meter(share),
+                ]
+                .spacing(4)
+                .width(Fill)
+                .into()
+            });
+            let empty = (three.len()..3).map(|_| space().width(Fill).into());
+            Row::with_children(cells.chain(empty)).spacing(GUTTER).into()
+        });
+        rows.collect()
     }
 
     /// What is going on, in one line: what could not be looked at, else how many agents there

@@ -54,9 +54,12 @@ Everything that can be clicked stands off the paper a little, like a card on a t
     waits for "Yes, end it".
 12. **A field is a hollow.** It lies a step darker than its view, with round corners and no
     frame; the text cursor says which field is being typed into.
-13. **Corners are rounder the larger a thing is**: 16 for the view, 12 for a card, 8 for a
+13. **A meter is a groove with ink in it.** How full something is (the PC's memory, a
+    graphics card's) is said by the length of the ink and in numbers beside it, never by a
+    colour: colours say what a thing does.
+14. **Corners are rounder the larger a thing is**: 16 for the view, 12 for a card, 8 for a
     button or a field. What lies inside another thing is never rounder than it.
-14. **Words are plain and in sentence case.** Times are "12 min" and "2 h", not timestamps.
+15. **Words are plain and in sentence case.** Times are "12 min" and "2 h", not timestamps.
 
 ## Not allowed
 
@@ -80,14 +83,16 @@ lettering; `logo-look-*.png`), which the user found flat and bare, and wanted wi
 logo's lettering. The values live in `src/look.rs`.
 
 - **Layout:** at the top of the wall the app's picture and name, one line that says what is
-  going on, and the two ways to something new. Then, when an agent asks something, a row
-  with one card for each question. Then three columns, one for each way a thing can be kept
-  apart from the rest of the PC; further right means further apart. At the foot, the key.
-  The view of a clicked thing is a navy sheet at the right, standing higher than the cards;
-  in a window narrower than 1150 pixels it takes the place of the wall.
+  going on, and the two ways to something new; under them one meter for the PC's memory and
+  one for each graphics card's, on the wall's three columns. Then, when an agent asks
+  something, a row with one card for each question. Then three columns, one for each way a
+  thing can be kept apart from the rest of the PC; further right means further apart. At
+  the foot, the key. The view of a clicked thing is a navy sheet at the right, standing
+  higher than the cards; in a window narrower than 1150 pixels it takes the place of the wall.
 - **Colours:** those of rule 2, and the tones made from them: `#434b46`, the softer ink on the
   wall; `#b9c3dc`, the softer one in a view; `#1a2d58`, what a field lies in; `#2e4783`, a
-  button that lies flat in a view; `#101512`, what shadows are made of.
+  button that lies flat in a view; `#d9dcd6`, the groove of a meter; `#101512`, what shadows
+  are made of.
 - **Sizes:** 12, 17 and 24 pixels. They are this far apart so that they can be told from
   one another, by eye and by `measure-look.py`.
 - **Typefaces:** Zen Kaku Gothic New (regular and medium), by a Japanese foundry, cut down

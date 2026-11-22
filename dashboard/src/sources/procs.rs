@@ -192,6 +192,25 @@ fn sysconf(name: libc::c_int) -> u64 {
     u64::try_from(value).ok().filter(|value| *value > 0).unwrap_or(1)
 }
 
+/// How much memory this PC has and how much of it is in use, in MiB: `(in use, all)`. In
+/// use is what a program could not get if it asked now. What the system holds only to be
+/// faster (files it has read before) is not in use: it gives that up when asked.
+pub fn memory() -> Option<(u64, u64)> {
+    parse_memory(&fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+/// Lines of "MemTotal:       31727008 kB".
+fn parse_memory(meminfo: &str) -> Option<(u64, u64)> {
+    let kib = |name: &str| {
+        let rest = meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))?;
+        rest.split_whitespace().next()?.parse::<u64>().ok()
+    };
+    let (all, available) = (kib("MemTotal")?, kib("MemAvailable")?);
+    Some((all.saturating_sub(available) >> 10, all >> 10))
+}
+
 /// When process `pid` started, in clock ticks since boot; `None` when there is no such process.
 pub fn started(pid: u32) -> Option<u64> {
     parse(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?).map(|proc| proc.started)
@@ -256,6 +275,20 @@ mod tests {
         );
         assert!(proc.has_terminal);
         assert_eq!((proc.cpu_total, proc.started, proc.memory_kib), (280, 5025000, 23000));
+    }
+
+    #[test]
+    fn memory_in_use_is_what_no_program_could_get() {
+        let meminfo = "\
+MemTotal:       31727008 kB
+MemFree:         5143612 kB
+MemAvailable:   20356992 kB
+Buffers:             172 kB
+Cached:         11798736 kB
+";
+        // The 11 GB of cached files are not in use: programs get them when they ask.
+        assert_eq!(parse_memory(meminfo), Some((11103, 30983)));
+        assert_eq!(parse_memory("MemTotal:       31727008 kB\n"), None);
     }
 
     #[test]

@@ -203,6 +203,29 @@ pub struct SourceState {
     pub missing: Option<String>,
 }
 
+/// How much of something this PC has only so much of is in use: its memory, or the memory
+/// of one graphics card.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct Meter {
+    pub name: String,
+    pub used_mib: u64,
+    pub total_mib: u64,
+}
+
+impl Meter {
+    /// `used_mib` is kept in the steps the window shows it in (a tenth of a gigabyte, or ten
+    /// megabytes under one gigabyte), so that a wobble below that is no news and redraws
+    /// nothing.
+    pub fn new(name: impl Into<String>, used_mib: u64, total_mib: u64) -> Self {
+        let step = if used_mib < 1000 { 10 } else { 100 };
+        Self {
+            name: name.into(),
+            used_mib: (used_mib + step / 2) / step * step,
+            total_mib,
+        }
+    }
+}
+
 /// Everything the watcher sees at one moment.
 #[derive(Serialize, Clone, PartialEq, Default, Debug)]
 pub struct Sight {
@@ -210,6 +233,8 @@ pub struct Sight {
     pub sources: Vec<SourceState>,
     /// How much of the sandboxes' shared budget is in use.
     pub budget: Usage,
+    /// The PC's memory, then that of each graphics card.
+    pub meters: Vec<Meter>,
 }
 
 /// A name without the icon characters that terminals put in titles: they belong to icon

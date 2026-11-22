@@ -24,9 +24,13 @@ use heron_core::{
 use iced::futures::channel::mpsc;
 
 use crate::{
-    model::{Sight, SourceState},
+    model::{Meter, Sight, SourceState},
     sight::{self, Facts, Load},
-    sources::{docker, feed, gpu, ollama, omp, procs::Scanner, tern, workers},
+    sources::{
+        docker, feed, gpu, ollama, omp,
+        procs::{self, Scanner},
+        tern, workers,
+    },
 };
 
 /// How long the lookout sleeps when no feed has news. The action log is checked this often,
@@ -43,7 +47,8 @@ const AGAIN: Duration = Duration::from_secs(3);
 /// How often Tern is asked whether an agent that was working still is, when its session
 /// is silent: a long command keeps an agent working without a word.
 const STILL: Duration = Duration::from_secs(20);
-/// How often the graphics cards are asked, and a source is tried again that did not answer.
+/// How often the graphics cards are asked while nothing on them moves, and a source is
+/// tried again that did not answer.
 const NOW_AND_THEN: Duration = Duration::from_secs(60);
 /// How often a source is asked that tells of its changes itself, in case one was missed.
 const SELDOM: Duration = Duration::from_secs(300);
@@ -204,6 +209,13 @@ struct Lookout {
     kinds: gpu::Kinds,
     /// What the graphics cards were last asked about: the model runtimes and their models.
     cards_for: (Vec<u32>, Vec<String>),
+    /// How much of the PC's memory is in use.
+    memory: Option<Meter>,
+    /// How much of each graphics card's memory is in use.
+    cards: Vec<Meter>,
+    /// The cards' numbers were not the same the last two times they were asked: something
+    /// is loading or unloading, and they are asked again sooner.
+    cards_move: bool,
 }
 
 impl Lookout {
@@ -223,6 +235,9 @@ impl Lookout {
             questions_at: HashMap::new(),
             kinds: gpu::Kinds::default(),
             cards_for: Default::default(),
+            memory: None,
+            cards: Vec::new(),
+            cards_move: false,
         })
     }
 
@@ -306,6 +321,7 @@ impl Lookout {
             Src::Docker if facts.containers.is_ok() => SELDOM,
             // A keeper that dies says nothing: the process table is looked at as often.
             Src::Workers => GLANCE,
+            Src::Cards if self.cards_move => GLANCE,
             _ => NOW_AND_THEN,
         }
     }
@@ -319,6 +335,7 @@ impl Lookout {
         match source {
             Src::Processes => {
                 self.facts.procs = self.scanner.look();
+                self.memory = procs::memory().map(|(used, all)| Meter::new("Memory (RAM)", used, all));
                 self.read_deeds();
                 // A model runtime that came or went changes what is on the cards.
                 let runtimes = sight::runtime_roots(&self.facts.procs, &[]);
@@ -372,7 +389,16 @@ impl Lookout {
                     self.asked.remove(&Src::Cards);
                 }
             }
-            Src::Cards => self.facts.gpu = self.kinds.apps().map_err(said),
+            Src::Cards => {
+                self.facts.gpu = self.kinds.apps().map_err(said);
+                let cards = gpu::cards().unwrap_or_default();
+                let meter = |(number, card): (usize, &gpu::Card)| {
+                    Meter::new(format!("Graphics card {number}"), card.used_mib, card.total_mib)
+                };
+                let cards: Vec<Meter> = cards.iter().enumerate().map(meter).collect();
+                self.cards_move = cards != self.cards;
+                self.cards = cards;
+            }
         }
     }
 
@@ -511,6 +537,7 @@ impl Lookout {
                 state("graphics cards", facts.gpu.as_ref().err()),
             ],
             budget: self.budget.clone(),
+            meters: self.memory.iter().chain(&self.cards).cloned().collect(),
         }
     }
 }

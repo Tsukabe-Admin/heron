@@ -7,7 +7,7 @@ use iced::{
     font::{Family, Weight},
     overlay::menu,
     widget::{
-        button, checkbox, container, pick_list, radio, scrollable, space,
+        Row, button, checkbox, container, pick_list, radio, scrollable, space,
         text::{self, LineHeight, Text, Wrapping},
         text_editor, text_input,
     },
@@ -39,6 +39,8 @@ const WELL: Color = color!(0x1a2d58);
 const GHOST: Color = color!(0x2e4783);
 /// What shadows are made of: the ink, darker still.
 const SHADE: Color = color!(0x101512);
+/// What a meter lies in: the paper a step darker, like a groove.
+const GROOVE: Color = color!(0xd9dcd6);
 
 /// The three sizes, far enough apart to be told from one another at a glance.
 pub const SMALL: f32 = 12.0;
@@ -219,6 +221,32 @@ fn dash<'a, Message: 'a>(ink: Color, filled: bool) -> Element<'a, Message> {
             ..Default::default()
         })
         .into()
+}
+
+/// How full something is: a groove with ink in it for `share` of its length, from 0 to 1.
+/// It takes no colour, because colours say what a thing does: how full is said by length,
+/// and in numbers beside it.
+pub fn meter<'a, Message: 'a>(share: f32) -> Element<'a, Message> {
+    let filled = (share.clamp(0.0, 1.0) * 1000.0).round() as u16;
+    let part = |colour: Color| {
+        move |_: &Theme| container::Style {
+            background: Some(colour.into()),
+            border: border::rounded(3),
+            snap: true,
+            ..Default::default()
+        }
+    };
+    let mut bar = Row::new().height(Length::Fixed(6.0));
+    if filled > 0 {
+        let ink = container(space())
+            .width(Length::FillPortion(filled))
+            .height(Length::Fill);
+        bar = bar.push(ink.style(part(INK)));
+    }
+    if filled < 1000 {
+        bar = bar.push(space().width(Length::FillPortion(1000 - filled)));
+    }
+    container(bar).width(Length::Fill).style(part(GROOVE)).into()
 }
 
 fn mixed(colour: Color, with: Color, share: f32) -> Color {
