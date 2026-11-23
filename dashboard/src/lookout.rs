@@ -24,7 +24,7 @@ use heron_core::{
 use iced::futures::channel::mpsc;
 
 use crate::{
-    model::{Meter, Sight, SourceState, Trace},
+    model::{Gauge, Meter, Sight, SourceState, Trace},
     sight::{self, Facts, Load},
     sources::{
         docker, feed, gpu, ollama, omp,
@@ -200,6 +200,7 @@ pub fn once() -> anyhow::Result<Sight> {
             used_mib: card.used_mib,
             total_mib: card.total_mib,
             busy_percent: card.busy_percent.min(100) as u8,
+            model: card.name.clone(),
         };
         lookout.cards.insert(index, now);
     }
@@ -432,7 +433,7 @@ impl Lookout {
     /// One sample: how busy the processor and the cards are now, and how much memory is in
     /// use. The processor is told by its time since the sample before.
     fn sample(&mut self) {
-        self.memory = procs::memory().map(|(used, all)| Meter::new("RAM", used, all));
+        self.memory = procs::memory().map(|(used, all)| Meter::new(Gauge::Ram, "RAM", used, all));
         if let Some(feed) = &self.cards_feed {
             for card in feed.try_iter() {
                 self.cards.insert(card.index, card);
@@ -593,16 +594,23 @@ impl Lookout {
                 .chain(
                     self.cards
                         .values()
-                        .map(|card| Meter::new(format!("Card {}", card.index), card.used_mib, card.total_mib)),
+                        .map(|card| Meter::new(Gauge::Card(card.index), &card.model, card.used_mib, card.total_mib)),
                 )
                 .collect(),
             busy: std::iter::once(Trace {
                 name: "Processor".to_owned(),
+                card: None,
                 percent: self.processor_busy.iter().copied().collect(),
             })
-            .chain(self.cards_busy.iter().map(|(index, busy)| Trace {
-                name: format!("Card {index}"),
-                percent: busy.iter().copied().collect(),
+            .chain(self.cards_busy.iter().map(|(index, busy)| {
+                Trace {
+                    name: self
+                        .cards
+                        .get(index)
+                        .map_or_else(String::new, |card| card.model.clone()),
+                    card: Some(*index),
+                    percent: busy.iter().copied().collect(),
+                }
             }))
             .collect(),
         }

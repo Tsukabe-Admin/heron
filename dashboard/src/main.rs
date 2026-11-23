@@ -18,6 +18,7 @@ mod folds;
 mod form;
 mod graph;
 mod history;
+mod holding;
 mod look;
 mod lookout;
 mod model;

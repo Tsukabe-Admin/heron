@@ -18,8 +18,8 @@ use iced::futures::channel::mpsc;
 
 use crate::{
     change,
-    model::{Detail, Isolation, Item},
-    sources::{gpu, omp},
+    model::{Detail, Gauge, Holder, Isolation, Item},
+    sources::{gpu, holders, omp},
 };
 
 const INCUS_SOCKET: &str = "/var/lib/incus/unix.socket";
@@ -54,6 +54,8 @@ pub enum Want {
     Deeds {
         session_file: String,
     },
+    /// What holds the memory a dial shows: the programs in RAM, the processes on a card.
+    Holders(Gauge),
 }
 
 #[derive(Clone, PartialEq, Debug, serde::Serialize)]
@@ -66,6 +68,7 @@ pub enum Seen {
     Cards(Vec<gpu::Card>),
     Deeds(Vec<omp::Deed>),
     Limits(change::DockerLimits),
+    Holders(Vec<Holder>),
     /// Why there is nothing to show.
     Nothing(String),
 }
@@ -115,7 +118,7 @@ impl Want {
     fn period(&self) -> Duration {
         match self {
             Self::Screen { .. } | Self::Deeds { .. } => Duration::from_secs(1),
-            Self::Console { .. } | Self::DockerLog { .. } | Self::Cards => Duration::from_secs(2),
+            Self::Console { .. } | Self::DockerLog { .. } | Self::Cards | Self::Holders(_) => Duration::from_secs(2),
             // It changes only when it is changed, from here or by hand.
             Self::DockerLimits { .. } => Duration::from_secs(5),
         }
@@ -135,6 +138,8 @@ impl Want {
             Self::DockerLimits { name } => change::docker_limits(name).map(Seen::Limits),
             Self::Cards => gpu::cards().map(Seen::Cards),
             Self::Deeds { session_file } => Ok(Seen::Deeds(omp::latest(session_file, DEEDS))),
+            Self::Holders(Gauge::Ram) => holders::ram().map(Seen::Holders),
+            Self::Holders(Gauge::Card(index)) => holders::card(*index).map(Seen::Holders),
         };
         seen.unwrap_or_else(|error| Seen::Nothing(format!("{error:#}")))
     }

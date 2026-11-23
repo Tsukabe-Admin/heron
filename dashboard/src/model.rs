@@ -217,35 +217,102 @@ pub struct SourceState {
     pub missing: Option<String>,
 }
 
+/// Which memory a dial shows: the PC's own, or that of the graphics card with this index.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Gauge {
+    Ram,
+    Card(u32),
+}
+
 /// How much of something this PC has only so much of is in use: its memory, or the memory
 /// of one graphics card.
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct Meter {
+    pub gauge: Gauge,
+    /// "RAM", or the card's model: "RTX 2080 Ti".
     pub name: String,
     pub used_mib: u64,
     pub total_mib: u64,
 }
 
 impl Meter {
-    /// `used_mib` is kept in the steps the window shows it in (a tenth of a gigabyte, or ten
-    /// megabytes under one gigabyte), so that a wobble below that is no news and redraws
-    /// nothing.
-    pub fn new(name: impl Into<String>, used_mib: u64, total_mib: u64) -> Self {
-        let step = if used_mib < 1000 { 10 } else { 100 };
+    pub fn new(gauge: Gauge, name: impl Into<String>, used_mib: u64, total_mib: u64) -> Self {
         Self {
+            gauge,
             name: name.into(),
-            used_mib: (used_mib + step / 2) / step * step,
+            used_mib: shown(used_mib),
             total_mib,
         }
     }
+
+    /// Which one it is, under its name: "this PC", or "card 0".
+    pub fn which(&self) -> String {
+        match self.gauge {
+            Gauge::Ram => "this PC".to_owned(),
+            Gauge::Card(index) => format!("card {index}"),
+        }
+    }
+
+    /// Its name and which one it is, in one line: "RAM", or "RTX 2080 Ti (card 0)".
+    pub fn full_name(&self) -> String {
+        match self.gauge {
+            Gauge::Ram => self.name.clone(),
+            Gauge::Card(_) => format!("{} ({})", self.name, self.which()),
+        }
+    }
+}
+
+/// MiB kept in the steps the window shows memory in (a tenth of a gigabyte, ten megabytes
+/// under one gigabyte, one under a hundred), so that a wobble below that is no news and
+/// redraws nothing.
+pub fn shown(mib: u64) -> u64 {
+    let step = match mib {
+        0..100 => 1,
+        100..1000 => 10,
+        _ => 100,
+    };
+    (mib + step / 2) / step * step
 }
 
 /// How busy something was, once every two seconds, oldest first, in percent: the processor,
 /// or one graphics card.
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct Trace {
+    /// "Processor", or the card's model.
     pub name: String,
+    /// The card's index, for a graphics card.
+    pub card: Option<u32>,
     pub percent: Vec<u8>,
+}
+
+impl Trace {
+    /// What its legend says: "RTX 2080 Ti (card 0)", or where there is no room for that,
+    /// "Card 0".
+    pub fn label(&self, roomy: bool) -> String {
+        match self.card {
+            Some(index) if roomy => format!("{} (card {index})", self.name),
+            Some(index) => format!("Card {index}"),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// A program that holds memory: in the PC's RAM, or on a graphics card.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct Holder {
+    /// The kernel's short name for it (`zen`, `llama-server`); for a program of several
+    /// processes, that of the first one.
+    pub name: String,
+    /// Its first process.
+    pub pid: u32,
+    /// How many processes it is.
+    pub processes: u32,
+    /// How it uses a graphics card: "computes", "draws" or "computes and draws".
+    pub how: Option<&'static str>,
+    /// How its first process was started, or the program's file when that cannot be read.
+    pub command: String,
+    /// In the steps of `shown`.
+    pub mib: u64,
 }
 
 /// Everything the watcher sees at one moment.

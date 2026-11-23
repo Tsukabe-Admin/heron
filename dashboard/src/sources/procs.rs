@@ -135,7 +135,7 @@ pub struct Scanner {
 impl Scanner {
     pub fn look(&mut self) -> Procs {
         let now = Instant::now();
-        let page_kib = sysconf(libc::_SC_PAGESIZE) / 1024;
+        let page_kib = page_kib();
         let mut look = Procs {
             interval: self.at.map(|at| now.duration_since(at).as_secs_f64()),
             ..Procs::default()
@@ -235,7 +235,29 @@ fn parse_processor(stat: &str) -> Option<(u64, u64)> {
 
 /// When process `pid` started, in clock ticks since boot; `None` when there is no such process.
 pub fn started(pid: u32) -> Option<u64> {
-    parse(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?).map(|proc| proc.started)
+    read(pid).map(|proc| proc.started)
+}
+
+/// What `/proc/<pid>/stat` says about one process; its `memory_kib` is still in pages there.
+pub fn read(pid: u32) -> Option<Proc> {
+    parse(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// How many KiB make a page of memory.
+pub fn page_kib() -> u64 {
+    sysconf(libc::_SC_PAGESIZE) / 1024
+}
+
+/// How process `pid` was started, its words joined by spaces; `None` for the kernel's own.
+pub fn command_line(pid: u32) -> Option<String> {
+    let words = words(&fs::read(format!("/proc/{pid}/cmdline")).ok()?);
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// The words of a file of `/proc` that keeps them apart with NUL bytes.
+fn words(bytes: &[u8]) -> Vec<String> {
+    let parts = bytes.split(|byte| *byte == 0).filter(|part| !part.is_empty());
+    parts.map(|part| String::from_utf8_lossy(part).into_owned()).collect()
 }
 
 /// One line of `/proc/<pid>/stat`: "pid (name) state parent group session terminal …".
@@ -260,15 +282,11 @@ fn parse(stat: &str) -> Option<Proc> {
 
 fn read_about(pid: u32) -> About {
     let read = |file: &str| fs::read(format!("/proc/{pid}/{file}")).unwrap_or_default();
-    let words = |bytes: Vec<u8>| -> Vec<String> {
-        let parts = bytes.split(|byte| *byte == 0).filter(|part| !part.is_empty());
-        parts.map(|part| String::from_utf8_lossy(part).into_owned()).collect()
-    };
-    let pane = words(read("environ"))
+    let pane = words(&read("environ"))
         .iter()
         .find_map(|variable| variable.strip_prefix("TERN_PANE=")?.parse().ok());
     About {
-        command: words(read("cmdline")),
+        command: words(&read("cmdline")),
         // "0::/system.slice/ollama.service": the path after the last colon.
         cgroup: String::from_utf8_lossy(&read("cgroup"))
             .lines()

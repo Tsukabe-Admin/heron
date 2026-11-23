@@ -4,6 +4,7 @@
 pub mod docker;
 pub mod feed;
 pub mod gpu;
+pub mod holders;
 pub mod ollama;
 pub mod omp;
 pub mod procs;

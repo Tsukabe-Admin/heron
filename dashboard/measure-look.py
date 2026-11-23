@@ -29,6 +29,9 @@ it comes to size (the headings, which are all capitals, are such runs).
 A view of a virtual machine shows its screen, which is a picture with flat colours of its
 own. With `--screen`, flat colours that are not the logo's count as such a picture and are
 left out; without it they are grounds, and break the first rule.
+
+While a card stands open over the window, the rest lies under a scrim. Every colour of the
+look dimmed by it is known, and text on such a ground is left out: it is not there to be read.
 """
 
 import sys
@@ -48,6 +51,7 @@ PALETTE = {
     "green": (0x23, 0x60, 0x3F),
     "well": (0x1A, 0x2D, 0x58),  # what a field in a view lies in
     "plain": (0x2E, 0x47, 0x83),  # a button in a view that is not the one thing to do next
+    "dial lit": (0x28, 0x40, 0x7A),  # a dial of the panel under the pointer
     # Light grey: the wall, and the card of what is not running (and the button beside the main one).
     "light grey": (0xE4, 0xE6, 0xE2),
     "white": (0xFA, 0xFB, 0xF8),
@@ -72,10 +76,34 @@ MOST_INKS = {
     "white hollow": 2,
     "dark card hollow": 2,
     "well": 2,
+    "dial lit": 2,
 }
 MOST_INKS_ELSEWHERE = 1
 SHADES = [(0x10, 0x15, 0x12), (0x00, 0x00, 0x00)]  # what shadows are made of, in each mode
-SHADED = ("light grey", "night", "navy")  # the grounds that things stand off, and so throw shadows on
+SHADED = ["light grey", "night", "navy"]  # the grounds that things stand off, and so throw shadows on
+# While a card stands open over the window (`look::scrim`), the rest of it lies under a scrim:
+# the mode's shadow colour, 30 % of it in light grey and 60 % in dark. What lies under it is
+# not there to be read, so its text is left out. Each mode's scrim only covers the colours that
+# mode shows, or a dimmed colour of one mode could be taken for a real one of the other (the
+# dark card under the light scrim is exactly the ink).
+SCRIMS = {
+    "light scrim": ((0x10, 0x15, 0x12), 0.30, ("night", "dark card", "dark card hollow", "paper")),
+    "dark scrim": ((0x00, 0x00, 0x00), 0.60, ("light grey", "white", "white hollow", "ink")),
+}
+UNDER_SCRIM = set()
+for scrim, (shade, share, not_shown) in SCRIMS.items():
+    for word, value in list(PALETTE.items()):
+        if word in not_shown or word in UNDER_SCRIM:
+            continue
+        dimmed = tuple(round(c * (1 - share) + s * share) for c, s in zip(value, shade))
+        # Two dimmed colours may look alike (both are left out); a dimmed one and a real one not.
+        real = (other for other in PALETTE.items() if other[0] not in UNDER_SCRIM)
+        clash = [other for other, known_value in real if max(abs(a - b) for a, b in zip(dimmed, known_value)) <= 3]
+        assert not clash, f"{word} under the {scrim} looks like {clash}"
+        PALETTE[f"{word} under the {scrim}"] = dimmed
+        UNDER_SCRIM.add(f"{word} under the {scrim}")
+        if word in ("light grey", "night"):
+            SHADED.append(f"{word} under the {scrim}")
 DEEPEST = 0.25  # no shadow mixes more than this share of its colour into a ground
 BLOCK = (16, 48)  # a colour that fills a block this tall and wide somewhere is a ground
 RING_SIDE = 40  # a touching group this tall and as wide as a picture is the edge of a card
@@ -94,6 +122,18 @@ MAX_SIZES = 3
 # link in a view). A thin ring can fall apart into small groups that look like letters.
 DRAWN = {"navy": ("mint", "pink")}
 DRAWN_NEAR = 40  # an ink this close to a drawn colour is that colour, blended into its ground
+DRAWN_MOSTLY = 0.5  # or an ink that is this much of a drawn colour, the rest its ground
+
+
+def drawn_on(ink, ground, colour):
+    """Whether `ink` is `colour` drawn on `ground`: near it, or a blend of the two that is
+    mostly `colour`, as the soft edge of a ring is where a bead breaks it."""
+    if max(abs(int(a) - b) for a, b in zip(ink, colour)) <= DRAWN_NEAR:
+        return True
+    toward = np.array(colour) - ground
+    share = float(np.dot(np.array(ink) - ground, toward) / max(np.dot(toward, toward), 1))
+    blend = ground + share * toward
+    return share >= DRAWN_MOSTLY and np.abs(np.array(ink) - blend).max() <= NEAR + 3
 
 
 def luminance(colour):
@@ -299,12 +339,15 @@ def measure(path, screen):
             continue
         on = int(np.bincount(around).argmax())
         ground = grounds[on][0]
+        # Under the scrim of an open card, text is not there to be read.
+        if known(ground) in UNDER_SCRIM:
+            continue
         # The colour of the letters themselves: what lies between them is not ink, be it the
         # ground or a sample of another colour standing in the same line.
         patch = picture[top : bottom + 1, left : right + 1][np.isin(labels[top : bottom + 1, left : right + 1], members)]
         strongest = patch[np.abs(patch - ground).sum(axis=-1).argmax()]
         drawn_here = (PALETTE[colour] for colour in DRAWN.get(known(ground), ()))
-        if any(max(abs(int(a) - b) for a, b in zip(strongest, colour)) <= DRAWN_NEAR for colour in drawn_here):
+        if any(drawn_on(strongest, ground, colour) for colour in drawn_here):
             continue
         texts.setdefault(on, []).append((tuple(int(c) for c in strongest), tuple(int(c) for c in ground)))
         if len(members) < LETTERS:

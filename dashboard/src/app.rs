@@ -21,9 +21,10 @@ use heron_core::config::{Budget, Config};
 use iced::{
     Center, Color, Element, Fill, Length, Padding, Size, Subscription, Task,
     futures::channel::{mpsc, oneshot},
+    keyboard,
     widget::{
-        Column, Row, button, canvas, column, container, image, pick_list, responsive, row, scrollable, space, stack,
-        text::Wrapping, text_editor, text_input,
+        Column, Row, button, canvas, center, column, container, image, mouse_area, opaque, pick_list, responsive, row,
+        scrollable, space, stack, text::Wrapping, text_editor, text_input,
     },
 };
 use serde_json::{Map, Value, json};
@@ -35,9 +36,10 @@ use crate::{
     form::{self, Answers, Form},
     graph,
     history::{Action, History, Item as Happening, Verdict},
+    holding,
     look::{self, FIELD_PAD, Mode, ON_VIEW, ON_VIEW_SOFT, Press, Square, Tone, cut, fact, name, title, typed},
     lookout::{self, Update},
-    model::{Ask, Detail, Ending, Isolation, Item, Kind, Meter, Prompt, Sight},
+    model::{Ask, Detail, Ending, Gauge, Isolation, Item, Kind, Meter, Prompt, Sight, Trace},
     sources::workers,
     view::{self, Seen, Want},
     worker::Order,
@@ -196,6 +198,10 @@ pub enum Message {
     ChangeNow,
     /// How a change made from an item's view went, in words.
     Changed(String, Result<String, String>),
+    /// Opens the card over the window that shows what holds the memory of a dial; and
+    /// closes it again.
+    Inspect(Gauge),
+    Uninspect,
 }
 
 pub struct App {
@@ -242,6 +248,8 @@ pub struct App {
     typed_limits: HashMap<Limit, String>,
     /// What waits on a yes before it is changed: the item whose view asks, and the change.
     changing: Option<(String, Edit)>,
+    /// The dial whose card stands open over the window, showing what holds its memory.
+    inspecting: Option<Gauge>,
 }
 
 /// The task for a new agent, while it is written.
@@ -295,6 +303,7 @@ impl App {
             folds: Folds::default(),
             typed_limits: HashMap::new(),
             changing: None,
+            inspecting: None,
         };
         if app.open == Some(Open::NewTask) {
             app.draft.folders = app.folders();
@@ -344,6 +353,18 @@ impl App {
                 Task::none()
             }
             Message::Tick => Task::none(),
+            Message::Inspect(gauge) => {
+                // What it showed the last time it was open is old news.
+                self.seen.remove(&Want::Holders(gauge));
+                self.inspecting = Some(gauge);
+                Task::none()
+            }
+            Message::Uninspect => {
+                if let Some(gauge) = self.inspecting.take() {
+                    self.seen.remove(&Want::Holders(gauge));
+                }
+                Task::none()
+            }
             Message::Blink => {
                 self.blink = self.blink.wrapping_add(1);
                 Task::none()
@@ -729,6 +750,11 @@ impl App {
         if self.blinking() {
             all.push(Subscription::run_with(BLINK_MILLIS, every).map(|()| Message::Blink));
         }
+        // What holds a memory is read only while its card is open; Escape closes the card.
+        if let Some(gauge) = self.inspecting {
+            all.push(Subscription::run_with(Want::Holders(gauge), view::watch).map(Message::View));
+            all.push(keyboard::listen().filter_map(escape));
+        }
         Subscription::batch(all)
     }
 
@@ -852,7 +878,7 @@ impl App {
                 self.key()
             ]
         };
-        match &self.open {
+        let page: Element<'_, Message> = match &self.open {
             None => wall(size.width).into(),
             // The view stands beside the wall, as tall as the window.
             Some(open) if size.width >= WIDE => row![
@@ -861,7 +887,26 @@ impl App {
             ]
             .into(),
             Some(open) => self.side(open, size.width, false),
-        }
+        };
+        let Some((meter, colour)) = self.inspecting.and_then(|gauge| self.meter(gauge)) else {
+            return page;
+        };
+        // The card takes every click on it; a click beside it closes it, and nothing under
+        // the scrim can be reached meanwhile.
+        let card = holding::card(meter, colour, self.seen.get(&Want::Holders(meter.gauge)), size);
+        let over = mouse_area(center(opaque(card)).style(look::scrim)).on_press(Message::Uninspect);
+        stack![page, opaque(over)].into()
+    }
+
+    /// The dial of `gauge`, and its colour, while the panel shows it.
+    fn meter(&self, gauge: Gauge) -> Option<(&Meter, Color)> {
+        let sight = self.sight.as_ref()?;
+        sight
+            .meters
+            .iter()
+            .zip(look::TRACES.iter().cycle())
+            .find(|(meter, _)| meter.gauge == gauge)
+            .map(|(meter, &colour)| (meter, colour))
     }
 
     // ---- the wall --------------------------------------------------------------------------
@@ -885,7 +930,7 @@ impl App {
         .align_y(Center);
         let mut head = column![top].spacing(look::S16);
         if let Some(sight) = &self.sight {
-            head = head.push(self.panel(sight, short));
+            head = head.push(self.panel(sight, short, width));
         }
         container(head)
             .padding(Padding::new(MARGIN).top(look::S16).bottom(0))
@@ -897,18 +942,33 @@ impl App {
     /// legend, and how full the PC's memory and each card's are, as dials. A wave and a dial of
     /// the same colour are of the same thing. In a `short` window the waves are lower and lose
     /// their time labels, and the dials are smaller and lose their totals, so that the cards
-    /// still show under the panel.
-    fn panel<'a>(&'a self, sight: &'a Sight, short: bool) -> Element<'a, Message> {
+    /// still show under the panel. A card is named in full in the legend where `width`, the
+    /// wall's, leaves room for that.
+    fn panel<'a>(&'a self, sight: &'a Sight, short: bool, width: f32) -> Element<'a, Message> {
+        let now = |trace: &Trace| {
+            trace
+                .percent
+                .last()
+                .map_or_else(|| "…".to_owned(), |busy| format!("{busy}%"))
+        };
+        let heading = if short { "How busy, 5 min" } else { "How busy" };
+        let waves_room = (width - 2.0 * MARGIN - 2.0 * look::S20 - look::S32) * 0.62;
+        let in_full: f32 = sight
+            .busy
+            .iter()
+            .map(|trace| {
+                let words = trace.label(true).len() + 1 + now(trace).len();
+                look::S12 + look::S8 + look::S16 + look::takes(words, look::SMALL)
+            })
+            .sum();
+        let roomy = look::takes(heading.len(), look::BODY) + in_full <= waves_room;
         let legend = sight
             .busy
             .iter()
             .zip(look::TRACES.iter().cycle())
             .map(|(trace, &colour)| {
-                let now = trace
-                    .percent
-                    .last()
-                    .map_or_else(|| "…".to_owned(), |busy| format!("{busy}%"));
-                row![look::chip(colour), fact(format!("{} {now}", trace.name), ON_VIEW)]
+                let label = format!("{} {}", trace.label(roomy), now(trace));
+                row![look::chip(colour), fact(label, ON_VIEW)]
                     .spacing(look::S8)
                     .align_y(Center)
                     .into()
@@ -935,7 +995,7 @@ impl App {
         let gap = if short { look::S8 } else { look::S12 };
         let waves = column![
             row![
-                name(if short { "How busy, 5 min" } else { "How busy" }, ON_VIEW),
+                name(heading, ON_VIEW),
                 space().width(Fill),
                 Row::with_children(legend).spacing(look::S16).align_y(Center),
             ]
@@ -2101,8 +2161,9 @@ fn heading<'a>(label: &'a str) -> Element<'a, Message> {
 }
 
 /// How full a memory is: a ring filled in `colour` with the gigabytes in use in its middle,
-/// and under it the memory's name and how much there is (not in a `short` window). Only the
-/// number and its unit stand inside the ring, so that they keep clear of it at any width.
+/// and under it the memory's name, which one it is, and how much there is (not in a `short`
+/// window). Only the number and its unit stand inside the ring, so that they keep clear of it
+/// at any width. A click opens the card of what holds the memory.
 fn dial(meter: &Meter, colour: Color, short: bool) -> Element<'_, Message> {
     let size = if short { DIAL_SHORT } else { DIAL };
     let share = meter.used_mib as f32 / meter.total_mib.max(1) as f32;
@@ -2117,15 +2178,31 @@ fn dial(meter: &Meter, colour: Color, short: bool) -> Element<'_, Message> {
         .height(size)
         .align_x(Center)
         .align_y(Center);
-    let mut under = column![fact(meter.name.as_str(), ON_VIEW)].align_x(Center);
+    let mut under = column![fact(meter.name.as_str(), ON_VIEW), fact(meter.which(), ON_VIEW_SOFT)].align_x(Center);
     if !short {
         under = under.push(fact(format!("of {}", look::memory(meter.total_mib)), ON_VIEW_SOFT));
     }
-    column![stack![ring, middle], under]
+    let face = column![stack![ring, middle], under]
         .spacing(look::S4)
         .align_x(Center)
+        .width(Fill);
+    button(face)
+        .padding(look::S4)
         .width(Fill)
+        .style(look::gauge)
+        .on_press(Message::Inspect(meter.gauge))
         .into()
+}
+
+/// Escape, pressed while a card stands open over the window, closes it.
+fn escape(event: keyboard::Event) -> Option<Message> {
+    match event {
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            ..
+        } => Some(Message::Uninspect),
+        _ => None,
+    }
 }
 
 /// The words of `outcome` when they are about `item`'s view.
@@ -2223,7 +2300,11 @@ fn card<'a>(lines: Column<'a, Message>, of: Square, opens: String) -> Element<'a
 
 /// A button. What goes around it is one pixel taller than its face: on one that stands off
 /// its ground, that pixel is the light along its top.
-fn press<'a>(words: impl iced::widget::text::IntoFragment<'a>, kind: Press, message: Message) -> Element<'a, Message> {
+pub fn press<'a>(
+    words: impl iced::widget::text::IntoFragment<'a>,
+    kind: Press,
+    message: Message,
+) -> Element<'a, Message> {
     let face = button(look::label(words))
         // 6 above and below a 20 pixel line: 32 tall, a step of the scale.
         .padding([6.0, BUTTON_PAD])
@@ -2698,22 +2779,33 @@ mod tests {
         assert!(matches!(&to_light[..], [Message::Look(Mode::LightGrey)]));
     }
 
-    #[test]
-    fn the_panel_names_each_wave_with_its_newest_value_and_each_memory_under_its_dial() {
+    /// A panel of how busy the processor and card 0 are, and the memory of both.
+    fn with_panel() -> App {
         let mut app = App::new(None, Mode::LightGrey);
-        let trace = |name: &str, percent: &[u8]| Trace {
+        let trace = |name: &str, card, percent: &[u8]| Trace {
             name: name.to_owned(),
+            card,
             percent: percent.to_vec(),
         };
         let _ = app.update(Message::Watch(Update::Sight(Sight {
             busy: vec![
-                trace("Processor", &[12, 31]),
-                trace("Card 0", &[90, 6]),
-                trace("Card 1", &[]),
+                trace("Processor", None, &[12, 31]),
+                trace("RTX 2080 Ti", Some(0), &[90, 6]),
+                trace("RTX 2080 Ti", Some(1), &[]),
             ],
-            meters: vec![Meter::new("RAM", 11_878, 30_983), Meter::new("Card 0", 3_092, 11_264)],
+            meters: vec![
+                Meter::new(Gauge::Ram, "RAM", 11_878, 30_983),
+                Meter::new(Gauge::Card(0), "RTX 2080 Ti", 3_092, 11_264),
+            ],
             ..Sight::default()
         })));
+        app
+    }
+
+    #[test]
+    fn the_panel_names_each_wave_with_its_newest_value_and_each_memory_under_its_dial() {
+        let app = with_panel();
+        // The simulator's window is too narrow for the cards' full names in the legend.
         for words in [
             "Processor 31%",
             "Card 0 6%",
@@ -2721,11 +2813,67 @@ mod tests {
             "11.6",
             "of 30.3 GB",
             "RAM",
-            "Card 0",
+            "this PC",
+            "RTX 2080 Ti",
+            "card 0",
             "3.0",
         ] {
             assert!(shows(&app, words), "the panel does not show {words:?}");
         }
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut wide = iced_test::Simulator::with_size(iced::Settings::default(), Size::new(1600.0, 900.0), app.view());
+        assert!(wide.find("RTX 2080 Ti (card 0) 6%").is_ok());
+    }
+
+    #[test]
+    fn a_dial_opens_what_holds_its_memory_and_the_card_closes_by_its_button_or_beside_it() {
+        let mut app = with_panel();
+        let open = clicks(&app, "card 0");
+        assert!(matches!(&open[..], [Message::Inspect(Gauge::Card(0))]));
+        feed(&mut app, open);
+        let holder = |name: &str, pid, how, mib| crate::model::Holder {
+            name: name.to_owned(),
+            pid,
+            processes: 1,
+            how: Some(how),
+            command: format!("/usr/bin/{name}"),
+            mib,
+        };
+        let _ = app.update(Message::View((
+            Want::Holders(Gauge::Card(0)),
+            Seen::Holders(vec![
+                holder("python", 5197, "computes", 1300),
+                holder("niri", 8606, "draws", 380),
+            ]),
+        )));
+        for words in [
+            "RTX 2080 Ti (card 0)",
+            "3.0 of 11.0 GB in use",
+            "python",
+            "computes, pid 5197",
+            "1.3 GB",
+            "niri",
+            // 3.1 GB in use, 1.7 of it held by the two.
+            "Held by no one program",
+            "1.4 GB",
+        ] {
+            assert!(shows(&app, words), "the card does not show {words:?}");
+        }
+        // A click on the card itself is the card's; one beside it closes it, as Close does.
+        assert!(clicks(&app, "python").is_empty());
+        let beside = {
+            let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut window = iced_test::simulator(app.view());
+            // `click(point)` would click the middle of whatever holds the point: the card.
+            window.point_at(iced::Point::new(4.0, 4.0));
+            let _ = window.simulate(iced_test::simulator::click());
+            window.into_messages().collect::<Vec<_>>()
+        };
+        assert!(matches!(&beside[..], [Message::Uninspect]));
+        let close = clicks(&app, "Close");
+        assert!(matches!(&close[..], [Message::Uninspect]));
+        feed(&mut app, close);
+        assert!(!shows(&app, "Held by no one program"));
     }
 
     #[test]

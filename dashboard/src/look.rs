@@ -837,6 +837,67 @@ pub fn entry(_: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// A dial of the panel under the pointer: the navy half way to a flat button's tone. On that
+/// tone itself the softer words under a dial would fall under the contrast the look asks for.
+const DIAL_LIT: Color = color!(0x28407a);
+
+/// A dial being pressed: the navy pressed in, as deep as a card's hollow.
+fn dial_pressed() -> Color {
+    mixed(NAVY, Color::BLACK, HOLLOW_FLOOR)
+}
+
+/// A dial of the panel, which opens what holds its memory: nothing behind it at rest, a
+/// lighter navy under the pointer, the navy pressed in while pressed.
+pub fn gauge(_: &Theme, status: button::Status) -> button::Style {
+    let face = match status {
+        button::Status::Hovered => Some(DIAL_LIT),
+        button::Status::Pressed => Some(dial_pressed()),
+        _ => None,
+    };
+    button::Style {
+        background: face.map(Background::Color),
+        text_color: ON_VIEW,
+        border: border::rounded(ROUND_CARD),
+        ..Default::default()
+    }
+}
+
+/// How much of the shadows' colour lies over the wall while a card stands open above it, in
+/// light grey; on the dark wall more, as with shadows.
+const SCRIM: f32 = 0.3;
+
+/// What lies over the whole window under a card that stands open above it, so that the
+/// wall steps back: the colour shadows are made of.
+pub fn scrim(theme: &Theme) -> container::Style {
+    let palette = palette(theme);
+    container::Style {
+        background: Some(palette.shade.scale_alpha((SCRIM * palette.depth).min(0.6)).into()),
+        ..Default::default()
+    }
+}
+
+/// How tall a bar in a list is.
+pub const BAR: f32 = S12;
+
+/// A bar `width` long that shows `share` of something in `colour`, on the well of the view,
+/// like the empty part of a dial. A share too small to see still shows as a dot.
+pub fn bar<'a, Message: 'a>(share: f32, colour: Color, width: f32) -> Element<'a, Message> {
+    let filled = if share > 0.0 {
+        (width * share.min(1.0)).round().max(BAR)
+    } else {
+        0.0
+    };
+    let fill = container(space())
+        .width(filled)
+        .height(BAR)
+        .style(move |_: &Theme| flat(colour, BAR / 2.0));
+    container(fill)
+        .width(width)
+        .height(BAR)
+        .style(|_: &Theme| flat(WELL, BAR / 2.0))
+        .into()
+}
+
 /// Text marked in a field.
 const MARKED: Color = Color::from_rgba(0.93, 0.94, 0.93, 0.28);
 
@@ -1082,6 +1143,11 @@ mod tests {
                 (YELLOW, NAVY),
                 (ON_VIEW, WELL),
                 (ON_VIEW_SOFT, WELL),
+                // A dial of the panel, which can be clicked.
+                (ON_VIEW, DIAL_LIT),
+                (ON_VIEW_SOFT, DIAL_LIT),
+                (ON_VIEW, dial_pressed()),
+                (ON_VIEW_SOFT, dial_pressed()),
             ];
             for (ink, ground) in pressable.chain(in_hollows).chain(elsewhere) {
                 assert!(

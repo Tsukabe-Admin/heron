@@ -54,7 +54,9 @@ in both.
    dash fades out and back.
 9. **What can be clicked answers the pointer.** A card or a button gets a little lighter and
    rises (its shadow grows) under the pointer, and gets darker and sinks while it is pressed.
-   A card keeps its colour through this: the colour is what the thing is doing.
+   A card keeps its colour through this: the colour is what the thing is doing. A dial of the
+   panel has no face at rest; under the pointer a lighter navy lies behind it, and while it is
+   pressed the navy is pressed in, as deep as a hollow.
 10. **Nothing moves by itself, but for the panel and what is in use.** The window is still
     until something on this PC changes or the pointer comes. The waves of the panel move on by
     one step every two seconds; the text cursor blinks in a field. While something is really
@@ -89,11 +91,13 @@ in both.
     white sheen just under the line; the line itself as the glass's bright rim; a bead on
     the newest value. Faint lines at no work, a quarter, a half and three quarters, and the
     time under them. "Memory in use": a dial for each memory, a ring three quarters round,
-    filled as far as the memory is in use, with only the gigabytes and "GB" inside it and its
-    name and total under it. A wave and a dial in the same colour are of the same thing: pink
-    the processor and the PC's memory, mint card 0, yellow card 1. In a window under 700
-    pixels tall the panel is lower: the waves lose their time labels and the dials their
-    totals, so that the cards still show under it.
+    filled as far as the memory is in use, with only the gigabytes and "GB" inside it, and
+    under it what it is, which one, and its total: "RAM", "this PC", "of 30.3 GB"; "RTX 2080
+    Ti", "card 0", "of 11.0 GB". The legend names a card in full, "RTX 2080 Ti (card 0)",
+    where the waves leave room for it, and "Card 0" where they do not. A wave and a dial in
+    the same colour are of the same thing: pink the processor and the PC's memory, mint card
+    0, yellow card 1. In a window under 700 pixels tall the panel is lower: the waves lose
+    their time labels and the dials their totals, so that the cards still show under it.
 14. **Corners are rounder the larger a thing is**: 16 for the view, 12 for a card, 8 for a
     button, a field or a card's hollow, 6 for a plate in a hollow. What lies inside another
     thing is never rounder than it.
@@ -118,6 +122,18 @@ in both.
     shade of that ink lies under it. A click on it only folds, and never opens the view. What
     is folded is kept in `~/.config/heron/folded` (the 200 newest), by a name that outlives
     the thing's process: an agent by its harness and folder, a model runtime by its kind.
+19. **A dial opens what holds its memory**, like a task manager: a navy card, built like the
+    view, standing over the middle of the window, 680 wide at most. Everything else lies
+    under a scrim of the shadows' colour (30 % on the light grey wall, 60 % on the dark one),
+    which takes every click: a click on it closes the card, as Close and Escape do. The card
+    names the memory and how much of it is in use, then a row for each program that holds
+    some: its name, how many processes or which one, how it was started (typed), a bar in the
+    dial's colour as long as its share of the memory in use, and the amount. RAM lists the
+    twelve programs with the most memory of their own (a process and its children that run
+    the same file are one program), then the rest together, then what programs share and the
+    system keeps; a graphics card lists every process on it, how it uses the card (computes,
+    draws, or both), and what the driver keeps. The rows and bars add up to what the dial
+    shows. It is read every two seconds, and only while the card is open.
 
 ## Not allowed
 
@@ -125,8 +141,8 @@ in both.
   used for anything but what rule 2 says. No colour for decoration or for emphasis.
 - Words on red.
 - A coloured shadow; a glow anywhere; a shadow under something that cannot be clicked, other
-  than the view, the panel and the plates in a card's hollow; a gradient but in a wave's
-  body; a frame around a card.
+  than the view, the card over the window, the panel and the plates in a card's hollow; a
+  gradient but in a wave's body; a frame around a card.
 - The logo's lettering in the window.
 - Kanji or kana as decoration; sun, wave or blossom motifs; brush typefaces.
 - ASCII boxes, brackets as buttons, meters drawn with characters.
@@ -160,6 +176,10 @@ cards that fold, and for changing and deleting sandboxes and Docker containers f
 view. Of the studies (`pictures/studies/live-*.png`) they picked the light beside the name
 over one on the panel's heading, and the slow fade over a hard on and off.
 
+Then the user asked for the dials to open what takes up their memory, like dgop or GPU
+Taskman, as a card over the window, and for the cards' model names, "RTX 2080 Ti (card 0)",
+instead of "Card 0" alone: rule 19, and the names in rule 13.
+
 - **Layout:** at the top of the wall the app's picture and name (with the light of rule 10
   beside it while something is in use), one line that says what is going on, and the two
   ways to something new; under them the panel, the waves taking about three fifths of its
@@ -175,10 +195,12 @@ over one on the panel's heading, and the slow fade over a hard on and off.
   in a view and on the panel; `#1a2d58`, what a field lies in and the empty part of a dial;
   `#2e4783`, a button that lies flat in a view; `#364c7c`, the faint lines across the waves;
   `#d3d6d1` and `#2f3532`, where the switch lies under the pointer; `#101512` and black,
-  what shadows are made of. A card's hollow is its colour mixed with 11 % black, the shade
-  under its upper lip with 38 % black (two pixels), its lower lip with 30 % white (one
-  pixel). A darker floor would leave ink on the mint hollow under 5.5 to 1. `#659079`, the
-  light of rule 10, too small to be a ground.
+  what shadows are made of, and the scrim of rule 19. A card's hollow is its colour mixed
+  with 11 % black, the shade under its upper lip with 38 % black (two pixels), its lower lip
+  with 30 % white (one pixel). A darker floor would leave ink on the mint hollow under 5.5 to
+  1. `#28407a`, a dial under the pointer: on the flat button's `#2e4783` the softer words
+  under a dial would fall under 5.5 to 1. `#659079`, the light of rule 10, too small to be a
+  ground.
 - **The panel's numbers:** sampled every two seconds, 150 samples (five minutes) kept. How
   busy the processor is comes from `/proc/stat`; the cards from one `nvidia-smi` that keeps
   running and prints a line per card every two seconds (about 0.1 % of a core); the PC's
@@ -208,15 +230,19 @@ simulator from real data at twice the size, and halved, four pixels into one, be
 measured, since the measurer counts in the window's own pixels. The ones it last passed on
 are in `pictures/`.
 
-Eight tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
+Nine tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
 ink on every ground it is used on, in both modes, at rest, under the pointer, pressed and in
 a card's hollow; in `src/app.rs`, one says which colour a thing gets for what it does, one
 that the switch puts the window in the other mode, one that the panel names each wave and
-each dial, two that deleting and changing ask first and that "No" sets nothing going, and one
-that the fold control folds a card without opening its view; in `src/graph.rs`, one that no
-piece of a wave swings past its two samples.
+each dial, two that deleting and changing ask first and that "No" sets nothing going, one
+that the fold control folds a card without opening its view, and one that a dial opens its
+card and that the card closes by Close or a click beside it, but not by a click on it; in
+`src/graph.rs`, one that no piece of a wave swings past its two samples.
 On the navy panel, mint and pink are only ever drawn, never written, and the measurer leaves
-them out; a window too short to show whole lines at its foot is measured without them.
+them out, also where they blend into the navy at a ring's soft edge; a window too short to
+show whole lines at its foot is measured without them. While a card stands open over the
+window, the measurer knows every colour under the scrim, and leaves out the text there: it
+is not there to be read.
 
 ## The logo
 

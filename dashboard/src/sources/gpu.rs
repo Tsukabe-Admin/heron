@@ -64,7 +64,7 @@ pub fn cards() -> Result<Vec<Card>> {
     let cards = table.lines().filter_map(|line| {
         let mut fields = line.split(',').map(str::trim);
         Some(Card {
-            name: fields.next()?.trim_start_matches("NVIDIA ").to_owned(),
+            name: model(fields.next()?),
             used_mib: fields.next()?.parse().ok()?,
             total_mib: fields.next()?.parse().ok()?,
             busy_percent: fields.next()?.parse().ok()?,
@@ -73,32 +73,87 @@ pub fn cards() -> Result<Vec<Card>> {
     Ok(cards.collect())
 }
 
+/// A card's model as a person says it: "RTX 2080 Ti" for "NVIDIA GeForce RTX 2080 Ti".
+pub fn model(name: &str) -> String {
+    let name = name.trim();
+    let name = name.strip_prefix("NVIDIA ").unwrap_or(name);
+    name.strip_prefix("GeForce ").unwrap_or(name).to_owned()
+}
+
 /// What `nvidia-smi` is asked every two seconds while the window is open: it keeps running
 /// and prints a line per card each time, which costs far less than starting it each time.
+/// The model is last, since it is the one field that could hold a comma.
 pub const EVERY_TWO_SECONDS: &[&str] = &[
-    "--query-gpu=index,memory.used,memory.total,utilization.gpu",
+    "--query-gpu=index,memory.used,memory.total,utilization.gpu,name",
     "--format=csv,noheader,nounits",
     "--loop-ms=2000",
 ];
 
 /// One card at one moment.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Now {
     pub index: u32,
     pub used_mib: u64,
     pub total_mib: u64,
     pub busy_percent: u8,
+    /// As `model` says it.
+    pub model: String,
 }
 
-/// One line `EVERY_TWO_SECONDS` prints: "0, 3080, 11264, 35".
+/// One line `EVERY_TWO_SECONDS` prints: "0, 3080, 11264, 35, NVIDIA GeForce RTX 2080 Ti".
 pub fn now(line: &str) -> Option<Now> {
-    let mut fields = line.split(',').map(str::trim);
+    let mut fields = line.splitn(5, ',').map(str::trim);
     Some(Now {
         index: fields.next()?.parse().ok()?,
         used_mib: fields.next()?.parse().ok()?,
         total_mib: fields.next()?.parse().ok()?,
         busy_percent: fields.next()?.parse::<u8>().ok()?.min(100),
+        model: model(fields.next()?),
     })
+}
+
+/// Every program that holds memory on the card `index`, the ones that draw too:
+/// `--query-compute-apps` leaves those out. `(pid, how it uses the card, MiB)`.
+pub fn held_on(index: u32) -> Result<Vec<(u32, &'static str, u64)>> {
+    Ok(parse_pids(&nvidia_smi(&[
+        "-q",
+        "-d",
+        "PIDS",
+        "-i",
+        &index.to_string(),
+    ])?))
+}
+
+/// The process part of `nvidia-smi -q -d PIDS`: for each process its "Process ID", "Type"
+/// and "Used GPU Memory" lines, in that order. Memory the driver cannot tell is left out.
+fn parse_pids(text: &str) -> Vec<(u32, &'static str, u64)> {
+    let mut held = Vec::new();
+    let mut pid = None;
+    let mut how = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "Process ID" => (pid, how) = (value.parse().ok(), None),
+            "Type" => {
+                how = Some(match value {
+                    "C" => "computes",
+                    "G" => "draws",
+                    _ => "computes and draws",
+                });
+            }
+            "Used GPU Memory" => {
+                let mib = value.strip_suffix("MiB").and_then(|mib| mib.trim().parse().ok());
+                if let (Some(pid), Some(how), Some(mib)) = (pid.take(), how.take(), mib) {
+                    held.push((pid, how, mib));
+                }
+            }
+            _ => {}
+        }
+    }
+    held
 }
 
 fn nvidia_smi(args: &[&str]) -> Result<String> {
@@ -156,15 +211,59 @@ mod tests {
     #[test]
     fn a_line_of_the_running_query_is_one_card_at_one_moment() {
         assert_eq!(
-            now("1, 876, 11264, 7"),
+            now("1, 876, 11264, 7, NVIDIA GeForce RTX 2080 Ti"),
             Some(Now {
                 index: 1,
                 used_mib: 876,
                 total_mib: 11264,
-                busy_percent: 7
+                busy_percent: 7,
+                model: "RTX 2080 Ti".to_owned(),
             })
         );
+        // A model with a comma in it stays whole.
+        assert_eq!(
+            now("0, 1, 2, 3, Card, Rev. B").map(|card| card.model),
+            Some("Card, Rev. B".to_owned())
+        );
         // What it prints when a card cannot be asked.
-        assert_eq!(now("0, [N/A], 11264, [N/A]"), None);
+        assert_eq!(now("0, [N/A], 11264, [N/A], NVIDIA GeForce RTX 2080 Ti"), None);
+    }
+
+    #[test]
+    fn every_program_on_a_card_is_listed_the_ones_that_draw_too() {
+        let text = "\
+==============NVSMI LOG==============
+Attached GPUs                                          : 2
+GPU 00000000:01:00.0
+    Processes
+        GPU instance ID                   : N/A
+        Compute instance ID               : N/A
+        Process ID                        : 5197
+            Type                          : C
+            Name                          : /home/u/venv/bin/python
+            Used GPU Memory               : 1296 MiB
+        GPU instance ID                   : N/A
+        Compute instance ID               : N/A
+        Process ID                        : 8606
+            Type                          : G
+            Name                          : niri
+            Used GPU Memory               : 382 MiB
+        Process ID                        : 9001
+            Type                          : G
+            Name                          : hidden
+            Used GPU Memory               : Not available
+        Process ID                        : 359284
+            Type                          : C+G
+            Name                          : /home/u/.omp/tern/tern
+            Used GPU Memory               : 643 MiB
+";
+        assert_eq!(
+            parse_pids(text),
+            [
+                (5197, "computes", 1296),
+                (8606, "draws", 382),
+                (359284, "computes and draws", 643)
+            ]
+        );
     }
 }
