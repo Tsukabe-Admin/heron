@@ -22,14 +22,16 @@ use iced::{
     Center, Color, Element, Fill, Length, Padding, Size, Subscription, Task,
     futures::channel::{mpsc, oneshot},
     widget::{
-        Column, Row, button, canvas, column, container, image, responsive, row, scrollable, space, stack,
+        Column, Row, button, canvas, column, container, image, pick_list, responsive, row, scrollable, space, stack,
         text::Wrapping, text_editor, text_input,
     },
 };
 use serde_json::{Map, Value, json};
 
 use crate::{
+    change::{self, DockerChange, Edit},
     end,
+    folds::{self, Folds},
     form::{self, Answers, Form},
     graph,
     history::{Action, History, Item as Happening, Verdict},
@@ -51,6 +53,8 @@ const SECTION: f32 = look::S32;
 const PAD: f32 = look::S16;
 /// From the left edge of a card's words to its name: its dash sits in this.
 const INDENT: f32 = look::S20;
+/// How wide a card's fold control is: its 12 pixel mark with 4 around it.
+const FOLD: f32 = look::S20;
 /// How large the app's picture is at the top of the wall.
 const ICON: f32 = 32.0;
 /// How tall the waves of the panel at the top of the wall are, and how wide a dial is; and
@@ -69,6 +73,8 @@ const VIEW_EDGE: f32 = look::S8;
 /// Room between two buttons, and to the left and right of a button's words.
 const BETWEEN: f32 = look::S12;
 const BUTTON_PAD: f32 = look::S16;
+/// How wide the name of a limit is, before its field.
+const LABEL: f32 = look::S16 * 6.0;
 /// In a window narrower than this, an open view takes the place of the wall.
 const WIDE: f32 = 1150.0;
 /// The time a sandbox has left is counted in seconds only for the last two minutes.
@@ -80,6 +86,13 @@ const FOLDERS: usize = 6;
 /// The two ways out of the wall, at its top, and the names of the views they open.
 const NEW_TASK: &str = "Give an agent a task";
 const LOG: &str = "What agents did in sandboxes";
+/// How far what is in use shows at each step of its blink: down to a fifth and back up in
+/// 1.6 seconds (the user picked this slow fade over on and off). A step every 200 ms is five
+/// redraws a second, well under the three flashes a second a blink must stay below.
+const FADE: [f32; 8] = [1.0, 0.8, 0.5, 0.3, 0.2, 0.3, 0.5, 0.8];
+const BLINK_MILLIS: u64 = 200;
+/// MiB in a GB, as the window counts memory everywhere.
+const GB: u64 = 1024;
 
 /// The three ways of being kept apart, least first: the heading of each column.
 const DEPTHS: [(Isolation, &str, &str); 3] = [
@@ -105,6 +118,20 @@ pub enum Open {
     Log,
     /// A task for a new agent, being written.
     NewTask,
+}
+
+/// One of the limits of a sandbox or a Docker container that its view can change.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Limit {
+    Cpus,
+    /// In GB.
+    Memory,
+    /// In GB; it only grows.
+    Disk,
+    /// How many minutes a sandbox has left before the timer deletes it.
+    Minutes,
+    /// A Docker container's restart policy.
+    Restart,
 }
 
 #[derive(Clone)]
@@ -157,6 +184,18 @@ pub enum Message {
     Done(String, Result<String, String>),
     /// Puts the window in another mode, and remembers it.
     Look(Mode),
+    /// The next step of the blink of what is in use.
+    Blink,
+    /// Folds a card away to its dash and name, or opens it again, by the card's fold key.
+    Fold(String),
+    /// What is typed or picked for one of the limits in the open view.
+    Limit(Limit, String),
+    /// Asks whether to make the change typed into the open view; `ChangeNow` makes it and
+    /// `KeepIt` does not.
+    Change,
+    ChangeNow,
+    /// How a change made from an item's view went, in words.
+    Changed(String, Result<String, String>),
 }
 
 pub struct App {
@@ -189,8 +228,20 @@ pub struct App {
     ending: Option<(String, Ending)>,
     /// How the last thing done from a view went: the item and the words.
     outcome: Option<(String, String)>,
+    /// How the last change to what a thing may use went, under its fields: the item and the
+    /// words.
+    changed: Option<(String, String)>,
     /// Light grey or dark.
     mode: Mode,
+    /// How many steps the blink of what is in use has taken.
+    blink: u32,
+    /// Which cards are folded.
+    folds: Folds,
+    /// What is typed into the limits of the open view, by limit. A limit not typed into shows
+    /// what it is now and is not changed.
+    typed_limits: HashMap<Limit, String>,
+    /// What waits on a yes before it is changed: the item whose view asks, and the change.
+    changing: Option<(String, Edit)>,
 }
 
 /// The task for a new agent, while it is written.
@@ -238,12 +289,25 @@ impl App {
             sayings: HashMap::new(),
             ending: None,
             outcome: None,
+            changed: None,
             mode,
+            blink: 0,
+            folds: Folds::default(),
+            typed_limits: HashMap::new(),
+            changing: None,
         };
         if app.open == Some(Open::NewTask) {
             app.draft.folders = app.folders();
         }
         app
+    }
+
+    /// The same window, folding the cards `folds` says and remembering what is folded next
+    /// where `folds` keeps it. Without this, folds are kept only while the window is open:
+    /// tests use that, so they never write the user's settings.
+    pub fn remembering(mut self, folds: Folds) -> Self {
+        self.folds = folds;
+        self
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -280,11 +344,47 @@ impl App {
                 Task::none()
             }
             Message::Tick => Task::none(),
+            Message::Blink => {
+                self.blink = self.blink.wrapping_add(1);
+                Task::none()
+            }
+            Message::Fold(key) => {
+                if let Err(error) = self.folds.toggle(&key) {
+                    eprintln!("heron: could not remember the fold: {error}");
+                }
+                Task::none()
+            }
+            Message::Limit(limit, typed) => {
+                self.typed_limits.insert(limit, typed);
+                self.changing = None;
+                self.changed = None;
+                Task::none()
+            }
+            Message::Change => {
+                let asked = self.open_thing().map(|item| (item.id.clone(), self.edit_of(item)));
+                match asked {
+                    Some((item, Ok(Some(edit)))) => self.changing = Some((item, edit)),
+                    Some((item, Ok(None))) => self.changed = Some((item, "Nothing was changed.".to_owned())),
+                    Some((item, Err(problem))) => self.changed = Some((item, problem)),
+                    None => {}
+                }
+                Task::none()
+            }
+            // What was typed stays, so that a change Incus or Docker refuses can be put right.
+            Message::ChangeNow => match self.changing.take() {
+                Some((item, edit)) => Task::perform(
+                    background(move || change::apply(&edit).map_err(|error| format!("{error:#}"))),
+                    move |result| Message::Changed(item, result),
+                ),
+                None => Task::none(),
+            },
+            Message::Changed(item, result) => {
+                self.changed = Some((item, result.unwrap_or_else(|problem| problem)));
+                lookout::look_again();
+                Task::none()
+            }
             Message::Open(open) if self.open.as_ref() != Some(&open) => {
-                self.seen.clear();
-                self.screen = None;
-                self.ending = None;
-                self.outcome = None;
+                self.leave_view();
                 if open == Open::NewTask {
                     self.draft.folders = self.folders();
                 }
@@ -293,10 +393,7 @@ impl App {
             }
             Message::Open(_) => Task::none(),
             Message::Close => {
-                self.seen.clear();
-                self.screen = None;
-                self.ending = None;
-                self.outcome = None;
+                self.leave_view();
                 self.open = None;
                 Task::none()
             }
@@ -362,8 +459,11 @@ impl App {
                 _ => Task::none(),
             },
             Message::Stop(id) => self.order(&id, Order::Stop, "Asked to stop."),
-            // An agent that has ended only leaves its report: that goes without asking.
-            Message::End { item, ending } if self.find(&item).is_some_and(|thing| !thing.running) => {
+            // An agent that has ended only leaves its report: that goes without asking. A
+            // machine that does not run is still asked about: deleting it loses what is in it.
+            Message::End { item, ending }
+                if matches!(ending, Ending::Worker { .. }) && self.find(&item).is_some_and(|thing| !thing.running) =>
+            {
                 self.end_now(item, ending)
             }
             Message::End { item, ending } => {
@@ -376,6 +476,7 @@ impl App {
             },
             Message::KeepIt => {
                 self.ending = None;
+                self.changing = None;
                 Task::none()
             }
             Message::Done(item, result) => {
@@ -499,6 +600,83 @@ impl App {
         )
     }
 
+    /// Forgets what belonged to the open view: what its sources said, a question it asked, how
+    /// the last thing done from it went, and what was typed into its limits.
+    fn leave_view(&mut self) {
+        self.seen.clear();
+        self.screen = None;
+        self.ending = None;
+        self.changing = None;
+        self.outcome = None;
+        self.changed = None;
+        self.typed_limits.clear();
+    }
+
+    /// What a Docker container may use now, once its view has read it.
+    fn docker_limits(&self, name: &str) -> Option<&change::DockerLimits> {
+        match self.seen.get(&Want::DockerLimits { name: name.to_owned() }) {
+            Some(Seen::Limits(limits)) => Some(limits),
+            _ => None,
+        }
+    }
+
+    /// The change typed into `item`'s view: `None` when nothing typed differs from what it
+    /// has now, and in words what is wrong with something typed.
+    fn edit_of(&self, item: &Item) -> Result<Option<Edit>, String> {
+        let typed = |limit| {
+            self.typed_limits
+                .get(&limit)
+                .map(|text| text.trim())
+                .filter(|text| !text.is_empty())
+        };
+        match (&item.ending, &item.detail) {
+            (Some(Ending::Sandbox { name }), Detail::Incus { limits, .. }) => {
+                let cpus = typed(Limit::Cpus).map(|text| whole(text, "Processors")).transpose()?;
+                let memory_mib = typed(Limit::Memory).map(|text| mib(text, "Memory")).transpose()?;
+                let disk_gib = typed(Limit::Disk).map(|text| whole(text, "Disk")).transpose()?;
+                if let (Some(asked), Some(now)) = (disk_gib, limits.disk_gib)
+                    && u64::from(asked) < now
+                {
+                    return Err(format!("A disk can only grow: it has {now} GB now."));
+                }
+                let minutes = typed(Limit::Minutes).map(|text| whole(text, "Time left")).transpose()?;
+                let change = heron_core::incus::Change {
+                    cpus: cpus.filter(|cpus| Some(*cpus) != limits.cpus),
+                    memory_mib: memory_mib.filter(|mib| Some(*mib) != limits.memory_mib),
+                    disk_gib: disk_gib.map(u64::from).filter(|gib| Some(*gib) != limits.disk_gib),
+                    expires_at: minutes
+                        .filter(|minutes| Some(u64::from(*minutes)) != self.seconds_left(item).map(|left| left / 60))
+                        .map(|minutes| self.now_secs() + 60 * u64::from(minutes)),
+                };
+                Ok((change != heron_core::incus::Change::default()).then(|| Edit::Sandbox {
+                    name: name.clone(),
+                    change,
+                }))
+            }
+            (Some(Ending::Container { name, .. }), Detail::Docker { .. }) => {
+                let now = self.docker_limits(name).cloned().unwrap_or_default();
+                let cpus = typed(Limit::Cpus)
+                    .map(|text| match text.parse::<f64>() {
+                        Ok(cpus) if cpus > 0.0 => Ok(cpus),
+                        _ => Err("Processors must be a number above 0, like 2 or 0.5.".to_owned()),
+                    })
+                    .transpose()?;
+                let memory_mib = typed(Limit::Memory).map(|text| mib(text, "Memory")).transpose()?;
+                let restart = typed(Limit::Restart).map(str::to_owned);
+                let change = DockerChange {
+                    cpus: cpus.filter(|cpus| Some(*cpus) != now.cpus),
+                    memory_mib: memory_mib.filter(|mib| Some(*mib) != now.memory_mib),
+                    restart: restart.filter(|restart| *restart != now.restart),
+                };
+                Ok((change != DockerChange::default()).then(|| Edit::Container {
+                    name: name.clone(),
+                    change,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Folders a new agent could work in: where agents work now, then the projects that
     /// changed last.
     fn folders(&self) -> Vec<String> {
@@ -547,6 +725,10 @@ impl App {
             self.clock_period()
                 .map(|millis| Subscription::run_with(millis, every).map(|()| Message::Tick)),
         );
+        // Only while something is in use: the window is still otherwise.
+        if self.blinking() {
+            all.push(Subscription::run_with(BLINK_MILLIS, every).map(|()| Message::Blink));
+        }
         Subscription::batch(all)
     }
 
@@ -564,6 +746,38 @@ impl App {
         } else {
             None
         }
+    }
+
+    /// Whether `item` is in use right now, by a real sign: an agent that is at work, a
+    /// sandbox with a command running in it.
+    fn in_use(&self, item: &Item) -> bool {
+        match &item.detail {
+            Detail::Incus { template: Some(_), .. } => self.history.running_in(&item.name, self.now).is_some(),
+            _ => item.running && item.active,
+        }
+    }
+
+    /// Whether anything on the wall is in use, which is all the live sign and the blink say.
+    fn blinking(&self) -> bool {
+        self.things().iter().any(|item| self.in_use(item))
+    }
+
+    /// "Heron", with the live sign after it while something is in use: the user picked this
+    /// place over the panel's heading, since the sign says the whole window has work going on.
+    fn named(&self) -> Element<'_, Message> {
+        let heading = name("Heron", Tone::Ink);
+        match self.blinking() {
+            true => row![heading, look::live(self.lit())]
+                .spacing(look::S8)
+                .align_y(Center)
+                .into(),
+            false => heading.into(),
+        }
+    }
+
+    /// How far what blinks shows at this step, from 0 to 1.
+    fn lit(&self) -> f32 {
+        FADE[self.blink as usize % FADE.len()]
     }
 
     fn things(&self) -> &[Item] {
@@ -660,7 +874,7 @@ impl App {
         let top = row![
             image(self.icon.clone()).width(ICON).height(ICON),
             column![
-                name("Heron", Tone::Ink),
+                self.named(),
                 container(fact(cut(&self.summary(), look::fits(room, look::SMALL)), Tone::Soft)).clip(true),
             ]
             .width(Fill),
@@ -875,7 +1089,10 @@ impl App {
             look::status(cut(&words, look::fits(room, look::SMALL)), ink),
             fact(cut(&place, look::fits(room, look::SMALL)), ink),
         ];
-        let lines = column![card_name(&item.name, square, column_width), hollow(facts, square)];
+        let lines = column![
+            card_name(&item.name, square, column_width, 1.0, None),
+            hollow(facts, square)
+        ];
         container(card(lines, square, item.id.clone()))
             .width(column_width)
             .into()
@@ -908,7 +1125,15 @@ impl App {
                 facts = facts.push(plates(uses, square));
             }
         }
-        let lines = column![card_name(&item.name, square, column_width), hollow(facts, square)];
+        let lit = if self.in_use(item) { self.lit() } else { 1.0 };
+        let folded = self.folds.is_folded(item);
+        let named = card_name(&item.name, square, column_width, lit, Some((folds::key(item), folded)));
+        // A folded card shows only its dash and its name.
+        let lines = if folded {
+            column![named]
+        } else {
+            column![named, hollow(facts, square)]
+        };
         card(lines, square, item.id.clone())
     }
 
@@ -979,10 +1204,20 @@ impl App {
                         quiet(format!("{}:{:02} left", left / 60, left % 60), task)
                     }
                     (None, Some(left)) => quiet(format!("{} min left", left.div_ceil(60)), task),
-                    (None, None) => quiet(item.now.clone(), task),
+                    // A machine that is no sandbox has no time left; it is at work while its
+                    // processors are busy. (The lookout never marks a sandbox active.)
+                    (None, None) => Doing {
+                        words: item.now.clone(),
+                        at_work: item.active,
+                        note: task,
+                    },
                 }
             }
-            Detail::Docker { .. } => quiet(item.now.to_lowercase(), None),
+            Detail::Docker { .. } => Doing {
+                words: item.now.to_lowercase(),
+                at_work: item.active,
+                note: None,
+            },
             Detail::Agent { .. } | Detail::Model { .. } => Doing {
                 words: item.now.clone(),
                 at_work: item.active,
@@ -1236,6 +1471,8 @@ impl App {
                             .wrapping(Wrapping::WordOrGlyph),
                     );
                 }
+                page = self.limits_part(page, item);
+                page = self.actions(page, item);
                 page = self.story(page, &item.name, room);
                 let console = Want::Console {
                     project: project.clone(),
@@ -1248,6 +1485,8 @@ impl App {
                 if !ports.is_empty() {
                     page = page.push(fact(format!("ports: {ports}"), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
                 }
+                page = self.limits_part(page, item);
+                page = self.actions(page, item);
                 let log = Want::DockerLog {
                     name: item.name.clone(),
                 };
@@ -1285,7 +1524,11 @@ impl App {
         match &item.ending {
             Some(Ending::SystemService { .. }) | None => {}
             Some(ending) => links.push(press(
-                if item.running { "End it" } else { "Clear it away" },
+                match ending {
+                    Ending::Sandbox { .. } | Ending::Container { .. } => "Delete it",
+                    _ if item.running => "End it",
+                    _ => "Clear it away",
+                },
                 Press::Plain,
                 Message::End {
                     item: item.id.clone(),
@@ -1310,14 +1553,10 @@ impl App {
         if let Some(asking) = item.ending.as_ref().and_then(|ending| self.asks_to_end(item, ending)) {
             page = page.push(asking);
         }
-        if let Some((_, words)) = self
-            .outcome
-            .as_ref()
-            .filter(|(of, words)| *of == item.id && !words.is_empty())
-        {
+        if let Some(words) = said(&self.outcome, item) {
             page = page
                 .push(space().height(look::S8))
-                .push(fact(words.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph));
+                .push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
         }
         page
     }
@@ -1332,17 +1571,43 @@ impl App {
             (Ending::UserService { unit }, _) => {
                 format!("Stop your service {unit}? It does not start again until you start it.")
             }
+            (Ending::Sandbox { .. }, Detail::Incus { snapshots, .. }) => {
+                let lost = match snapshots.len() {
+                    0 => String::new(),
+                    1 => ", and its snapshot".to_owned(),
+                    count => format!(", and its {count} snapshots"),
+                };
+                let user = item
+                    .owner
+                    .as_deref()
+                    .and_then(|owner| self.find(owner))
+                    .filter(|agent| agent.running)
+                    .map(|_| format!(" It was made by {}, which may still be using it.", item.started_by))
+                    .unwrap_or_default();
+                format!("Delete this sandbox? Everything in it is lost{lost}.{user}")
+            }
+            (Ending::Container { compose, .. }, _) => {
+                let again = compose
+                    .as_ref()
+                    .map(|project| format!(" The next docker compose up in {project} makes it again."))
+                    .unwrap_or_default();
+                format!("Delete this container? Only the container goes; its volumes stay.{again}")
+            }
             _ if item.ending.as_ref() != Some(ending) => "End this program?".to_owned(),
             (_, Detail::Agent { .. }) => "End this agent? What it did so far stays saved in its session.".to_owned(),
             (_, Detail::Model { .. }) => "End it? The models it holds leave memory.".to_owned(),
             _ => "End it?".to_owned(),
+        };
+        let yes = match ending {
+            Ending::Sandbox { .. } | Ending::Container { .. } => "Yes, delete it",
+            _ => "Yes, end it",
         };
         Some(
             column![
                 space().height(look::S8),
                 fact(question, ON_VIEW).wrapping(Wrapping::WordOrGlyph),
                 row![
-                    press("Yes, end it", Press::Plain, Message::EndNow),
+                    press(yes, Press::Plain, Message::EndNow),
                     press("No", Press::Plain, Message::KeepIt)
                 ]
                 .spacing(BETWEEN),
@@ -1350,6 +1615,144 @@ impl App {
             .spacing(look::S4)
             .into(),
         )
+    }
+
+    /// What a sandbox or a Docker container may use, as fields to change it, and the yes or no
+    /// before a change is made. Only Heron's sandboxes and Docker containers: those are the
+    /// window's to change. A field shows what the thing has now until something is typed in it.
+    fn limits_part<'a>(&'a self, mut page: Column<'a, Message>, item: &'a Item) -> Column<'a, Message> {
+        let label = |words: &'a str| container(fact(words, ON_VIEW_SOFT)).width(LABEL);
+        // `empty`: what an empty field shows, which is what it means for that limit.
+        let field = |limit: Limit, words: &'a str, now: String, unit: &'a str, empty: &'a str| {
+            let value = self.typed_limits.get(&limit).cloned().unwrap_or(now);
+            row![
+                label(words),
+                text_input(empty, &value)
+                    .on_input(move |typed| Message::Limit(limit, typed))
+                    .on_submit(Message::Change)
+                    .padding(FIELD_PAD)
+                    .size(look::SMALL)
+                    .width(look::S16 * 5.0)
+                    .style(look::field),
+                fact(unit, ON_VIEW_SOFT),
+            ]
+            .spacing(look::S12)
+            .align_y(Center)
+        };
+        let number = |value: Option<u64>| value.map(|value| value.to_string()).unwrap_or_default();
+        let mut fields = Column::new().spacing(look::S8);
+        match (&item.ending, &item.detail) {
+            (Some(Ending::Sandbox { .. }), Detail::Incus { limits, .. }) => {
+                let minutes_left = number(self.seconds_left(item).map(|left| left / 60));
+                fields = fields
+                    .push(field(
+                        Limit::Cpus,
+                        "Processors",
+                        number(limits.cpus.map(u64::from)),
+                        "",
+                        "",
+                    ))
+                    .push(field(
+                        Limit::Memory,
+                        "Memory",
+                        limits.memory_mib.map(change::gb).unwrap_or_default(),
+                        "GB",
+                        "",
+                    ))
+                    .push(field(
+                        Limit::Disk,
+                        "Disk",
+                        number(limits.disk_gib),
+                        "GB, it can only grow",
+                        "",
+                    ))
+                    .push(field(Limit::Minutes, "Time left", minutes_left, "minutes", ""));
+            }
+            (Some(Ending::Container { name, .. }), Detail::Docker { .. }) => {
+                // Until its view has read them, there is nothing to show them against.
+                let Some(now) = self.docker_limits(name) else {
+                    return page;
+                };
+                let cpus = now.cpus.map(|cpus| cpus.to_string()).unwrap_or_default();
+                let memory = now.memory_mib.map(change::gb).unwrap_or_default();
+                let picked = self.typed_limits.get(&Limit::Restart).unwrap_or(&now.restart);
+                let chosen = change::RESTART.into_iter().find(|policy| policy == picked);
+                let restart = pick_list(change::RESTART, chosen, |policy: &str| {
+                    Message::Limit(Limit::Restart, policy.to_owned())
+                })
+                .padding(FIELD_PAD)
+                .text_size(look::SMALL)
+                .font(look::DEFAULT_FONT)
+                .width(look::S32 * 5.0)
+                .style(look::list)
+                .menu_style(look::menu);
+                fields = fields
+                    .push(field(Limit::Cpus, "Processors", cpus, "", "no limit"))
+                    .push(field(Limit::Memory, "Memory", memory, "GB", "no limit"))
+                    .push(row![label("Restart"), restart].spacing(look::S12).align_y(Center));
+            }
+            _ => return page,
+        }
+        page = page.push(heading("What it may use"));
+        page = page.push(fields).push(space().height(look::S12)).push(press(
+            "Save changes",
+            Press::Plain,
+            Message::Change,
+        ));
+        if let Some((of, edit)) = &self.changing
+            && *of == item.id
+        {
+            page = page.push(
+                column![
+                    space().height(look::S8),
+                    fact(self.change_question(item, edit), ON_VIEW).wrapping(Wrapping::WordOrGlyph),
+                    row![
+                        press("Yes, change it", Press::Plain, Message::ChangeNow),
+                        press("No", Press::Plain, Message::KeepIt)
+                    ]
+                    .spacing(BETWEEN),
+                ]
+                .spacing(look::S4),
+            );
+        }
+        if let Some(words) = said(&self.changed, item) {
+            page = page
+                .push(space().height(look::S8))
+                .push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
+        }
+        page
+    }
+
+    /// The question before `edit` is made to `item`: what it becomes, and what a restart, a
+    /// snapshot or `docker compose` has to do with it.
+    fn change_question(&self, item: &Item, edit: &Edit) -> String {
+        let mut question = format!("Change it to {}?", change::words(edit));
+        match (edit, &item.detail, &item.ending) {
+            (Edit::Sandbox { change, .. }, Detail::Incus { limits, snapshots, .. }, _) => {
+                if item.isolation == Isolation::Vm {
+                    if change.cpus.zip(limits.cpus).is_some_and(|(asked, now)| asked > now) {
+                        question.push_str(" A virtual machine takes on added processors only after a restart.");
+                    }
+                    if change.disk_gib.is_some() {
+                        question.push_str(" Its own file system grows into the larger disk after a restart.");
+                    }
+                }
+                let limits_changed = change.cpus.is_some() || change.memory_mib.is_some() || change.disk_gib.is_some();
+                if limits_changed && !snapshots.is_empty() {
+                    question.push_str(" Restoring one of its snapshots brings its old limits back.");
+                }
+            }
+            (Edit::Container { .. }, _, Some(Ending::Container { compose, .. })) => {
+                question.push_str(" It takes effect at once.");
+                if let Some(project) = compose {
+                    question.push_str(&format!(
+                        " The next docker compose up in {project} may make the container again from its file, without this change."
+                    ));
+                }
+            }
+            _ => {}
+        }
+        question
     }
 
     /// One question an agent waits on an answer to. An agent in a terminal takes the answer
@@ -1725,14 +2128,52 @@ fn dial(meter: &Meter, colour: Color, short: bool) -> Element<'_, Message> {
         .into()
 }
 
-/// The first line of a card: the dash of what the thing is doing, and its name.
-fn card_name<'a>(name_of: &str, of: Square, column_width: f32) -> Element<'a, Message> {
-    let room = column_width - 2.0 * PAD - INDENT;
+/// The words of `outcome` when they are about `item`'s view.
+fn said<'a>(outcome: &'a Option<(String, String)>, item: &Item) -> Option<&'a str> {
+    outcome
+        .as_ref()
+        .filter(|(of, words)| *of == item.id && !words.is_empty())
+        .map(|(_, words)| words.as_str())
+}
+
+/// The first line of a card: the dash of what the thing is doing, its name, and the control
+/// that folds the card (`fold`: its key, and whether it is folded). `lit` is how far the dash
+/// shows: it blinks while the thing is in use.
+fn card_name<'a>(
+    name_of: &str,
+    of: Square,
+    column_width: f32,
+    lit: f32,
+    fold: Option<(String, bool)>,
+) -> Element<'a, Message> {
+    let control = fold.map(|(key, folded)| fold_control(key, folded, of));
+    let room = column_width - 2.0 * PAD - INDENT - if control.is_some() { FOLD + look::S8 } else { 0.0 };
     row![
-        container(of.dash()).width(INDENT).height(24).align_y(Center),
-        container(name(cut(name_of, look::fits(room, look::BODY)), Tone::Card(of))).clip(true),
+        container(of.dash(lit)).width(INDENT).height(24).align_y(Center),
+        container(name(cut(name_of, look::fits(room, look::BODY)), Tone::Card(of)))
+            .width(Fill)
+            .clip(true),
     ]
+    .push(control)
+    .spacing(0)
+    .align_y(Center)
     .into()
+}
+
+/// The control at the right of a card's name that folds the card or opens it again. It is a
+/// button inside the card's own button, and keeps its clicks to itself.
+fn fold_control<'a>(key: String, folded: bool, of: Square) -> Element<'a, Message> {
+    let mark = canvas(graph::Chevron { folded, of }).width(look::S12).height(look::S12);
+    let control = button(mark)
+        .padding(look::S4)
+        .style(look::fold(of))
+        .on_press(Message::Fold(key.clone()));
+    container(control).id(fold_id(&key)).into()
+}
+
+/// What the fold control of the card `key` is known by, to find it in tests.
+fn fold_id(key: &str) -> iced::widget::Id {
+    iced::widget::Id::from(format!("fold {key}"))
 }
 
 /// The facts of a card, in a hollow pressed into it, so that they stand apart from its name.
@@ -1848,6 +2289,22 @@ fn background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> i
     }
 }
 
+/// A whole number of 1 or more, typed into the limit called `what`.
+fn whole(text: &str, what: &str) -> Result<u32, String> {
+    match text.parse() {
+        Ok(count) if count >= 1 => Ok(count),
+        _ => Err(format!("{what} must be a whole number of 1 or more.")),
+    }
+}
+
+/// GB typed into the limit called `what`, in MiB.
+fn mib(text: &str, what: &str) -> Result<u64, String> {
+    match text.parse::<f64>() {
+        Ok(gb) if gb > 0.0 && gb.is_finite() => Ok((gb * GB as f64).round() as u64),
+        _ => Err(format!("{what} must be a number of GB above 0, like 2 or 1.5.")),
+    }
+}
+
 /// What kind of thing it is, in a word or two.
 fn what(item: &Item) -> &'static str {
     match (&item.detail, item.isolation) {
@@ -1922,7 +2379,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::model::{Source, Trace, Uses, Worker};
+    use crate::model::{Limits, Source, Trace, Uses, Worker};
 
     /// One simulated window at a time: two at once on the graphics card end the test program.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1963,8 +2420,59 @@ mod tests {
                 task: Some("build the parser".to_owned()),
                 expires_at: None,
                 snapshots: Vec::new(),
+                limits: Limits {
+                    cpus: Some(2),
+                    memory_mib: Some(2048),
+                    disk_gib: Some(10),
+                },
             },
-            ending: None,
+            ending: Some(Ending::Sandbox { name: name.to_owned() }),
+        }
+    }
+
+    /// A Docker container, of the compose project `compose` when there is one.
+    fn docker(name: &str, compose: Option<&str>) -> Item {
+        Item {
+            id: format!("docker:{name}"),
+            source: Source::Docker,
+            kind: Kind::Machine,
+            isolation: Isolation::Container,
+            name: name.to_owned(),
+            running: true,
+            started_by: "you, by hand".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: "running".to_owned(),
+            active: false,
+            since: None,
+            detail: Detail::Docker {
+                container_id: "0123456789ab".to_owned(),
+                image: "busybox".to_owned(),
+                ports: String::new(),
+            },
+            ending: Some(Ending::Container {
+                name: name.to_owned(),
+                compose: compose.map(str::to_owned),
+            }),
+        }
+    }
+
+    /// A window with `item` on its wall and its view open.
+    fn viewing(item: Item) -> App {
+        let mut app = App::new(Some(Open::Thing(item.id.clone())), Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![item],
+            ..Sight::default()
+        })));
+        app
+    }
+
+    /// Clicks "No" and checks that it sends only `KeepIt`, which sets nothing going.
+    fn says_no(app: &mut App) {
+        let no = clicks(app, "No");
+        assert!(matches!(&no[..], [Message::KeepIt]), "No sent {} messages", no.len());
+        for message in no {
+            assert_eq!(app.update(message).units(), 0, "No set something going");
         }
     }
 
@@ -2218,5 +2726,142 @@ mod tests {
         ] {
             assert!(shows(&app, words), "the panel does not show {words:?}");
         }
+    }
+
+    #[test]
+    fn deleting_a_sandbox_or_a_container_asks_first_and_no_leaves_it_be() {
+        // Even a sandbox that does not run is asked about: what is in it would be lost.
+        let mut stopped = sandbox("debian-13-abc123");
+        stopped.running = false;
+        if let Detail::Incus { snapshots, .. } = &mut stopped.detail {
+            snapshots.push("before".to_owned());
+        }
+        for (item, question) in [
+            (
+                stopped,
+                "Delete this sandbox? Everything in it is lost, and its snapshot.",
+            ),
+            (
+                docker("shop-db-1", Some("shop")),
+                "Delete this container? Only the container goes; its volumes stay. \
+                 The next docker compose up in shop makes it again.",
+            ),
+        ] {
+            let mut app = viewing(item);
+            let delete = clicks(&app, "Delete it");
+            assert!(matches!(&delete[..], [Message::End { .. }]));
+            feed(&mut app, delete);
+            assert!(shows(&app, question), "it does not ask {question:?}");
+            says_no(&mut app);
+            assert!(app.ending.is_none());
+            assert!(!shows(&app, "Yes, delete it"));
+        }
+    }
+
+    #[test]
+    fn a_change_is_asked_about_first_and_no_changes_nothing() {
+        let mut machine = sandbox("debian-13-vm-abc123");
+        machine.isolation = Isolation::Vm;
+        let mut app = viewing(machine);
+        // A disk only grows, and what is typed as it is now changes nothing.
+        feed(
+            &mut app,
+            vec![Message::Limit(Limit::Disk, "8".to_owned()), Message::Change],
+        );
+        assert!(shows(&app, "A disk can only grow: it has 10 GB now."));
+        feed(
+            &mut app,
+            vec![
+                Message::Limit(Limit::Disk, "10".to_owned()),
+                Message::Limit(Limit::Cpus, " 2 ".to_owned()),
+            ],
+        );
+        let save = clicks(&app, "Save changes");
+        assert!(matches!(&save[..], [Message::Change]));
+        feed(&mut app, save);
+        assert!(shows(&app, "Nothing was changed."));
+        assert!(app.changing.is_none());
+
+        feed(
+            &mut app,
+            vec![
+                Message::Limit(Limit::Cpus, "3".to_owned()),
+                Message::Limit(Limit::Memory, "1.5".to_owned()),
+                Message::Change,
+            ],
+        );
+        let asked = Edit::Sandbox {
+            name: "debian-13-vm-abc123".to_owned(),
+            change: heron_core::incus::Change {
+                cpus: Some(3),
+                memory_mib: Some(1536),
+                ..Default::default()
+            },
+        };
+        assert_eq!(app.changing.as_ref().map(|(_, edit)| edit), Some(&asked));
+        assert!(shows(
+            &app,
+            "Change it to 3 processors, 1.5 GB of memory? \
+             A virtual machine takes on added processors only after a restart."
+        ));
+        says_no(&mut app);
+        assert!(app.changing.is_none());
+
+        let mut app = viewing(docker("shop-db-1", Some("shop")));
+        // Nothing to change a container against until its view has read what it may use.
+        assert!(!shows(&app, "Save changes"));
+        app.seen.insert(
+            Want::DockerLimits {
+                name: "shop-db-1".to_owned(),
+            },
+            Seen::Limits(change::DockerLimits {
+                cpus: None,
+                memory_mib: Some(512),
+                restart: "no".to_owned(),
+            }),
+        );
+        feed(
+            &mut app,
+            vec![
+                Message::Limit(Limit::Cpus, "0.5".to_owned()),
+                Message::Limit(Limit::Memory, "0.5".to_owned()),
+                Message::Limit(Limit::Restart, "unless-stopped".to_owned()),
+                Message::Change,
+            ],
+        );
+        assert!(shows(
+            &app,
+            "Change it to 0.5 processors, restart: unless-stopped? It takes effect at once. \
+             The next docker compose up in shop may make the container again from its file, without this change."
+        ));
+        says_no(&mut app);
+        assert!(app.changing.is_none());
+    }
+
+    #[test]
+    fn the_fold_control_folds_a_card_without_opening_its_view() {
+        let item = sandbox("debian-13-abc123");
+        let key = folds::key(&item);
+        let made_by = who(&item);
+        let mut app = App::new(None, Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![item],
+            ..Sight::default()
+        })));
+        assert!(shows(&app, &made_by));
+        let fold = {
+            let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut window = iced_test::simulator(app.view());
+            window.click(fold_id(&key)).expect("a fold control on the card");
+            window.into_messages().collect::<Vec<_>>()
+        };
+        // The card's own click, which would open its view, does not come with it.
+        assert!(matches!(&fold[..], [Message::Fold(folded)] if *folded == key));
+        feed(&mut app, fold);
+        assert!(app.open.is_none());
+        assert!(shows(&app, "debian-13-abc123"));
+        assert!(!shows(&app, &made_by), "a folded card still shows its facts");
+        let _ = app.update(Message::Fold(key));
+        assert!(shows(&app, &made_by));
     }
 }

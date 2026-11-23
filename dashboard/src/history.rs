@@ -201,6 +201,9 @@ fn describe(tool: &str, arguments: &Value) -> String {
         "read_file" => format!("read {}", word("path")),
         "snapshot" => format!("save snapshot {}", word("name")),
         "restore" => format!("go back to snapshot {}", word("name")),
+        // Done by a person from Heron's window, not by an agent.
+        "edit" => format!("from the window: set {}", word("what")),
+        "delete" => format!("from the window: {}", word("what")),
         other => other.replace('_', " "),
     }
 }

@@ -220,7 +220,7 @@ impl Sandbox {
     }
 
     #[tool(
-        description = "Roll a sandbox back to a snapshot. Every change made since the snapshot is lost and all running processes are stopped."
+        description = "Roll a sandbox back to a snapshot. Every change made since the snapshot is lost, except its time limit, which stays as it is now. All running processes are stopped."
     )]
     async fn restore(
         &self,

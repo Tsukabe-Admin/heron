@@ -12,7 +12,9 @@
 //! view where a task for a new agent is written.
 
 mod app;
+mod change;
 mod end;
+mod folds;
 mod form;
 mod graph;
 mod history;
@@ -55,7 +57,7 @@ fn main() -> iced::Result {
     };
     let mode = look::Mode::at_start();
     iced::application(
-        move || app::App::new(open.clone(), mode),
+        move || app::App::new(open.clone(), mode).remembering(folds::Folds::load()),
         app::App::update,
         app::App::view,
     )

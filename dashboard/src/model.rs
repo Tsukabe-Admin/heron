@@ -79,6 +79,19 @@ pub enum Ending {
     UserService { unit: String },
     /// A program the system keeps running. Only root can stop it, so the window says how.
     SystemService { unit: String },
+    /// A sandbox Heron's server made: deleted, with its snapshots.
+    Sandbox { name: String },
+    /// A Docker container: removed; its volumes stay. `compose`: the `docker compose` project
+    /// that made it, which makes it again at its next `up`.
+    Container { name: String, compose: Option<String> },
+}
+
+/// What a machine may use, as far as it is known: what the window can change about it.
+#[derive(Serialize, Clone, Copy, PartialEq, Default, Debug)]
+pub struct Limits {
+    pub cpus: Option<u32>,
+    pub memory_mib: Option<u64>,
+    pub disk_gib: Option<u64>,
 }
 
 /// A question an agent waits on an answer to.
@@ -176,6 +189,7 @@ pub enum Detail {
         /// Seconds since 1970 at which the timer deletes it.
         expires_at: Option<u64>,
         snapshots: Vec<String>,
+        limits: Limits,
     },
     Docker {
         container_id: String,

@@ -7,7 +7,10 @@ use iced::{
     widget::canvas::{self, Cache, Frame, Geometry, LineCap, LineJoin, Path, Stroke, gradient::Linear, path},
 };
 
-use crate::{look, model::Trace};
+use crate::{
+    look::{self, Square},
+    model::Trace,
+};
 
 /// How many samples the width of the waves holds: five minutes, one every two seconds.
 pub const SAMPLES: usize = 150;
@@ -212,6 +215,42 @@ impl<Message> canvas::Program<Message> for Ring {
             center.y + radius * end.to_radians().sin(),
         );
         frame.fill(&Path::circle(knob, RING / 2.0 + 1.5), look::PAPER);
+        vec![frame.into_geometry()]
+    }
+}
+
+/// The mark of a card's fold control: a chevron in the card's ink that points down while the
+/// card is open and to the right while it is folded, as an outline's folds do.
+pub struct Chevron {
+    pub folded: bool,
+    pub of: Square,
+}
+
+impl<Message> canvas::Program<Message> for Chevron {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, theme: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let Point { x, y } = frame.center();
+        let reach = 3.5;
+        let [first, tip, last] = match self.folded {
+            true => [(-reach / 2.0, -reach), (reach / 2.0, 0.0), (-reach / 2.0, reach)],
+            false => [(-reach, -reach / 2.0), (0.0, reach / 2.0), (reach, -reach / 2.0)],
+        }
+        .map(|(dx, dy)| Point::new(x + dx, y + dy));
+        let mark = Path::new(|builder| {
+            builder.move_to(first);
+            builder.line_to(tip);
+            builder.line_to(last);
+        });
+        let stroke = Stroke {
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+                .with_color(look::card_ink(self.of, theme))
+                .with_width(2.0)
+                .with_line_cap(LineCap::Round)
+        };
+        frame.stroke(&mark, stroke);
         vec![frame.into_geometry()]
     }
 }

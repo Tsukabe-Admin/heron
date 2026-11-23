@@ -17,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 use iced::futures::channel::mpsc;
 
 use crate::{
+    change,
     model::{Detail, Isolation, Item},
     sources::{gpu, omp},
 };
@@ -45,6 +46,10 @@ pub enum Want {
     DockerLog {
         name: String,
     },
+    /// What a Docker container may use: its processors, its memory, its restart policy.
+    DockerLimits {
+        name: String,
+    },
     Cards,
     Deeds {
         session_file: String,
@@ -60,6 +65,7 @@ pub enum Seen {
     Lines(Vec<String>),
     Cards(Vec<gpu::Card>),
     Deeds(Vec<omp::Deed>),
+    Limits(change::DockerLimits),
     /// Why there is nothing to show.
     Nothing(String),
 }
@@ -87,9 +93,14 @@ impl Want {
                 }
             }
             Detail::Incus { .. } => Vec::new(),
-            Detail::Docker { .. } => vec![Self::DockerLog {
-                name: item.name.clone(),
-            }],
+            Detail::Docker { .. } => vec![
+                Self::DockerLog {
+                    name: item.name.clone(),
+                },
+                Self::DockerLimits {
+                    name: item.name.clone(),
+                },
+            ],
             Detail::Model { .. } => vec![Self::Cards],
             Detail::Agent { session_file, .. } => session_file
                 .iter()
@@ -105,6 +116,8 @@ impl Want {
         match self {
             Self::Screen { .. } | Self::Deeds { .. } => Duration::from_secs(1),
             Self::Console { .. } | Self::DockerLog { .. } | Self::Cards => Duration::from_secs(2),
+            // It changes only when it is changed, from here or by hand.
+            Self::DockerLimits { .. } => Duration::from_secs(5),
         }
     }
 
@@ -119,6 +132,7 @@ impl Want {
             Self::DockerLog { name } => {
                 printed("docker", &["logs", "--tail", &LINES.to_string(), name]).map(Seen::Lines)
             }
+            Self::DockerLimits { name } => change::docker_limits(name).map(Seen::Limits),
             Self::Cards => gpu::cards().map(Seen::Cards),
             Self::Deeds { session_file } => Ok(Seen::Deeds(omp::latest(session_file, DEEDS))),
         };
@@ -235,7 +249,7 @@ fn plain(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Kind, Source, Uses};
+    use crate::model::{Kind, Limits, Source, Uses};
 
     #[test]
     fn terminal_codes_are_taken_out_of_a_log() {
@@ -268,6 +282,7 @@ mod tests {
             task: None,
             expires_at: None,
             snapshots: Vec::new(),
+            limits: Limits::default(),
         };
         let screen = Want::Screen {
             project: "ai-sandbox".to_owned(),

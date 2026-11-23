@@ -4,10 +4,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use heron_core::incus::Instance;
+use heron_core::incus::{self, Instance};
 
 use crate::{
-    model::{Ask, Detail, Ending, Helper, Isolation, Item, Kind, Loaded, Source, Uses, Worker, plain, two_digits},
+    model::{
+        Ask, Detail, Ending, Helper, Isolation, Item, Kind, Limits, Loaded, Source, Uses, Worker, plain, two_digits,
+    },
     sources::{
         docker::{self, Container},
         gpu,
@@ -375,7 +377,11 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                 network: instance.template().map(|_| instance.internet()),
             },
             now: instance.status.to_lowercase(),
-            active: false,
+            // A sandbox is in use while a command runs in it, which the action log says; any
+            // other machine while it is busy, as a model runtime is.
+            active: instance.template().is_none()
+                && instance.is_running()
+                && load.cpu_percent.is_some_and(|percent| percent >= BUSY_PERCENT),
             since: None,
             detail: Detail::Incus {
                 project: instance.project.clone(),
@@ -383,9 +389,17 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                 task: instance.task().map(str::to_owned),
                 expires_at: instance.expires_at(),
                 snapshots: instance.snapshots().map(str::to_owned).collect(),
+                limits: Limits {
+                    cpus: instance.cpus(),
+                    memory_mib: instance.memory_mib(),
+                    disk_gib: instance.disk_gib(),
+                },
             },
             id,
-            ending: None,
+            // Only the sandboxes of Heron's own project are the window's to delete.
+            ending: (instance.project == incus::PROJECT && instance.template().is_some()).then(|| Ending::Sandbox {
+                name: instance.name.clone(),
+            }),
         });
     }
 
@@ -410,7 +424,7 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                 network: Some(container.has_network()),
             },
             now: container.status.clone(),
-            active: false,
+            active: container.is_running() && load.cpu_percent.is_some_and(|percent| percent >= BUSY_PERCENT),
             since: None,
             detail: Detail::Docker {
                 container_id: container.id.clone(),
@@ -418,7 +432,10 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                 ports: container.ports.clone(),
             },
             id,
-            ending: None,
+            ending: Some(Ending::Container {
+                name: container.name.clone(),
+                compose: container.compose_project().map(str::to_owned),
+            }),
         });
     }
 

@@ -146,11 +146,16 @@ impl Mode {
 
 /// Where the mode picked last is kept: `~/.config/heron/look`.
 fn choice_file() -> Option<PathBuf> {
+    Some(config_dir()?.join("look"))
+}
+
+/// Where the window keeps what it remembers between starts: `~/.config/heron`.
+pub fn config_dir() -> Option<PathBuf> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|folder| folder.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(config.join("heron").join("look"))
+    Some(config.join("heron"))
 }
 
 /// What the desktop prefers, as it tells every program through its settings portal. It is
@@ -356,11 +361,12 @@ impl Square {
     }
 
     /// The dash before the name. Red is never a ground for words: it only marks what ended.
-    pub fn dash<'a, Message: 'a>(self) -> Element<'a, Message> {
+    /// `lit`, from 0 (out) to 1 (full), is how far it shows: a thing in use blinks its dash.
+    pub fn dash<'a, Message: 'a>(self, lit: f32) -> Element<'a, Message> {
         match self {
-            Self::Stopped => dash(Tone::Soft, false),
-            Self::Ended => dash(Tone::Fixed(RED), true),
-            _ => dash(Tone::Card(self), true),
+            Self::Stopped => dash(Tone::Soft, false, lit),
+            Self::Ended => dash(Tone::Fixed(RED), true, lit),
+            _ => dash(Tone::Card(self), true, lit),
         }
     }
 
@@ -368,7 +374,7 @@ impl Square {
     /// ended by itself, since its card is the same as a stopped one's.
     pub fn sample<'a, Message: 'a>(self) -> Element<'a, Message> {
         if self == Self::Ended {
-            return dash(Tone::Fixed(RED), true);
+            return dash(Tone::Fixed(RED), true, 1.0);
         }
         container(space())
             .width(Length::Fixed(12.0))
@@ -452,13 +458,13 @@ pub fn typed_linked<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
 }
 
 /// The dash of the logo's name, before the name of a thing: filled for what runs, an
-/// outline for what does not.
-fn dash<'a, Message: 'a>(tone: Tone, filled: bool) -> Element<'a, Message> {
+/// outline for what does not. `lit` is how far it shows, from 0 to 1.
+fn dash<'a, Message: 'a>(tone: Tone, filled: bool, lit: f32) -> Element<'a, Message> {
     container(space())
         .width(Length::Fixed(S12))
         .height(Length::Fixed(S4))
         .style(move |theme: &Theme| {
-            let ink = tone.of(palette(theme));
+            let ink = tone.of(palette(theme)).scale_alpha(lit);
             container::Style {
                 background: filled.then_some(Background::Color(ink)),
                 border: Border {
@@ -468,6 +474,30 @@ fn dash<'a, Message: 'a>(tone: Tone, filled: bool) -> Element<'a, Message> {
                 },
                 ..Default::default()
             }
+        })
+        .into()
+}
+
+/// How large the live sign is.
+pub const LIVE: f32 = S12;
+
+/// The live sign beside a heading: a small round light in the green of what is at work, lit
+/// (a step towards white, so it shows on the dark wall and the navy panel too) inside a rim of
+/// the green itself (so it shows on the light grey wall). `lit`, from 0 to 1, is how far it
+/// shows while it blinks.
+pub fn live<'a, Message: 'a>(lit: f32) -> Element<'a, Message> {
+    container(space())
+        .width(Length::Fixed(LIVE))
+        .height(Length::Fixed(LIVE))
+        .style(move |_: &Theme| container::Style {
+            background: Some(mixed(GREEN, Color::WHITE, 0.3).scale_alpha(lit).into()),
+            border: Border {
+                color: GREEN.scale_alpha(lit),
+                width: 2.0,
+                radius: (LIVE / 2.0).into(),
+            },
+            snap: true,
+            ..Default::default()
         })
         .into()
 }
@@ -551,6 +581,31 @@ pub fn card(of: Square) -> impl Fn(&Theme, button::Status) -> button::Style {
             text_color: of.ink(palette),
             border: border::rounded(ROUND_CARD),
             shadow,
+            snap: true,
+        }
+    }
+}
+
+/// The ink everything on a card of `of` is written in, for what is drawn rather than written.
+pub fn card_ink(of: Square, theme: &Theme) -> Color {
+    of.ink(palette(theme))
+}
+
+/// The control that folds a card: only its mark shows, until the pointer comes, when a round
+/// shade of the card's ink lies under it; pressed, a little more.
+pub fn fold(of: Square) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let ink = of.ink(palette(theme));
+        let under = match status {
+            button::Status::Hovered => Some(ink.scale_alpha(0.14)),
+            button::Status::Pressed => Some(ink.scale_alpha(0.24)),
+            _ => None,
+        };
+        button::Style {
+            background: under.map(Background::Color),
+            text_color: ink,
+            border: border::rounded(ROUND_PLATE),
+            shadow: Shadow::default(),
             snap: true,
         }
     }

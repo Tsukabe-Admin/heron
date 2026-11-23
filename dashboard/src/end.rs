@@ -5,6 +5,7 @@ use std::{io, process::Command, thread, time::Duration};
 use anyhow::{Context, Result, bail};
 
 use crate::{
+    change,
     model::Ending,
     sources::{procs, workers},
     worker::{Order, Phase},
@@ -47,6 +48,8 @@ pub fn end(ending: &Ending) -> Result<String> {
         Ending::SystemService { unit } => {
             bail!("The system keeps it running; only root can stop it: sudo systemctl stop {unit}")
         }
+        Ending::Sandbox { name } => change::delete_sandbox(name),
+        Ending::Container { name, .. } => change::remove_container(name),
     }
 }
 

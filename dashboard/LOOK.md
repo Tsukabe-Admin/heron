@@ -50,17 +50,28 @@ in both.
    on a second; headings, cards, the top line and the key share the wall's left edge.
 8. **A dash stands before every name**: the dash of the logo's name. Filled for what runs, an
    outline for what does not, red for what ended by itself. So what runs and what does not
-   are told apart by shape too, not by colour alone.
+   are told apart by shape too, not by colour alone. While a thing is in use (rule 10), its
+   dash fades out and back.
 9. **What can be clicked answers the pointer.** A card or a button gets a little lighter and
    rises (its shadow grows) under the pointer, and gets darker and sinks while it is pressed.
    A card keeps its colour through this: the colour is what the thing is doing.
-10. **Nothing moves by itself, but for the panel.** The window is still until something on
-    this PC changes or the pointer comes. The waves of the panel move on by one step every
-    two seconds; the text cursor blinks in a field.
+10. **Nothing moves by itself, but for the panel and what is in use.** The window is still
+    until something on this PC changes or the pointer comes. The waves of the panel move on by
+    one step every two seconds; the text cursor blinks in a field. While something is really
+    in use, a small round light beside the name "Heron" fades slowly out and back, and so does
+    the dash before the name of each thing in use: a glance tells that work is going on, and
+    where. In use is measured, never guessed: an agent at work; a sandbox with a command
+    running in it (from the action log); a Docker container or another Incus machine that used
+    5 % of a processor or more over the last two seconds. One fade takes 1.6 seconds, in eight
+    steps of 200 ms, far under the three flashes a second that can hurt. Nothing ticks while
+    nothing is in use, and the window draws only at those steps, never on every frame of the
+    screen. The light is the green of rule 2 lit 30 % towards white, inside a two-pixel rim of
+    the green, so that it shows on both walls.
 11. **What does something is a button.** In a view one button is yellow and raised: the one
     thing to do next ("Answer", "Start"). The others lie flat in the view. Words that only
-    lead to another view are yellow words. Whatever ends something asks first, in words, and
-    waits for "Yes, end it".
+    lead to another view are yellow words. Whatever ends or deletes something, or changes what
+    it may use, asks first, in words that say what is lost and what follows, and waits for
+    "Yes, end it", "Yes, delete it" or "Yes, change it"; "No" leaves everything as it was.
 12. **A field is a hollow, and so are a card's facts.** A field lies a step darker than its
     view, with round corners and no frame; the text cursor says which field is being typed
     into. Under a card's name its facts lie in a hollow pressed into the card: the card's
@@ -101,6 +112,12 @@ in both.
     Space shows what belongs together: a heading is 16 from its cards, two cards 12 apart,
     two sections of the wall 32; in a view the name of a part has 24 above it and 8 below.
     Text never touches a drawn shape: what stands inside a ring keeps clear of it at any width.
+18. **A card folds to its name.** At the right of a card's name a small chevron folds the
+    card: its hollow goes, and only the dash and the name stay. It points down while the card
+    is open and to the right while it is folded, in the card's ink; under the pointer a round
+    shade of that ink lies under it. A click on it only folds, and never opens the view. What
+    is folded is kept in `~/.config/heron/folded` (the 200 newest), by a name that outlives
+    the thing's process: an agent by its harness and folder, a model runtime by its kind.
 
 ## Not allowed
 
@@ -138,13 +155,21 @@ distances off a four-pixel grid, headings at different distances from their card
 off hard at the key and "GiB" beside "GB". Rule 17 and the two groups of rule 13 came from
 it; of three glass finishes they picked the clear one (`pictures/studies/glass-*.png`).
 
-- **Layout:** at the top of the wall the app's picture and name, one line that says what is
-  going on, and the two ways to something new; under them the panel, the waves taking about
-  three fifths of its width and the dials the rest. Then, when an agent asks
-  something, a row with one card for each question. Then three columns, one for each way a
-  thing can be kept apart from the rest of the PC; further right means further apart. At
+On 2026-11-23 the user asked for a light that tells that something is in use, for cards that
+fold, and for changing and deleting sandboxes and Docker containers from their view. Of the
+studies (`pictures/studies/live-*.png`) they picked the light beside the name over one on the
+panel's heading, and the slow fade over a hard on and off.
+
+- **Layout:** at the top of the wall the app's picture and name (with the light of rule 10
+  beside it while something is in use), one line that says what is going on, and the two
+  ways to something new; under them the panel, the waves taking about three fifths of its
+  width and the dials the rest. Then, when an agent asks something, a row with one card for
+  each question. Then three columns, one for each way a thing can be kept apart from the
+  rest of the PC; further right means further apart. At
   the foot, the key. The view of a clicked thing is a navy sheet at the right, standing
   higher than the cards; in a window narrower than 1150 pixels it takes the place of the wall.
+  The view of a sandbox or a Docker container lists what it may use as fields, with "Save
+  changes" under them, and "Delete it" beside its other buttons.
 - **Colours:** those of rule 2 and rule 16, and the tones made from them: `#434b46` and
   `#b1b8b3`, the softer ink on the light grey and on the dark wall; `#b9c3dc`, the softer one
   in a view and on the panel; `#1a2d58`, what a field lies in and the empty part of a dial;
@@ -152,7 +177,8 @@ it; of three glass finishes they picked the clear one (`pictures/studies/glass-*
   `#d3d6d1` and `#2f3532`, where the switch lies under the pointer; `#101512` and black,
   what shadows are made of. A card's hollow is its colour mixed with 11 % black, the shade
   under its upper lip with 38 % black (two pixels), its lower lip with 30 % white (one
-  pixel). A darker floor would leave ink on the mint hollow under 5.5 to 1.
+  pixel). A darker floor would leave ink on the mint hollow under 5.5 to 1. `#659079`, the
+  light of rule 10, too small to be a ground.
 - **The panel's numbers:** sampled every two seconds, 150 samples (five minutes) kept. How
   busy the processor is comes from `/proc/stat`; the cards from one `nvidia-smi` that keeps
   running and prints a line per card every two seconds (about 0.1 % of a core); the PC's
@@ -177,13 +203,18 @@ does not confuse it: a ground with some of the shadow's colour mixed in is still
 ground. A view of a virtual machine shows that machine's screen, which has colours of its
 own: such a picture is measured with `--screen`. The pictures are taken of the real window
 with init-native's `tools/shot.py`, in the light grey mode, and the dark ones as
-`*-dark.png`. The ones it last passed on are in `pictures/`.
+`*-dark.png`. A state that needs clicks (a question, a refusal) is drawn by Iced's own
+simulator from real data at twice the size, and halved, four pixels into one, before it is
+measured, since the measurer counts in the window's own pixels. The ones it last passed on
+are in `pictures/`.
 
-Five tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
+Eight tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
 ink on every ground it is used on, in both modes, at rest, under the pointer, pressed and in
 a card's hollow; in `src/app.rs`, one says which colour a thing gets for what it does, one
-that the switch puts the window in the other mode, and one that the panel names each wave
-and each dial; in `src/graph.rs`, one that no piece of a wave swings past its two samples.
+that the switch puts the window in the other mode, one that the panel names each wave and
+each dial, two that deleting and changing ask first and that "No" sets nothing going, and one
+that the fold control folds a card without opening its view; in `src/graph.rs`, one that no
+piece of a wave swings past its two samples.
 On the navy panel, mint and pink are only ever drawn, never written, and the measurer leaves
 them out; a window too short to show whole lines at its foot is measured without them.
 

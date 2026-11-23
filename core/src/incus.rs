@@ -376,6 +376,10 @@ pub struct Instance {
     kind: String,
     #[serde(default)]
     config: BTreeMap<String, String>,
+    /// The instance's own devices (not those of its profiles): a sandbox has its root disk
+    /// here, with its size.
+    #[serde(default)]
+    devices: BTreeMap<String, BTreeMap<String, String>>,
     state: Option<State>,
     snapshots: Option<Vec<Named>>,
 }
@@ -474,6 +478,98 @@ impl Instance {
     pub fn tern_pane(&self) -> Option<u64> {
         self.config.get(KEY_TERN_PANE)?.parse().ok()
     }
+
+    /// How many processors it may use.
+    pub fn cpus(&self) -> Option<u32> {
+        self.config.get("limits.cpu")?.parse().ok()
+    }
+
+    /// How much memory it may use, in MiB.
+    pub fn memory_mib(&self) -> Option<u64> {
+        mib(self.config.get("limits.memory")?)
+    }
+
+    /// How large its root disk is, in GiB.
+    pub fn disk_gib(&self) -> Option<u64> {
+        mib(self.devices.get("root")?.get("size")?).map(|mib| mib >> 10)
+    }
+}
+
+/// A size as Incus writes it, `2048MiB` or `10GiB`, in MiB.
+fn mib(size: &str) -> Option<u64> {
+    let (number, unit) = size.split_at(size.find(|c: char| !c.is_ascii_digit())?);
+    let number: u64 = number.parse().ok()?;
+    match unit {
+        "MiB" => Some(number),
+        "GiB" => Some(number << 10),
+        _ => None,
+    }
+}
+
+/// What a person changes about a sandbox: each part that is `Some` is set.
+#[derive(Clone, PartialEq, Default, Debug)]
+pub struct Change {
+    pub cpus: Option<u32>,
+    pub memory_mib: Option<u64>,
+    /// A root disk only grows: the caller checks that it is larger than before.
+    pub disk_gib: Option<u64>,
+    /// When the timer deletes it, in seconds since 1970.
+    pub expires_at: Option<u64>,
+}
+
+/// The whole `incus` command lines that make `change` to the sandbox `id`, in the order they
+/// run: its settings at once, then its root disk. Each is confined to the sandboxes' project.
+pub fn change_lines(id: &str, change: &Change) -> Vec<Vec<String>> {
+    let settings: Vec<String> = [
+        change.cpus.map(|cpus| format!("limits.cpu={cpus}")),
+        change.memory_mib.map(|mib| format!("limits.memory={mib}MiB")),
+        change.expires_at.map(|at| format!("{KEY_EXPIRES_AT}={at}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut lines = Vec::new();
+    if !settings.is_empty() {
+        lines.push(scoped(
+            ["config", "set", id].into_iter().map(String::from).chain(settings),
+        ));
+    }
+    if let Some(gib) = change.disk_gib {
+        let disk = ["config", "device", "set", id, "root"].map(String::from);
+        lines.push(scoped(disk.into_iter().chain([format!("size={gib}GiB")])));
+    }
+    lines
+}
+
+/// The whole `incus` command line that deletes the sandbox `id`, snapshots and all.
+pub fn delete_line(id: &str) -> Vec<String> {
+    scoped(["delete", "--force", id].map(String::from))
+}
+
+fn scoped(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    ["--project", PROJECT]
+        .map(String::from)
+        .into_iter()
+        .chain(args)
+        .collect()
+}
+
+/// Runs a whole command line made by this module; Incus's own words when it refuses.
+async fn admin_line(line: &[String], what: &str) -> Result<()> {
+    let out = run_in(&[], line, None, SHORT, ADMIN).await?;
+    if out.code != Some(0) || out.deadline_hit {
+        return Err(failure(out, what));
+    }
+    Ok(())
+}
+
+/// Makes `change` to the sandbox `id`.
+pub async fn change(id: &str, change: &Change) -> Result<()> {
+    check_env_id(id)?;
+    for line in change_lines(id, change) {
+        admin_line(&line, "Incus did not make the change").await?;
+    }
+    Ok(())
 }
 
 pub async fn list() -> Result<Vec<Instance>> {
@@ -706,8 +802,12 @@ pub async fn snapshot_create(id: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Restores a snapshot. A snapshot holds the sandbox's settings as they were, its time limit
+/// among them; the limit it has now is put back afterwards, so that going back in time does not
+/// give it more or less of it.
 pub async fn snapshot_restore(id: &str, name: &str) -> Result<()> {
     check_env_id(id)?;
+    let expires_at = instance(id).await?.expires_at();
     admin(
         &["snapshot", "restore", id, name],
         None,
@@ -715,13 +815,18 @@ pub async fn snapshot_restore(id: &str, name: &str) -> Result<()> {
         "could not restore the snapshot",
     )
     .await?;
-    Ok(())
+    let keep = Change {
+        expires_at,
+        ..Change::default()
+    };
+    change(id, &keep)
+        .await
+        .context("restored, but could not put its time limit back")
 }
 
 pub async fn delete(id: &str) -> Result<()> {
     check_env_id(id)?;
-    admin(&["delete", "--force", id], None, SHORT, "could not delete the sandbox").await?;
-    Ok(())
+    admin_line(&delete_line(id), "could not delete the sandbox").await
 }
 
 #[cfg(test)]
@@ -770,5 +875,41 @@ mod tests {
         assert_eq!(target(r"/tmp/odd\name").unwrap(), r"win-1/tmp/odd\name");
         assert!(target(r"D:\data\a.txt").unwrap_err().contains("only drive C:"));
         assert!(target(r"work\a.txt").unwrap_err().contains("must be absolute"));
+    }
+
+    #[test]
+    fn a_change_and_a_delete_are_whole_command_lines_in_the_sandboxes_project() {
+        let line = |words: &str| words.split(' ').map(String::from).collect::<Vec<_>>();
+        let change = Change {
+            cpus: Some(2),
+            memory_mib: Some(4096),
+            disk_gib: Some(14),
+            expires_at: Some(1_795_400_000),
+        };
+        assert_eq!(
+            change_lines("debian-13-ab12cd", &change),
+            [
+                line(
+                    "--project ai-sandbox config set debian-13-ab12cd limits.cpu=2 limits.memory=4096MiB user.heron.expires_at=1795400000"
+                ),
+                line("--project ai-sandbox config device set debian-13-ab12cd root size=14GiB"),
+            ]
+        );
+        let only_disk = Change {
+            disk_gib: Some(12),
+            ..Change::default()
+        };
+        assert_eq!(
+            change_lines("x", &only_disk),
+            [line("--project ai-sandbox config device set x root size=12GiB")]
+        );
+        assert!(change_lines("x", &Change::default()).is_empty());
+        assert_eq!(
+            delete_line("debian-13-ab12cd"),
+            line("--project ai-sandbox delete --force debian-13-ab12cd")
+        );
+        assert_eq!(mib("2048MiB"), Some(2048));
+        assert_eq!(mib("10GiB"), Some(10_240));
+        assert_eq!(mib("10GB"), None);
     }
 }
