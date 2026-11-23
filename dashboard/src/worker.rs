@@ -16,7 +16,7 @@ use std::{
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{ChildStdin, Command, Stdio},
+    process::{ChildStdin, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -29,7 +29,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::model::{Ask, Prompt};
+use crate::{
+    harness::Harness,
+    model::{Ask, Prompt},
+};
 
 /// How long OMP has to finish once its input is closed, and then once it is asked to stop.
 const CLOSING: Duration = Duration::from_secs(10);
@@ -50,6 +53,12 @@ pub struct Report {
     pub folder: String,
     /// What it was asked to do.
     pub task: String,
+    /// The program that works on it.
+    #[serde(default)]
+    pub harness: Harness,
+    /// The model it was told to use; `None` when it picks its own.
+    #[serde(default)]
+    pub model: Option<String>,
     /// Seconds since 1970.
     pub started_at: u64,
     pub session_file: Option<String>,
@@ -201,9 +210,11 @@ pub fn now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-/// The keeper: `heron --worker <id> <folder>`, with the task on its standard input. Runs
-/// until OMP has ended.
-pub fn keep(id: &str, folder: &str) -> Result<()> {
+/// The keeper: `heron --worker <id> <folder> <harness> <model>`, with the task on its standard
+/// input; an empty `model` leaves the choice to the harness. Runs until the harness has ended.
+pub fn keep(id: &str, folder: &str, harness: &str, model: &str) -> Result<()> {
+    let harness = Harness::from_key(harness).with_context(|| format!("no harness is called {harness}"))?;
+    let model = (!model.is_empty()).then_some(model);
     let mut task = String::new();
     io::stdin()
         .read_to_string(&mut task)
@@ -223,6 +234,8 @@ pub fn keep(id: &str, folder: &str) -> Result<()> {
             omp: None,
             folder: folder.to_owned(),
             task: task.trim().to_owned(),
+            harness,
+            model: model.map(str::to_owned),
             started_at: now,
             session_file: None,
             phase: Phase::Starting,
@@ -243,9 +256,8 @@ pub fn keep(id: &str, folder: &str) -> Result<()> {
         .with_context(|| format!("could not listen on {}", keeper.socket_file.display()))?;
     fs::set_permissions(&keeper.socket_file, fs::Permissions::from_mode(0o600))?;
 
-    let mut command = Command::new("omp");
+    let mut command = harness.command(folder, model);
     command
-        .args(["--mode", "rpc-ui", "--cwd", folder])
         .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -476,6 +488,8 @@ mod tests {
             omp: Some(2),
             folder: "/home/u/work".to_owned(),
             task: "tidy the parser".to_owned(),
+            harness: Harness::Omp,
+            model: None,
             started_at: 100,
             session_file: None,
             phase: Phase::Starting,
@@ -523,6 +537,17 @@ mod tests {
         );
         assert_eq!((report.phase, report.since), (Phase::Waiting, 213));
         assert_eq!(report.said.as_deref(), Some("Blue"));
+    }
+
+    /// Reports written before a harness and a model could be picked are still read.
+    #[test]
+    fn a_report_from_before_the_picker_means_omp_on_its_own_model() {
+        let mut old = serde_json::to_value(report()).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        fields.remove("harness");
+        fields.remove("model");
+        let read: Report = serde_json::from_value(old).unwrap();
+        assert_eq!((read.harness, read.model), (Harness::Omp, None));
     }
 
     #[test]

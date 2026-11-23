@@ -128,6 +128,8 @@ pub enum Prompt {
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct Worker {
     pub id: String,
+    /// The model it was told to use; `None` when it picks its own.
+    pub model: Option<String>,
     /// What it was asked to do.
     pub task: String,
     /// What it said when it last finished a turn.

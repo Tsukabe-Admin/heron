@@ -17,6 +17,7 @@ mod end;
 mod folds;
 mod form;
 mod graph;
+mod harness;
 mod history;
 mod holding;
 mod look;
@@ -39,7 +40,7 @@ fn main() -> iced::Result {
             Ok(())
         })),
         ["--view", name] => Some(view_of(name).map(|json| println!("{json}"))),
-        ["--worker", id, folder] => Some(worker::keep(id, folder)),
+        ["--worker", id, folder, harness, model] => Some(worker::keep(id, folder, harness, model)),
         _ => None,
     };
     match done {
@@ -58,7 +59,11 @@ fn main() -> iced::Result {
     };
     let mode = look::Mode::at_start();
     iced::application(
-        move || app::App::new(open.clone(), mode).remembering(folds::Folds::load()),
+        move || {
+            let mut app = app::App::new(open.clone(), mode).remembering(folds::Folds::load());
+            let first = app.first_task();
+            (app, first)
+        },
         app::App::update,
         app::App::view,
     )

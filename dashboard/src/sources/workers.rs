@@ -13,7 +13,10 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::worker::{self, Answer, ORDER_TIME, Order, Phase, Report};
+use crate::{
+    harness::Harness,
+    worker::{self, Answer, ORDER_TIME, Order, Phase, Report},
+};
 
 /// Every report there is, by when the agent was started. An agent whose keeper is gone
 /// without a word is shown as ended.
@@ -70,9 +73,10 @@ pub fn order(id: &str, order: &Order) -> Result<()> {
     }
 }
 
-/// Starts an agent on `task` in `folder` and gives back its id. Its keeper runs in a
-/// session of its own, so that closing the window does not end it.
-pub fn start(folder: &str, task: &str) -> Result<String> {
+/// Starts an agent on `task` in `folder` with `harness`, on `model` or on the one the harness
+/// picks itself, and gives back its id. Its keeper runs in a session of its own, so that
+/// closing the window does not end it.
+pub fn start(folder: &str, task: &str, harness: Harness, model: Option<&str>) -> Result<String> {
     ensure!(Path::new(folder).is_dir(), "There is no folder {folder}.");
     ensure!(!task.trim().is_empty(), "Write what it should do.");
     let id = heron_core::random_hex(8)?;
@@ -81,7 +85,7 @@ pub fn start(folder: &str, task: &str) -> Result<String> {
     let mut command = Command::new("/proc/self/exe");
     command
         .arg0("heron")
-        .args(["--worker", &id, folder])
+        .args(["--worker", &id, folder, harness.key(), model.unwrap_or("")])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

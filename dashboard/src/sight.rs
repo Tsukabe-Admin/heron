@@ -266,6 +266,7 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                 asks: report.asks.clone(),
                 worker: Some(Worker {
                     id: report.id.clone(),
+                    model: report.model.clone(),
                     task: report.task.clone(),
                     said: report.said.clone(),
                     ended: report.ended.clone(),
@@ -736,6 +737,8 @@ mod tests {
             omp: Some(81),
             folder: "/home/u/work".to_owned(),
             task: "\n  Pick a colour for the logo\nthen draw it".to_owned(),
+            harness: crate::harness::Harness::Omp,
+            model: Some("openai/b".to_owned()),
             started_at: 900,
             session_file: Some("/sessions/w.jsonl".to_owned()),
             phase: Phase::Working,

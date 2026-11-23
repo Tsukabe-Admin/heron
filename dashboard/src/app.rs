@@ -23,8 +23,8 @@ use iced::{
     futures::channel::{mpsc, oneshot},
     keyboard,
     widget::{
-        Column, Row, button, canvas, center, column, container, image, mouse_area, opaque, pick_list, responsive, row,
-        scrollable, space, stack, text::Wrapping, text_editor, text_input,
+        Column, Row, button, canvas, center, column, combo_box, container, image, mouse_area, opaque, pick_list,
+        responsive, row, scrollable, space, stack, text::Wrapping, text_editor, text_input,
     },
 };
 use serde_json::{Map, Value, json};
@@ -35,6 +35,7 @@ use crate::{
     folds::{self, Folds},
     form::{self, Answers, Form},
     graph,
+    harness::Harness,
     history::{Action, History, Item as Happening, Verdict},
     holding,
     look::{self, FIELD_PAD, Mode, ON_VIEW, ON_VIEW_SOFT, Press, Square, Tone, cut, fact, name, title, typed},
@@ -85,6 +86,8 @@ const LAST_STRETCH: u64 = 120;
 const SHOWN: usize = 24;
 /// How many folders the view for a new task offers to pick from.
 const FOLDERS: usize = 6;
+/// What the model picker says for leaving the choice to the program.
+const DEFAULT_MODEL: &str = "Its own choice";
 /// The two ways out of the wall, at its top, and the names of the views they open.
 const NEW_TASK: &str = "Give an agent a task";
 const LOG: &str = "What agents did in sandboxes";
@@ -167,6 +170,12 @@ pub enum Message {
         pane: u64,
     },
     Folder(String),
+    /// The program picked for the new agent.
+    Harness(Harness),
+    /// The model picked for the new agent; `DEFAULT_MODEL` for the one its program picks.
+    Model(String),
+    /// The models a harness can use, or why they could not be listed.
+    Models(Harness, Result<Vec<String>, String>),
     Task(text_editor::Action),
     Start,
     /// The new agent's id, or why it could not be started.
@@ -250,18 +259,31 @@ pub struct App {
     changing: Option<(String, Edit)>,
     /// The dial whose card stands open over the window, showing what holds its memory.
     inspecting: Option<Gauge>,
+    /// The models each harness can use, as far as they have been asked for.
+    models: HashMap<Harness, Models>,
 }
 
 /// The task for a new agent, while it is written.
 #[derive(Default)]
 struct Draft {
     folder: String,
+    harness: Harness,
+    /// `None`: the one the harness picks itself.
+    model: Option<String>,
     task: text_editor::Content,
     /// Folders to pick from: where agents work now, then the projects changed last.
     folders: Vec<String>,
     problem: Option<String>,
     /// Sent off, and not yet known to have started.
     sending: bool,
+}
+
+/// The models a harness can use, for the picker of the view for a new task.
+enum Models {
+    Loading,
+    /// `DEFAULT_MODEL` first, then the harness's own list.
+    Ready(combo_box::State<String>),
+    Failed(String),
 }
 
 /// What a thing is doing, in words for its card.
@@ -293,6 +315,7 @@ impl App {
             writings: HashMap::new(),
             sent: HashSet::new(),
             draft: Draft::default(),
+            models: HashMap::new(),
             starting: None,
             sayings: HashMap::new(),
             ending: None,
@@ -406,11 +429,15 @@ impl App {
             }
             Message::Open(open) if self.open.as_ref() != Some(&open) => {
                 self.leave_view();
-                if open == Open::NewTask {
-                    self.draft.folders = self.folders();
-                }
+                let loading = match open == Open::NewTask {
+                    true => {
+                        self.draft.folders = self.folders();
+                        self.want_models(self.draft.harness)
+                    }
+                    false => Task::none(),
+                };
                 self.open = Some(open);
-                Task::none()
+                loading
             }
             Message::Open(_) => Task::none(),
             Message::Close => {
@@ -451,6 +478,28 @@ impl App {
             Message::Folder(folder) => {
                 self.draft.folder = folder;
                 self.draft.problem = None;
+                Task::none()
+            }
+            Message::Harness(harness) => {
+                if self.draft.harness != harness {
+                    self.draft.harness = harness;
+                    self.draft.model = None;
+                }
+                self.want_models(harness)
+            }
+            Message::Model(model) => {
+                self.draft.model = (model != DEFAULT_MODEL).then_some(model);
+                Task::none()
+            }
+            Message::Models(harness, listed) => {
+                let models = match listed {
+                    Ok(models) => {
+                        let all = std::iter::once(DEFAULT_MODEL.to_owned()).chain(models).collect();
+                        Models::Ready(combo_box::State::new(all))
+                    }
+                    Err(problem) => Models::Failed(problem),
+                };
+                self.models.insert(harness, models);
                 Task::none()
             }
             Message::Task(action) => {
@@ -608,8 +657,11 @@ impl App {
         self.draft.sending = true;
         let folder = with_home(self.draft.folder.trim());
         let task = self.draft.task.text();
+        let (harness, model) = (self.draft.harness, self.draft.model.clone());
         Task::perform(
-            background(move || workers::start(&folder, &task).map_err(|error| format!("{error:#}"))),
+            background(move || {
+                workers::start(&folder, &task, harness, model.as_deref()).map_err(|error| format!("{error:#}"))
+            }),
             Message::Started,
         )
     }
@@ -695,6 +747,50 @@ impl App {
                 }))
             }
             _ => Ok(None),
+        }
+    }
+
+    /// Asks a harness which models it can use, unless that is known or being asked.
+    fn want_models(&mut self, harness: Harness) -> Task<Message> {
+        if matches!(self.models.get(&harness), Some(Models::Loading | Models::Ready(_))) {
+            return Task::none();
+        }
+        self.models.insert(harness, Models::Loading);
+        Task::perform(
+            background(move || harness.models().map_err(|error| format!("{error:#}"))),
+            move |listed| Message::Models(harness, listed),
+        )
+    }
+
+    /// The first thing to do when the window opens: the view for a new task, when it is the
+    /// one open from the start, needs its list of models.
+    pub fn first_task(&mut self) -> Task<Message> {
+        match self.open == Some(Open::NewTask) {
+            true => self.want_models(self.draft.harness),
+            false => Task::none(),
+        }
+    }
+
+    /// Where the model of a new agent is picked: a list to search, once it has been read.
+    fn model_picker(&self) -> Element<'_, Message> {
+        match self.models.get(&self.draft.harness) {
+            Some(Models::Ready(models)) => {
+                let picked = self.draft.model.clone().unwrap_or_else(|| DEFAULT_MODEL.to_owned());
+                combo_box(models, "Type to search", Some(&picked), Message::Model)
+                    .padding(FIELD_PAD)
+                    .size(look::SMALL)
+                    .font(look::DEFAULT_FONT)
+                    .input_style(look::field)
+                    .menu_style(look::menu)
+                    .into()
+            }
+            Some(Models::Failed(problem)) => fact(
+                format!("Its models could not be listed ({problem}); it will use its own choice."),
+                ON_VIEW,
+            )
+            .wrapping(Wrapping::WordOrGlyph)
+            .into(),
+            Some(Models::Loading) | None => fact("Reading its models…", ON_VIEW_SOFT).into(),
         }
     }
 
@@ -1375,6 +1471,9 @@ impl App {
                     page = self.asked(page, item, ask, *pane, room);
                 }
                 if let Some(worker) = worker {
+                    if let Some(model) = &worker.model {
+                        page = page.push(heading("Its model")).push(typed(model.as_str(), ON_VIEW));
+                    }
                     page = page
                         .push(heading("Its task"))
                         .push(fact(worker.task.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph));
@@ -1947,9 +2046,9 @@ impl App {
         let draft = &self.draft;
         let mut page = column![
             fact(
-                "OMP works on it in the folder you pick, with your usual settings, models, skills and tools. \
-                 It goes on when this window is closed. Its view is where you answer its questions, tell it \
-                 more, or end it.",
+                "The program you pick works on it in the folder you pick, with your usual settings, skills and \
+                 tools. It goes on when this window is closed. Its view is where you answer its questions, \
+                 tell it more, or end it.",
                 ON_VIEW_SOFT
             )
             .wrapping(Wrapping::WordOrGlyph),
@@ -1972,6 +2071,19 @@ impl App {
                 );
             }
         }
+        page = page
+            .push(heading("Program"))
+            .push(
+                pick_list(Harness::ALL, Some(draft.harness), Message::Harness)
+                    .padding(FIELD_PAD)
+                    .text_size(look::SMALL)
+                    .font(look::DEFAULT_FONT)
+                    .width(look::S32 * 5.0)
+                    .style(look::list)
+                    .menu_style(look::menu),
+            )
+            .push(heading("Model"))
+            .push(self.model_picker());
         page = page.push(heading("Task")).push(
             text_editor(&draft.task)
                 .placeholder("What it should do")
@@ -2604,6 +2716,7 @@ mod tests {
                 worker: Some(Worker {
                     id: "ab12".to_owned(),
                     task: "Pick a colour".to_owned(),
+                    model: None,
                     said: None,
                     ended: None,
                 }),
@@ -3021,5 +3134,30 @@ mod tests {
         assert!(!shows(&app, &made_by), "a folded card still shows its facts");
         let _ = app.update(Message::Fold(key));
         assert!(shows(&app, &made_by));
+    }
+
+    /// The picker of a new task's model follows the list the harness gave, and picking "its
+    /// own choice" again leaves the model to the harness.
+    #[test]
+    fn a_new_tasks_model_is_picked_from_the_list_and_can_be_left_to_the_harness() {
+        let mut app = App::new(Some(Open::NewTask), Mode::LightGrey);
+        let _ = app.first_task();
+        assert!(shows(&app, "Reading its models…"));
+        let _ = app.update(Message::Models(
+            Harness::Omp,
+            Ok(vec!["anthropic/a".to_owned(), "openai/b".to_owned()]),
+        ));
+        assert!(!shows(&app, "Reading its models…"));
+        let _ = app.update(Message::Model("openai/b".to_owned()));
+        assert_eq!(app.draft.model.as_deref(), Some("openai/b"));
+        let _ = app.update(Message::Model(DEFAULT_MODEL.to_owned()));
+        assert_eq!(app.draft.model, None);
+
+        // A list that could not be read does not stop an agent from being started.
+        let _ = app.update(Message::Models(Harness::Omp, Err("no omp".to_owned())));
+        assert!(shows(
+            &app,
+            "Its models could not be listed (no omp); it will use its own choice."
+        ));
     }
 }
