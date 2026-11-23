@@ -155,10 +155,10 @@ distances off a four-pixel grid, headings at different distances from their card
 off hard at the key and "GiB" beside "GB". Rule 17 and the two groups of rule 13 came from
 it; of three glass finishes they picked the clear one (`pictures/studies/glass-*.png`).
 
-On 2026-11-23 the user asked for a light that tells that something is in use, for cards that
-fold, and for changing and deleting sandboxes and Docker containers from their view. Of the
-studies (`pictures/studies/live-*.png`) they picked the light beside the name over one on the
-panel's heading, and the slow fade over a hard on and off.
+Later on 2026-11-22 the user asked for a light that tells that something is in use, for
+cards that fold, and for changing and deleting sandboxes and Docker containers from their
+view. Of the studies (`pictures/studies/live-*.png`) they picked the light beside the name
+over one on the panel's heading, and the slow fade over a hard on and off.
 
 - **Layout:** at the top of the wall the app's picture and name (with the light of rule 10
   beside it while something is in use), one line that says what is going on, and the two
