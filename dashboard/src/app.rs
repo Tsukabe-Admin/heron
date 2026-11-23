@@ -830,7 +830,7 @@ impl App {
 
     /// One question above the wall: who asks, what, since when, and where it is answered.
     fn question_entry<'a>(&'a self, item: &'a Item, ask: &'a Ask, column_width: f32) -> Element<'a, Message> {
-        let room = column_width - 2.0 * PAD - INDENT;
+        let room = column_width - 2.0 * PAD - 2.0 * look::HOLLOW_PAD[1];
         let is_open = self.open_thing().is_some_and(|open| open.id == item.id);
         let square = if is_open { Square::Open } else { Square::Asks };
         let ink = Tone::Card(square);
@@ -843,23 +843,11 @@ impl App {
             Detail::Agent { worker: Some(_), .. } => format!("{asked}, answer it here"),
             _ => format!("{asked}, answer it in {}", item.started_by),
         };
-        let lines = column![
-            row![
-                container(square.dash())
-                    .width(INDENT)
-                    .height(24)
-                    .padding(Padding::ZERO.top(10)),
-                container(name(cut(&item.name, look::fits(room, look::BODY)), ink)).clip(true),
-            ],
-            row![
-                space().width(INDENT),
-                container(fact(cut(&words, look::fits(room, look::SMALL)), ink)).clip(true)
-            ],
-            row![
-                space().width(INDENT),
-                container(fact(cut(&place, look::fits(room, look::SMALL)), ink)).clip(true)
-            ],
+        let facts = column![
+            look::status(cut(&words, look::fits(room, look::SMALL)), ink),
+            fact(cut(&place, look::fits(room, look::SMALL)), ink),
         ];
+        let lines = column![card_name(&item.name, square, column_width), hollow(facts, square)];
         container(card(lines, square, item.id.clone()))
             .width(column_width)
             .into()
@@ -867,38 +855,32 @@ impl App {
 
     /// One thing on the wall: a card in the colour of what it is doing. A click opens its view.
     fn thing<'a>(&'a self, item: &'a Item, column_width: f32) -> Element<'a, Message> {
-        let room = column_width - 2.0 * PAD - INDENT;
+        let room = column_width - 2.0 * PAD - 2.0 * look::HOLLOW_PAD[1];
         let doing = self.doing(item);
         let square = self.square(item, &doing);
         let ink = Tone::Card(square);
-        let indented = |line: iced::widget::Text<'a>| row![space().width(INDENT), container(line).clip(true)];
 
-        let mut lines = column![
-            row![
-                container(square.dash())
-                    .width(INDENT)
-                    .height(24)
-                    .padding(Padding::ZERO.top(10)),
-                container(name(cut(&item.name, look::fits(room, look::BODY)), ink)).clip(true),
-            ],
-            indented(fact(
-                cut(
-                    &format!("{}, {}", what(item), doing.words),
-                    look::fits(room, look::SMALL)
-                ),
-                ink,
-            )),
-        ];
+        let mut facts = column![look::status(
+            cut(
+                &format!("{}, {}", what(item), doing.words),
+                look::fits(room, look::SMALL)
+            ),
+            ink,
+        )];
         if let Some((note, is_typed)) = doing.note {
-            lines = lines.push(indented(match is_typed {
+            facts = facts.push(match is_typed {
                 true => typed(cut(&note, look::fits_typed(room)), ink),
                 false => fact(cut(&note, look::fits(room, look::SMALL)), ink),
-            }));
+            });
         }
         if item.running {
-            lines = lines.push(indented(fact(cut(&who(item), look::fits(room, look::SMALL)), ink)));
-            lines = lines.push(indented(fact(numbers(item, true).join("    "), ink)));
+            facts = facts.push(fact(cut(&who(item), look::fits(room, look::SMALL)), ink));
+            let uses = numbers(item, true);
+            if !uses.is_empty() {
+                facts = facts.push(plates(uses, square));
+            }
         }
+        let lines = column![card_name(&item.name, square, column_width), hollow(facts, square)];
         card(lines, square, item.id.clone())
     }
 
@@ -1695,10 +1677,54 @@ fn dial(meter: &Meter, colour: Color) -> Element<'_, Message> {
         .into()
 }
 
+/// The first line of a card: the dash of what the thing is doing, and its name.
+fn card_name<'a>(name_of: &str, of: Square, column_width: f32) -> Element<'a, Message> {
+    let room = column_width - 2.0 * PAD - INDENT;
+    row![
+        container(of.dash())
+            .width(INDENT)
+            .height(24)
+            .padding(Padding::ZERO.top(10)),
+        container(name(cut(name_of, look::fits(room, look::BODY)), Tone::Card(of))).clip(true),
+    ]
+    .into()
+}
+
+/// The facts of a card, in a hollow pressed into it, so that they stand apart from its name.
+fn hollow<'a>(facts: Column<'a, Message>, of: Square) -> Element<'a, Message> {
+    let floor = container(facts.spacing(1).clip(true))
+        .padding(look::HOLLOW_PAD)
+        .width(Fill)
+        .style(look::hollow(of));
+    let shade = container(floor)
+        .padding(Padding::ZERO.top(look::HOLLOW_SHADE_HEIGHT))
+        .style(look::hollow_shade(of));
+    container(shade)
+        .padding(Padding::ZERO.bottom(1))
+        .style(look::hollow_lip(of))
+        .into()
+}
+
+/// What a thing uses, each number on a plate of its own that stands in the card's hollow.
+fn plates<'a>(numbers: Vec<String>, of: Square) -> Element<'a, Message> {
+    let plates = numbers.into_iter().map(|number| {
+        let face = container(fact(number, Tone::Card(of)))
+            .padding(look::PLATE_PAD)
+            .style(look::plate(of));
+        container(face)
+            .padding(Padding::ZERO.top(1))
+            .style(look::plate_rim(of))
+            .into()
+    });
+    container(Row::with_children(plates).spacing(6))
+        .padding(Padding::ZERO.top(4))
+        .into()
+}
+
 /// A card on the wall. Its face is a button that opens the view of `opens`; its rim stands
 /// one pixel above the face.
 fn card<'a>(lines: Column<'a, Message>, of: Square, opens: String) -> Element<'a, Message> {
-    let face = button(lines.spacing(1))
+    let face = button(lines.spacing(8))
         .padding(PAD)
         .width(Fill)
         .style(look::card(of))

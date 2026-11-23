@@ -1,6 +1,7 @@
 <!-- Heron logo: a heron, a wading bird that stands still and watches, on nine colour squares.
-     The name is drawn, not set in a typeface: wide capitals with cut corners, small gaps
-     and two dashes, after the title lettering of the anime Plastic Memories. -->
+     The name is drawn, not set in a typeface: wide capitals with small gaps and two coloured
+     bars, after the title lettering of the anime Plastic Memories, with round ends and
+     corners like the typeface Goji. The bars are as thick as the letters and line up with them. -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 347 100">
 <g transform="scale(0.1953125)">
 <path fill="#223a70" d="M10,174.5V133a123,123 0 0 1 123,-123H174.5V174.5Z"/>
@@ -26,14 +27,16 @@
 <path d="M198.6,293.5L198.6,419M218.4,286.9L232.4,324.9L215.1,341.4" fill="none" stroke="#1f2421" stroke-width="7.8" stroke-linejoin="round"/>
 </g>
 <g transform="translate(118 30) scale(0.4)">
-<g fill="none" stroke="#1f2421" stroke-width="20">
-<path d="M10,0V100M86,0V100M28,50H68"/>
-<path d="M200,10H138L124,24V76L138,90H200"/>
-<path d="M228,27V100M270,10H290L304,24V40L292,52H246"/>
-<path d="M358,10H410L424,24V76L410,90H358L344,76V24Z"/>
+<g fill="none" stroke="#1f2421" stroke-width="22" stroke-linecap="round" stroke-linejoin="round">
+<path d="M10,11V89M86,11V89M40,50H56"/>
+<path d="M189,11H154A30,30 0 0 0 124,41V59A30,30 0 0 0 154,89H189"/>
+<path d="M228,41V89M281,11H283.5A20.5,20.5 0 0 1 304,31.5A20.5,20.5 0 0 1 283.5,52H257M267.6,52L294.9,89"/>
+<path d="M378,11H390A34,34 0 0 1 424,45V55A34,34 0 0 1 390,89H378A34,34 0 0 1 344,55V45A34,34 0 0 1 378,11Z"/>
+<path d="M462,89V11L542,89V11"/>
 </g>
-<path fill="#1f2421" d="M262,62H288L316,100H290ZM452,0H478L532,73V0H552V100H526L472,27V100H452Z"/>
-<path fill="none" stroke="#f5b61a" stroke-width="13" d="M150,50H206"/>
-<path fill="none" stroke="#23603f" stroke-width="13" d="M210,10H260"/>
+<g fill="none" stroke-width="22" stroke-linecap="round">
+<path stroke="#f5b61a" d="M154,50H189"/>
+<path stroke="#23603f" d="M228,11H251"/>
+</g>
 </g>
 </svg>

@@ -55,10 +55,24 @@ PALETTE = {
     "night": (0x18, 0x1C, 0x1A),
     "dark card": (0x26, 0x2B, 0x28),
 }
+# A card's facts lie in a hollow: the card's colour mixed with this share of black.
+HOLLOW_FLOOR = 0.11
+for card in ("green", "yellow", "pink", "mint", "navy", "white", "dark card"):
+    PALETTE[f"{card} hollow"] = tuple(round(c * (1 - HOLLOW_FLOOR)) for c in PALETTE[card])
 # How many inks a ground may carry. A wall has two strengths; a view (navy) has two and the
 # yellow of words that lead somewhere; the card of what is not running is soft when the thing
-# is stopped and full when it ended by itself; a field has what is typed and its hint.
-MOST_INKS = {"light grey": 2, "night": 2, "navy": 3, "white": 2, "dark card": 2, "well": 2}
+# is stopped and full when it ended by itself, and so is its hollow; a field has what is typed
+# and its hint.
+MOST_INKS = {
+    "light grey": 2,
+    "night": 2,
+    "navy": 3,
+    "white": 2,
+    "dark card": 2,
+    "white hollow": 2,
+    "dark card hollow": 2,
+    "well": 2,
+}
 MOST_INKS_ELSEWHERE = 1
 SHADES = [(0x10, 0x15, 0x12), (0x00, 0x00, 0x00)]  # what shadows are made of, in each mode
 SHADED = ("light grey", "night", "navy")  # the grounds that things stand off, and so throw shadows on
@@ -69,6 +83,7 @@ NEAR = 3  # channels this close are the same colour
 PICTURE_SIDE = 80  # a touching group larger than this both ways is a picture, not text
 SAMPLE_SIDE = 10  # a solid block at least this large both ways is a sample of a colour, not a letter
 LETTERS = 5  # a run needs this many touching groups to be judged
+WORD_TALL = 9  # or, with fewer, to be at least this tall and four times as wide: a word whose letters touch
 TINT = 30  # an ink whose channels differ by more than this, beyond its ground's, is a colour
 GAP = 20  # grey levels further apart than this are different strengths of ink
 NEXT_SIZE = 8 / 7  # a line this much taller than the last one is in the next text size
@@ -92,11 +107,10 @@ def name(colour):
 
 
 def known(colour):
-    """What the logo calls `colour`, if it is one of its colours."""
-    for word, value in PALETTE.items():
-        if max(abs(int(a) - b) for a, b in zip(colour, value)) <= NEAR:
-            return word
-    return None
+    """What the logo calls `colour`, if it is one of its colours: the nearest one, since the
+    hollow of the dark card lies only three levels from the ink."""
+    distance, word = min((max(abs(int(a) - b) for a, b in zip(colour, value)), word) for word, value in PALETTE.items())
+    return word if distance <= NEAR else None
 
 
 def fills_a_block(mask):
@@ -213,10 +227,13 @@ def measure(path, screen):
     boxes, labels = groups_of(~is_ground)
     # What is not text: pictures inside the window; the edge of a card, should it show as a
     # thin ring around all that is on the card (a letter is never this tall, and a ring is
-    # mostly empty inside); the samples of colour in the key; and the dark rim a compositor
-    # leaves in the corners.
+    # mostly empty inside); the edge of a plate in a card's hollow, a small ring with letters
+    # inside it (no letter holds another one); the samples of colour in the key; and the dark
+    # rim a compositor leaves in the corners.
+    labels_in_order = list(boxes)
+    edges = np.array([boxes[label] for label in labels_in_order]).reshape(-1, 4)
     drawn, pictures = {}, np.zeros(packed.shape, dtype=bool)
-    for label, (top, bottom, left, right) in boxes.items():
+    for index, (label, (top, bottom, left, right)) in enumerate(zip(labels_in_order, edges)):
         filled = (labels[top : bottom + 1, left : right + 1] == label).mean()
         if bottom - top >= PICTURE_SIDE and right - left >= PICTURE_SIDE and filled >= 0.5:
             pictures[top : bottom + 1, left : right + 1] = True
@@ -227,7 +244,10 @@ def measure(path, screen):
             continue
         if top == 0 or left == 0 or bottom == height - 1 or right == width - 1:
             continue
-        drawn[label] = (top, bottom, left, right)
+        inside = (edges[:, 0] > top) & (edges[:, 1] < bottom) & (edges[:, 2] > left) & (edges[:, 3] < right)
+        if filled < 0.5 and inside.any():
+            continue
+        drawn[label] = (int(top), int(bottom), int(left), int(right))
 
     # Join letters into runs of text: next to each other and on the same line.
     order = sorted(drawn, key=lambda label: drawn[label][2])
@@ -263,7 +283,14 @@ def measure(path, screen):
         top, bottom = tops.min(), bottoms.max()
         around = ground_of[max(top - 2, 0) : bottom + 3, max(left - 2, 0) : right + 3]
         around = around[around >= 0]
-        if len(members) < LETTERS or around.size == 0 or pictures[top : bottom + 1, left : right + 1].any():
+        # Heavy letters, light on a dark ground, touch one another and make fewer groups than
+        # they are letters. A run as long as a word is still judged for its ink; only its size
+        # cannot be read off it. Joined letters fill a good part of their box (0.4 to 0.6); the
+        # cut-off edge of a card, a thin line, does not (under 0.1).
+        tall_run = bottom - top + 1
+        full = np.isin(labels[top : bottom + 1, left : right + 1], members).mean()
+        is_word = len(members) >= 2 and tall_run >= WORD_TALL and right - left + 1 >= 4 * tall_run and full >= 0.2
+        if (len(members) < LETTERS and not is_word) or around.size == 0 or pictures[top : bottom + 1, left : right + 1].any():
             continue
         on = int(np.bincount(around).argmax())
         ground = grounds[on][0]
@@ -272,6 +299,8 @@ def measure(path, screen):
         patch = picture[top : bottom + 1, left : right + 1][np.isin(labels[top : bottom + 1, left : right + 1], members)]
         strongest = patch[np.abs(patch - ground).sum(axis=-1).argmax()]
         texts.setdefault(on, []).append((tuple(int(c) for c in strongest), tuple(int(c) for c in ground)))
+        if len(members) < LETTERS:
+            continue
         # The baseline is where most letters end; the few that go lower have tails.
         letters = bottoms[(bottoms - tops + 1) >= 0.5 * (bottoms - tops + 1).max()]
         baseline = np.bincount(letters).argmax()

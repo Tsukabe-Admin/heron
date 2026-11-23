@@ -247,9 +247,11 @@ impl Tone {
 }
 
 /// The three sizes, far enough apart to be told from one another at a glance.
-pub const SMALL: f32 = 12.0;
+pub const SMALL: f32 = 13.0;
 pub const BODY: f32 = 17.0;
 pub const LARGE: f32 = 24.0;
+/// How tall a line of the small size is.
+const SMALL_LINE: f32 = 18.0;
 
 /// How round corners are. What lies inside something is less round than what holds it.
 pub const ROUND_VIEW: f32 = 16.0;
@@ -258,26 +260,34 @@ pub const ROUND_BUTTON: f32 = 8.0;
 /// Room around what is typed into a field.
 pub const FIELD_PAD: [f32; 2] = [7.0, 10.0];
 
-const SANS: &str = "Zen Kaku Gothic New";
-/// For what is typed into a shell; fields that take a path use it too.
+/// Facts, and words that can be clicked: Nunito, rounded and heavy enough to read when small.
+const TEXT: Font = Font {
+    family: Family::Name("Nunito"),
+    weight: Weight::Semibold,
+    ..Font::DEFAULT
+};
+/// The one fact of a card that is read first: what the thing is doing.
+const STRONG: Font = Font {
+    family: Family::Name("Nunito"),
+    weight: Weight::ExtraBold,
+    ..Font::DEFAULT
+};
+/// Names, titles and the words on buttons: Fredoka, round like the logo's name.
+const HEAD: Font = Font {
+    family: Family::Name("Fredoka"),
+    weight: Weight::Semibold,
+    ..Font::DEFAULT
+};
+/// For what is typed into a shell; fields that take a path use it too. Medium, so that it
+/// is as heavy as the words around it.
 pub const MONO: Font = Font {
     family: Family::Name("JetBrains Mono"),
+    weight: Weight::Medium,
     ..Font::DEFAULT
 };
-
-fn sans(weight: Weight) -> Font {
-    Font {
-        family: Family::Name(SANS),
-        weight,
-        ..Font::DEFAULT
-    }
-}
 
 /// The typeface the window falls back on for anything not styled here.
-pub const DEFAULT_FONT: Font = Font {
-    family: Family::Name(SANS),
-    ..Font::DEFAULT
-};
+pub const DEFAULT_FONT: Font = TEXT;
 
 /// What a thing on the wall is doing. It decides the colour of its card.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -391,26 +401,31 @@ pub fn fact<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Tex
     toned(linked(text), tone.into())
 }
 
+/// The fact read first on a card: what the thing is and what it is doing.
+pub fn status<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
+    toned(words(text, SMALL, SMALL_LINE, STRONG), tone.into())
+}
+
 /// Words that can be clicked. They take their colour from `link`, which changes it under
 /// the pointer.
 pub fn linked<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
-    words(text, SMALL, 17.0, sans(Weight::Normal))
+    words(text, SMALL, SMALL_LINE, TEXT)
 }
 
 /// The words on a button, and the name of a part of a view. They take their colour from
 /// what they stand on.
 pub fn label<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
-    words(text, SMALL, 17.0, sans(Weight::Medium))
+    words(text, SMALL, SMALL_LINE, HEAD)
 }
 
 /// What something is called.
 pub fn name<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
-    toned(words(text, BODY, 24.0, sans(Weight::Medium)), tone.into())
+    toned(words(text, BODY, 24.0, HEAD), tone.into())
 }
 
 /// The name of a part of the wall, or the one name a view is about.
 pub fn title<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
-    toned(words(text, LARGE, 31.0, sans(Weight::Medium)), tone.into())
+    toned(words(text, LARGE, 31.0, HEAD), tone.into())
 }
 
 /// Something that is typed into a shell: a command, a path, a line a program printed.
@@ -529,6 +544,83 @@ pub fn card(of: Square) -> impl Fn(&Theme, button::Status) -> button::Style {
             shadow,
             snap: true,
         }
+    }
+}
+
+/// How deep a card's hollow looks: how much darker its floor is than the card, how dark and
+/// how tall the shade under its upper lip is, and how much light its lower lip catches. A
+/// floor any darker would leave ink on the mint hollow under the contrast the test asks for.
+const HOLLOW_FLOOR: f32 = 0.11;
+const HOLLOW_SHADE: f32 = 0.38;
+pub const HOLLOW_SHADE_HEIGHT: f32 = 2.0;
+const HOLLOW_LIGHT: f32 = 0.3;
+/// Room around the facts in a card's hollow.
+pub const HOLLOW_PAD: [f32; 2] = [6.0, 10.0];
+/// A plate in a hollow is less round than the hollow, and its number has a little room.
+const ROUND_PLATE: f32 = 6.0;
+pub const PLATE_PAD: [f32; 2] = [1.0, 7.0];
+
+impl Square {
+    /// The floor of the hollow its facts lie in: its card's colour, a step darker.
+    pub fn hollow(self, palette: &Palette) -> Color {
+        mixed(self.ground(palette), Color::BLACK, HOLLOW_FLOOR)
+    }
+}
+
+/// A hollow pressed into a card, for its facts, is three shapes, each one pixel or two
+/// smaller than the one around it. The outer one is the lower lip, which catches the light...
+pub fn hollow_lip(of: Square) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        flat(
+            mixed(of.ground(palette(theme)), Color::WHITE, HOLLOW_LIGHT),
+            ROUND_BUTTON,
+        )
+    }
+}
+
+/// ...the next is the shade the upper lip throws on the floor...
+pub fn hollow_shade(of: Square) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        flat(
+            mixed(of.ground(palette(theme)), Color::BLACK, HOLLOW_SHADE),
+            ROUND_BUTTON,
+        )
+    }
+}
+
+/// ...and the last is the floor.
+pub fn hollow(of: Square) -> impl Fn(&Theme) -> container::Style {
+    move |theme| flat(of.hollow(palette(theme)), ROUND_BUTTON)
+}
+
+/// What stands behind a plate with a number on it, raised off the floor of a card's hollow:
+/// the light along its top and a small shadow.
+pub fn plate_rim(of: Square) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let palette = palette(theme);
+        rim(of.ground(palette), ROUND_PLATE, shade(palette, 0.10, 1.0, 3.0))
+    }
+}
+
+/// The face of such a plate: the card's own colour, so it looks like a piece of the card
+/// left standing in the hollow.
+pub fn plate(of: Square) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let palette = palette(theme);
+        container::Style {
+            shadow: shade(palette, 0.18, 1.0, 1.5),
+            ..flat(of.ground(palette), ROUND_PLATE)
+        }
+    }
+}
+
+/// A shape of one colour with round corners, set on whole pixels.
+fn flat(colour: Color, round: f32) -> container::Style {
+    container::Style {
+        background: Some(colour.into()),
+        border: border::rounded(round),
+        snap: true,
+        ..Default::default()
     }
 }
 
@@ -902,6 +994,8 @@ mod tests {
             let pressable = on_cards.into_iter().chain(on_buttons);
             let pressable =
                 pressable.flat_map(|(ink, ground)| [ground, lit(ground), pressed(ground)].map(|ground| (ink, ground)));
+            // The facts of a card lie in its hollow, which does not change under the pointer.
+            let in_hollows = Square::KEY.map(|(square, _)| (square.ink(palette), square.hollow(palette)));
             let elsewhere = [
                 (palette.ink, palette.wall),
                 (palette.soft, palette.wall),
@@ -914,7 +1008,7 @@ mod tests {
                 (ON_VIEW, WELL),
                 (ON_VIEW_SOFT, WELL),
             ];
-            for (ink, ground) in pressable.chain(elsewhere) {
+            for (ink, ground) in pressable.chain(in_hollows).chain(elsewhere) {
                 assert!(
                     contrast(ink, ground) >= 5.5,
                     "{words}: {ink:?} on {ground:?} is {}",

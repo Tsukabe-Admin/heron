@@ -32,17 +32,20 @@ in both.
    ones (yellow, pink, mint). The card of what is not running is written in the wall's
    softer ink when its thing is stopped, in its full ink when it ended by itself. The wall
    and a view each have two strengths: one for what is read first, a softer one for facts.
+   On a card, what is read first is set apart by weight, typeface and place instead.
 4. **Every text can be read.** Each ink has a contrast of at least 4.5 to 1 against what it
    stands on, as it is drawn, also under the pointer. That is why red carries no words:
    neither ink reaches that on it.
-5. **Three text sizes at most**, and two weights. Large is for the name of a part of the wall
-   and the name a view is about. Body is for names of things. Small is for facts, and in
-   the heavier weight for the words on a button.
-6. **Two typefaces, each with one job.** Zen Kaku Gothic New for words. JetBrains Mono only
-   for what is typed into a shell: commands, paths and file names. The lettering of the
-   logo's name stays in the logo.
-7. **Things line up.** In every card the dash sits on one left edge and the words on a
-   second; headings, cards, the top line and the key share the wall's left edge.
+5. **Three text sizes at most.** Large is for the name of a part of the wall and the name a
+   view is about. Body is for names of things. Small is for facts, for the words on a button,
+   and for the first fact of a card, which says what the thing is doing in a heavier weight.
+6. **Three typefaces, each with one job.** Fredoka, round like the logo's name, for names,
+   titles and the words on buttons. Nunito, round as well and easier to read small, for
+   facts. JetBrains Mono only for what is typed into a shell: commands, paths and file names.
+   All three are a step heavier than a book's text, so that small words stay readable on
+   every colour. The lettering of the logo's name stays in the logo.
+7. **Things line up.** In every card the dash and the hollow sit on one left edge, the name
+   on a second; headings, cards, the top line and the key share the wall's left edge.
 8. **A dash stands before every name**: the dash of the logo's name. Filled for what runs, an
    outline for what does not, red for what ended by itself. So what runs and what does not
    are told apart by shape too, not by colour alone.
@@ -56,8 +59,13 @@ in both.
     thing to do next ("Answer", "Start"). The others lie flat in the view. Words that only
     lead to another view are yellow words. Whatever ends something asks first, in words, and
     waits for "Yes, end it".
-12. **A field is a hollow.** It lies a step darker than its view, with round corners and no
-    frame; the text cursor says which field is being typed into.
+12. **A field is a hollow, and so are a card's facts.** A field lies a step darker than its
+    view, with round corners and no frame; the text cursor says which field is being typed
+    into. Under a card's name its facts lie in a hollow pressed into the card: the card's
+    colour a step darker, a shade under its upper lip and light along its lower lip. In it,
+    first what the thing is doing, in the heavier weight; then the last thing it did, typed;
+    then who started it; then what it uses, each number on a small plate of the card's own
+    colour that stands up off the floor of the hollow.
 13. **The panel at the top is the PC's own instruments**, in the manner of GlassWire: a navy
     card like a view. On it, how busy the processor and each graphics card were over the
     last five minutes, as waves that overlap: a smooth line that glows, over an area that
@@ -67,7 +75,8 @@ in both.
     same colour are of the same thing: pink the processor and the PC's memory, mint card 0,
     yellow card 1. The legend above the waves names each colour with its newest value.
 14. **Corners are rounder the larger a thing is**: 16 for the view, 12 for a card, 8 for a
-    button or a field. What lies inside another thing is never rounder than it.
+    button, a field or a card's hollow, 6 for a plate in a hollow. What lies inside another
+    thing is never rounder than it.
 15. **Words are plain and in sentence case.** Times are "12 min" and "2 h", not timestamps.
 16. **Two modes, and only the wall changes.** Light grey: the wall `#e4e6e2`, ink `#1f2421`,
     white cards for what is not running. Dark: the wall `#181c1a`, the logo's paper
@@ -84,8 +93,8 @@ in both.
   used for anything but what rule 2 says. No colour for decoration or for emphasis.
 - Words on red.
 - A coloured shadow; a glow but on a wave of the panel; a shadow under something that cannot
-  be clicked, other than the view and the panel; a gradient but in a wave's area; a frame
-  around a card.
+  be clicked, other than the view, the panel and the plates in a card's hollow; a gradient
+  but in a wave's area; a frame around a card.
 - The logo's lettering in the window.
 - Kanji or kana as decoration; sun, wave or blossom motifs; brush typefaces.
 - ASCII boxes, brackets as buttons, meters drawn with characters.
@@ -100,6 +109,12 @@ three days: "Three depths" (paper, ink, one green accent; `look-study-*.png`), t
 lettering; `logo-look-*.png`), which the user found flat and bare, and wanted without the
 logo's lettering. The values live in `src/look.rs`.
 
+The same day the user found the text too thin to read, and pointed at the rounded typeface
+Goji (a paid one, which cannot be shipped in the app). Of three free ones they picked
+Fredoka for names and Nunito for facts (`pictures/studies/type-*.png`), and wanted a card's
+small text set apart from its name and its facts from one another: the hollow, the heavier
+first fact and the plates of rule 12 (`pictures/studies/hollow-*.png`).
+
 - **Layout:** at the top of the wall the app's picture and name, one line that says what is
   going on, and the two ways to something new; under them the panel, the waves taking about
   three fifths of its width and the dials the rest. Then, when an agent asks
@@ -112,15 +127,19 @@ logo's lettering. The values live in `src/look.rs`.
   in a view and on the panel; `#1a2d58`, what a field lies in and the empty part of a dial;
   `#2e4783`, a button that lies flat in a view; `#364c7c`, the faint lines across the waves;
   `#d3d6d1` and `#2f3532`, where the switch lies under the pointer; `#101512` and black,
-  what shadows are made of.
+  what shadows are made of. A card's hollow is its colour mixed with 11 % black, the shade
+  under its upper lip with 38 % black (two pixels), its lower lip with 30 % white (one
+  pixel). A darker floor would leave ink on the mint hollow under 5.5 to 1.
 - **The panel's numbers:** sampled every two seconds, 150 samples (five minutes) kept. How
   busy the processor is comes from `/proc/stat`; the cards from one `nvidia-smi` that keeps
   running and prints a line per card every two seconds (about 0.1 % of a core); the PC's
   memory in use is what `/proc/meminfo` says programs could not get.
-- **Sizes:** 12, 17 and 24 pixels. They are this far apart so that they can be told from
+- **Sizes:** 13, 17 and 24 pixels. They are this far apart so that they can be told from
   one another, by eye and by `measure-look.py`.
-- **Typefaces:** Zen Kaku Gothic New (regular and medium), by a Japanese foundry, cut down
-  to its Latin letters; JetBrains Mono.
+- **Typefaces:** Fredoka semibold; Nunito semibold, and extra bold for a card's first fact;
+  both made from their variable fonts at one weight with `fonttools varLib.instancer` and
+  cut down to their Latin letters with `pyftsubset`. JetBrains Mono medium, from its own
+  release. All three under the SIL Open Font License (`assets/fonts/OFL-*.txt`).
 - **How a thing is raised:** Iced draws one shadow for each shape, so a raised thing is two
   shapes. The one behind throws the wide shadow and is one pixel taller than the face in
   front; that pixel, in a lighter tone of the face, is the light along the top. The face
@@ -138,7 +157,8 @@ with init-native's `tools/shot.py`, in the light grey mode, and the dark ones as
 `*-dark.png`. The ones it last passed on are in `pictures/`.
 
 Four tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
-ink on every ground it is used on, in both modes, at rest, under the pointer and pressed; in
+ink on every ground it is used on, in both modes, at rest, under the pointer, pressed and in
+a card's hollow; in
 `src/app.rs`, one says which colour a thing gets for what it does, one that the switch puts
 the window in the other mode, and one that the panel names each wave and each dial.
 
@@ -152,14 +172,17 @@ the top of the wall (`assets/heron-icon-64.png`, made with `rsvg-convert -w 64 -
 `assets/logo/heron-icon.svg`).
 
 The name HERON is drawn, not set in a typeface. It follows the title lettering of the anime
-Plastic Memories: wide capitals with one heavy stroke, corners cut at an angle, pieces set
-apart by small gaps like a stencil, and two short dashes that stand in for a stroke (the
-middle of the E, the top left of the R). The dashes take two colours from the icon's squares,
-the same on light and dark pages: the E's is the yellow `#f5b61a`, which shows on both, and
-the R's is the pine green `#23603f`, which is dim on a dark page, where the R reads without it.
-The window borrows only the dash, before every name. For one day its headings were set in a
-typeface built from this lettering; it is in the repository's history (commit `7af67a0`,
-`dashboard/assets/fonts/heron-caps.py`).
+Plastic Memories: wide capitals with one heavy stroke, pieces set apart by small gaps like a
+stencil, and two short bars that stand in for a stroke (the middle of the E, the top left of
+the R). Since 2026-11-22 its ends and corners are round, after the typeface Goji, which the
+user pointed at (`pictures/studies/logo-round-*.png`); before, its corners were cut at an
+angle. The bars are as thick as the letters, round at both ends, and line up with them: the
+E's ends where the E's arms end, the R's starts where the R's stem starts. They take two
+colours from the icon's squares, the same on light and dark pages: the E's is the yellow
+`#f5b61a`, which shows on both, and the R's is the pine green `#23603f`, which is dim on a
+dark page, where the R reads without it. The window borrows only the dash, before every
+name. For one day its headings were set in a typeface built from the first, cut lettering;
+it is in the repository's history (commit `7af67a0`, `dashboard/assets/fonts/heron-caps.py`).
 
 The files are plain shapes only (no clipping, masks or filters), so GTK's and Qt's SVG code
 draw the same picture. `heron-icon.svg` is the app icon, `heron-mark.svg` the bird alone in
