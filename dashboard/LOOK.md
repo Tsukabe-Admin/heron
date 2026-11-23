@@ -159,6 +159,23 @@ in both.
     and scrolling sideways when it is longer than the room, as in a terminal. Links are yellow
     and underlined, and open in the desktop's browser. Its card shows the first line of it in
     plain words. The model it runs on is the one its session names on its last message.
+21. **History is a view over the whole window, and Usage is an instrument in it**, like the
+    panel (rule 13). History has three tabs as flat buttons; the open one, and a picked span
+    or count, lies pressed in like a hollow. A session is a card as on the wall: in its wall
+    colour while an agent on the wall writes it ("Now"), else the card of what does not run,
+    with the red dash when it ended by itself (a signal, an error, or never closed); the
+    session that is open is navy. Its steps lie each in a hollow of their own, newest at the
+    foot, unfolded by a click. Inside Usage, colours name programs, and a legend says which:
+    pink OMP, mint Claude Code. Each day is a bar of tinted glass, a piece per program
+    stacked on the last, 55 % of its colour at the top fading to 25 % at the floor, its top
+    edge the glass's bright rim; faint lines at a quarter, a half and three quarters of the
+    highest day. A list of models, folders or sessions is built like the rows of rule 19: a
+    name, a bar as long as its share of the list, the amount; a session's bar is in its
+    program's colour, a model's or a folder's in the view's softer ink. A plan's limit is a
+    dial like the panel's, in the softer ink, and yellow when OMP warns that it is near (rule
+    2's yellow). Money is said as what it would cost "at API prices", and as paid only for a
+    provider the plans file (`~/.config/heron/plans`) says is paid per token; a plan's own
+    price stands beside this month's sum, never added to it.
 
 ## Not allowed
 
@@ -167,7 +184,7 @@ in both.
 - Words on red.
 - A coloured shadow; a glow anywhere; a shadow under something that cannot be clicked, other
   than the view, the card over the window, the panel and the plates in a card's hollow; a
-  gradient but in a wave's body; a frame around a card.
+  gradient but in a wave's body or a day's bar of Usage; a frame around a card.
 - The logo's lettering in the window.
 - Kanji or kana as decoration; sun, wave or blossom motifs; brush typefaces.
 - ASCII boxes, brackets as buttons, meters drawn with characters.
@@ -211,17 +228,20 @@ uses": the views of rule 12 and the Markdown of rule 20.
 
 - **Layout:** at the top of the wall the app's picture and name (with the light of rule 10
   beside it while something is in use), one line that says what is going on, and the two
-  ways to something new; under them the panel, the waves taking about three fifths of its
-  width and the dials the rest. Then, when an agent asks something, a row with one card for
-  each question. Then three columns, one for each way a thing can be kept apart from the
-  rest of the PC; further right means further apart. At
-  the foot, the key. The view of a clicked thing is a navy sheet at the right, standing
+  ways to something new: "Give an agent a task" and "History"; under them the panel, the
+  waves taking about three fifths of its width and the dials the rest. Then, when an agent
+  asks something, a row with one card for each question. Then three columns, one for each
+  way a thing can be kept apart from the rest of the PC; further right means further apart.
+  At the foot, the key. The view of a clicked thing is a navy sheet at the right, standing
   higher than the cards; in a window narrower than 1150 pixels it takes the place of the wall.
   The view of a sandbox or a Docker container lists what it may use as fields, with "Save
   changes" under them, and "Delete it" beside its other buttons ("Open a shell" for a running
   Incus machine). A sandbox's view has a Snapshots part: each snapshot in its own hollow with
   how long ago it was taken, "Restore" and "Delete"; under them a field for a name and "Take a
-  snapshot".
+  snapshot". History always takes the place of the wall (rule 21): its Sessions tab has the
+  list at the left, about a third of the window wide, and the open session beside it; under
+  1150 pixels one of the two at a time. Its Usage tab has two columns: what was spent, this
+  month, the days and the plans' limits at the left, the lists at the right.
 - **Colours:** those of rule 2 and rule 16, and the tones made from them: `#434b46` and
   `#b1b8b3`, the softer ink on the light grey and on the dark wall; `#b9c3dc`, the softer one
   in a view and on the panel; `#1a2d58`, what a field lies in and the empty part of a dial;
@@ -263,14 +283,16 @@ simulator from real data at twice the size, and halved, four pixels into one, be
 measured, since the measurer counts in the window's own pixels. The ones it last passed on
 are in `pictures/`.
 
-Nine tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
+Ten tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
 ink on every ground it is used on, in both modes, at rest, under the pointer, pressed and in
 a card's hollow; in `src/app.rs`, one says which colour a thing gets for what it does, one
 that the switch puts the window in the other mode, one that the panel names each wave and
 each dial, two that deleting and changing ask first and that "No" sets nothing going, one
 that the fold control folds a card without opening its view, and one that a dial opens its
 card and that the card closes by Close or a click beside it, but not by a click on it; in
-`src/graph.rs`, one that no piece of a wave swings past its two samples.
+`src/app/history_view.rs`, one that a session an agent on the wall writes is listed under
+"Now" in that agent's colour, and in navy once it is open; in `src/graph.rs`, one that no
+piece of a wave swings past its two samples.
 On the navy panel, mint and pink are only ever drawn, never written, and the measurer leaves
 them out, also where they blend into the navy at a ring's soft edge; a window too short to
 show whole lines at its foot is measured without them. While a card stands open over the

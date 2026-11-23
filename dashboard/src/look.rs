@@ -47,6 +47,10 @@ pub const GHOST: Color = color!(0x2e4783);
 /// measured, and the panel names them in words beside them; on cards they keep their
 /// meaning of rule 2.
 pub const TRACES: [Color; 3] = [PINK, MINT, YELLOW];
+/// The programs on the Usage page of History, in the order `past::Harness::ALL` names them:
+/// OMP, then Claude Code. As in the panel, inside that page these colours name what they
+/// stand for, and the page names them in a legend (LOOK.md rule 21).
+pub const PROGRAMS: [Color; 2] = [PINK, MINT];
 /// The faint lines across the waves at a quarter, a half and three quarters: navy a step
 /// towards paper.
 pub const GRID: Color = color!(0x364c7c);

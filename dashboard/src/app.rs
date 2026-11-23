@@ -8,6 +8,10 @@
 //! done from a view, on purpose: answering an agent, giving an agent a task or telling it
 //! more, and ending a program, which asks first.
 
+mod history_view;
+
+pub use history_view::{Sources, Start};
+
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -45,7 +49,7 @@ use crate::{
     lookout::{self, Update},
     model::{Ask, Detail, Ending, Gauge, Health, Isolation, Item, Kind, Meter, Prompt, Sight, Trace},
     notify::{self, Notice, Watch},
-    prose, sight,
+    past, prose, sight,
     sources::{ollama, omp, workers},
     switches::{Switch, Switches},
     view::{self, Seen, Want},
@@ -96,7 +100,7 @@ const FOLDERS: usize = 6;
 const DEFAULT_MODEL: &str = "Its own choice";
 /// The two ways out of the wall, at its top, and the names of the views they open.
 const NEW_TASK: &str = "Give an agent a task";
-const LOG: &str = "What agents did in sandboxes";
+const HISTORY: &str = "History";
 /// What the panel says while the PC is kept awake.
 const AWAKE: &str = "Keeping the PC awake";
 /// The button that has Ollama let go of a model.
@@ -132,8 +136,9 @@ const DEPTHS: [(Isolation, &str, &str); 3] = [
 pub enum Open {
     /// One thing, by its id or its name. By name it can also be a sandbox that is gone.
     Thing(String),
-    /// Everything agents did in sandboxes, newest first.
-    Log,
+    /// History: past sessions, what they used, and what agents did in sandboxes. It takes
+    /// the whole window.
+    History,
     /// A task for a new agent, being written.
     NewTask,
 }
@@ -255,6 +260,8 @@ pub enum Message {
     Uninspect,
     /// Opens a link from what an agent wrote, in the desktop's own program for it.
     Visit(String),
+    /// Something on the History page.
+    Past(history_view::Act),
 }
 
 pub struct App {
@@ -337,6 +344,11 @@ pub struct App {
     /// `workers::order` and `end::end`. Tests put their own here, so that nothing is done.
     keeper: fn(&str, &Order) -> anyhow::Result<()>,
     ender: fn(&Ending) -> anyhow::Result<String>,
+    /// What the History page holds: its index, what it shows, the session open on it.
+    past: history_view::Page,
+    /// How a past session is taken up again in Tern: `history_view::run_in_tern`. Tests put
+    /// their own here, so that nothing is started.
+    launcher: fn(&past::Session) -> anyhow::Result<String>,
 }
 
 /// The task for a new agent, while it is written.
@@ -417,6 +429,8 @@ impl App {
             vanished: None,
             keeper: workers::order,
             ender: end::end,
+            past: history_view::Page::default(),
+            launcher: history_view::run_in_tern,
         };
         if app.open == Some(Open::NewTask) {
             app.draft.folders = app.folders();
@@ -505,7 +519,8 @@ impl App {
                 if self.starting.as_deref().is_some_and(|id| self.find(id).is_some()) {
                     self.starting = None;
                 }
-                self.tell()
+                let history = self.history_sees();
+                Task::batch([self.tell(), history])
             }
             Message::Watch(Update::Log(entries)) => {
                 self.history.absorb(entries);
@@ -648,15 +663,15 @@ impl App {
             }
             Message::Open(open) if self.open.as_ref() != Some(&open) => {
                 self.leave_view();
-                let loading = match open == Open::NewTask {
-                    true => {
+                self.open = Some(open);
+                match self.open {
+                    Some(Open::NewTask) => {
                         self.draft.folders = self.folders();
                         self.want_models(self.draft.harness)
                     }
-                    false => Task::none(),
-                };
-                self.open = Some(open);
-                loading
+                    Some(Open::History) => self.enter_history(),
+                    _ => Task::none(),
+                }
             }
             Message::Open(_) => Task::none(),
             Message::Close => {
@@ -664,6 +679,7 @@ impl App {
                 self.open = None;
                 Task::none()
             }
+            Message::Past(act) => self.history_act(act),
             Message::Answering(key, change) => {
                 if let Some((_, Some(answers))) = self.forms.get_mut(&key) {
                     answers.apply(change);
@@ -1058,11 +1074,12 @@ impl App {
     }
 
     /// The first thing to do when the window opens: the view for a new task, when it is the
-    /// one open from the start, needs its list of models.
+    /// one open from the start, needs its list of models; History asks its index.
     pub fn first_task(&mut self) -> Task<Message> {
-        match self.open == Some(Open::NewTask) {
-            true => self.want_models(self.draft.harness),
-            false => Task::none(),
+        match self.open {
+            Some(Open::NewTask) => self.want_models(self.draft.harness),
+            Some(Open::History) => self.enter_history(),
+            _ => Task::none(),
         }
     }
 
@@ -1148,6 +1165,8 @@ impl App {
             all.push(Subscription::run_with(Want::Holders(gauge), view::watch).map(Message::View));
             all.push(keyboard::listen().filter_map(escape));
         }
+        // History's index is written, and its open session followed, only while it is open.
+        all.extend(self.history_subscriptions());
         Subscription::batch(all)
     }
 
@@ -1327,6 +1346,8 @@ impl App {
         };
         let page: Element<'_, Message> = match &self.open {
             None => wall(size.width).into(),
+            // History takes the whole window, as a view does in a narrow one.
+            Some(Open::History) => self.history(size.width),
             // The view stands beside the wall, as tall as the window.
             Some(open) if size.width >= WIDE => row![
                 wall(size.width - VIEW_WIDTH).width(Fill),
@@ -1363,7 +1384,7 @@ impl App {
     /// The top of the wall: the app, what is going on in one line, the two ways to something
     /// new, and under them the panel, smaller in a `short` window.
     fn head(&self, width: f32, short: bool) -> Element<'_, Message> {
-        let buttons = look::takes(NEW_TASK.len() + LOG.len(), look::SMALL) + 4.0 * BUTTON_PAD;
+        let buttons = look::takes(NEW_TASK.len() + HISTORY.len(), look::SMALL) + 4.0 * BUTTON_PAD;
         let room = width - 2.0 * MARGIN - ICON - buttons - 3.0 * BETWEEN;
         let top = row![
             image(self.icon.clone()).width(ICON).height(ICON),
@@ -1373,7 +1394,7 @@ impl App {
             ]
             .width(Fill),
             press(NEW_TASK, Press::Main, Message::Open(Open::NewTask)),
-            press(LOG, Press::Second, Message::Open(Open::Log)),
+            press(HISTORY, Press::Second, Message::Open(Open::History)),
         ]
         .spacing(BETWEEN)
         .align_y(Center);
@@ -1613,7 +1634,7 @@ impl App {
             card_name(&item.name, square, column_width, 1.0, None),
             look::sunk(facts, square)
         ];
-        container(card(lines, square, item.id.clone()))
+        container(card(lines, square, Message::Open(Open::Thing(item.id.clone()))))
             .width(column_width)
             .into()
     }
@@ -1654,7 +1675,7 @@ impl App {
         } else {
             column![named, look::sunk(facts, square)]
         };
-        card(lines, square, item.id.clone())
+        card(lines, square, Message::Open(Open::Thing(item.id.clone())))
     }
 
     /// What `item` is doing, as the colour of its card.
@@ -1755,7 +1776,7 @@ impl App {
         let left = if beside { 4.0 } else { VIEW_GAP };
         let room = width - left - VIEW_GAP - 2.0 * VIEW_PAD - look::SCROLLBAR_ROOM;
         let (heading, body) = match open {
-            Open::Log => (LOG.to_owned(), self.log(room)),
+            Open::History => return self.history(width),
             Open::NewTask => (NEW_TASK.to_owned(), self.new_task()),
             Open::Thing(key) => match self.find(key) {
                 Some(item) => (item.name.clone(), self.about(item, room)),
@@ -1871,6 +1892,19 @@ impl App {
                     ]
                     .into(),
                 });
+                // The whole of what it did, in History: yellow words, since they lead to a view.
+                if let Detail::Agent {
+                    harness,
+                    session_file: Some(file),
+                    ..
+                } = &item.detail
+                    && let Some(harness) = past::Harness::from_key(harness)
+                {
+                    let whole = history_view::Act::Whole(harness, file.into());
+                    page = page
+                        .push(space().height(look::S8))
+                        .push(link("Whole session", Message::Past(whole)));
+                }
                 if !helpers.is_empty() {
                     let mut under = Column::new().spacing(look::S4);
                     for helper in helpers {
@@ -3148,14 +3182,14 @@ fn plates<'a>(numbers: Vec<String>, of: Square) -> Element<'a, Message> {
         .into()
 }
 
-/// A card on the wall. Its face is a button that opens the view of `opens`; its rim stands
-/// one pixel above the face.
-fn card<'a>(lines: Column<'a, Message>, of: Square, opens: String) -> Element<'a, Message> {
+/// A card: on the wall, or of a session in History. Its face is a button that sends `opens`,
+/// the view it opens; its rim stands one pixel above the face.
+fn card<'a>(lines: Column<'a, Message>, of: Square, opens: Message) -> Element<'a, Message> {
     let face = button(lines.spacing(look::S8))
         .padding(PAD)
         .width(Fill)
         .style(look::card(of))
-        .on_press(Message::Open(Open::Thing(opens)));
+        .on_press(opens);
     container(face)
         .padding(Padding::ZERO.top(1))
         .style(look::card_rim(of))
@@ -3363,10 +3397,10 @@ mod tests {
     use crate::model::{Limits, Source, Trace, Uses, Worker};
 
     /// One simulated window at a time: two at once on the graphics card end the test program.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// The messages a click on the words `on` sends.
-    fn clicks(app: &App, on: &str) -> Vec<Message> {
+    pub(super) fn clicks(app: &App, on: &str) -> Vec<Message> {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut window = iced_test::simulator(app.view());
         window
@@ -3376,7 +3410,7 @@ mod tests {
     }
 
     /// Whether the window shows the words `text` somewhere.
-    fn shows(app: &App, text: &str) -> bool {
+    pub(super) fn shows(app: &App, text: &str) -> bool {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         iced_test::simulator(app.view()).find(text).is_ok()
     }
@@ -3384,10 +3418,10 @@ mod tests {
     /// The window, drawn by hand. `redraw` draws it anew after a change with its widgets keeping
     /// what they hold (focus, how far they are scrolled), as the real window does; a simulator
     /// starts from nothing each time.
-    type Ui<'a> = UserInterface<'a, Message, iced::Theme, iced::Renderer>;
+    pub(super) type Ui<'a> = UserInterface<'a, Message, iced::Theme, iced::Renderer>;
 
     /// A renderer like the simulator's.
-    fn renderer() -> iced::Renderer {
+    pub(super) fn renderer() -> iced::Renderer {
         let backend = std::env::var("ICED_TEST_BACKEND").ok();
         block_on(<iced::Renderer as Headless>::new(
             Font::with_name("Fira Sans"),
@@ -3399,7 +3433,7 @@ mod tests {
 
     /// Draws `app` anew, at the simulator's size, with what its widgets held in `kept`, and lets
     /// `act` work on it. Gives back what the widgets hold then, and the messages sent.
-    fn redraw(
+    pub(super) fn redraw(
         app: &App,
         kept: Cache,
         renderer: &mut iced::Renderer,
@@ -3412,7 +3446,7 @@ mod tests {
     }
 
     /// Everything `selector` finds in `ui`, in the order of the widget tree.
-    fn found<S>(ui: &mut Ui<'_>, renderer: &iced::Renderer, selector: S) -> Vec<S::Output>
+    pub(super) fn found<S>(ui: &mut Ui<'_>, renderer: &iced::Renderer, selector: S) -> Vec<S::Output>
     where
         S: Selector + Send,
         S::Output: Clone + Send,
@@ -3426,7 +3460,7 @@ mod tests {
     }
 
     /// Hands `events` to `ui`, with the pointer at `cursor`.
-    fn simulate(
+    pub(super) fn simulate(
         ui: &mut Ui<'_>,
         renderer: &mut iced::Renderer,
         messages: &mut Vec<Message>,
@@ -3438,7 +3472,7 @@ mod tests {
     }
 
     /// The messages `task` ends in, once the work it set going is done.
-    fn outputs(task: Task<Message>) -> Vec<Message> {
+    pub(super) fn outputs(task: Task<Message>) -> Vec<Message> {
         let Some(stream) = iced_test::runtime::task::into_stream(task) else {
             return Vec::new();
         };
@@ -3593,7 +3627,7 @@ mod tests {
         }
     }
 
-    fn feed(app: &mut App, messages: Vec<Message>) {
+    pub(super) fn feed(app: &mut App, messages: Vec<Message>) {
         for message in messages {
             let _ = app.update(message);
         }
@@ -3624,8 +3658,15 @@ mod tests {
         assert!(matches!(&closed[..], [Message::Close]));
         feed(&mut app, closed);
 
-        let log = clicks(&app, "What agents did in sandboxes");
-        assert!(matches!(&log[..], [Message::Open(Open::Log)]));
+        let history = clicks(&app, "History");
+        assert!(matches!(&history[..], [Message::Open(Open::History)]));
+        feed(&mut app, history);
+        // What agents did in sandboxes is a tab of History.
+        let log = clicks(&app, "In sandboxes");
+        assert!(matches!(
+            &log[..],
+            [Message::Past(history_view::Act::Tab(history_view::Tab::Sandboxes))]
+        ));
         feed(&mut app, log);
         let from_log = clicks(&app, "$ uname -r");
         assert!(matches!(&from_log[..], [Message::Open(Open::Thing(key))] if key == "debian-13-gone00"));
@@ -3641,7 +3682,7 @@ mod tests {
         // Opening what is open already is not a change.
         let _ = app.update(Message::Open(Open::Thing("debian-13-abc123".to_owned())));
         assert_eq!(app.seen.len(), 1);
-        let _ = app.update(Message::Open(Open::Log));
+        let _ = app.update(Message::Open(Open::History));
         assert!(app.seen.is_empty());
         let _ = app.update(Message::View((Want::Cards, Seen::Lines(Vec::new()))));
         let _ = app.update(Message::Close);
@@ -4209,7 +4250,7 @@ mod tests {
     }
 
     /// The work `task` sets going, each step as the runtime would be handed it.
-    fn steps(task: Task<Message>) -> Vec<Action<Message>> {
+    pub(super) fn steps(task: Task<Message>) -> Vec<Action<Message>> {
         iced_test::runtime::task::into_stream(task).map_or_else(Vec::new, |stream| block_on(stream.collect()))
     }
 
@@ -4452,7 +4493,13 @@ mod tests {
             !shows(&app, "from the window: set 1 processor"),
             "the sandbox web lists what was done to the container web"
         );
-        feed(&mut app, vec![Message::Open(Open::Log)]);
+        feed(
+            &mut app,
+            vec![
+                Message::Open(Open::History),
+                Message::Past(history_view::Act::Tab(history_view::Tab::Sandboxes)),
+            ],
+        );
         let from_log = clicks(&app, "from the window: set 1 processor");
         let [Message::Open(Open::Thing(key))] = &from_log[..] else {
             panic!("the entry in the log opens nothing");

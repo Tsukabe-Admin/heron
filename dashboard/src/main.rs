@@ -10,8 +10,10 @@
 //!
 //! `--json` prints what it sees, and `--view <name>` what the view of one thing shows, both
 //! from the same code the window uses. `<name>` alone opens the window with that thing's
-//! view open, `--log` with the log of what agents did in sandboxes, and `--task` with the
-//! view where a task for a new agent is written.
+//! view open, `--task` with the view where a task for a new agent is written, and `--history`
+//! with History: `--history usage` and `--history sandboxes` on those tabs (`--log` is the
+//! second), `--history search <words>` with what the words find, and `--history <file>` with
+//! the session kept in that file open.
 
 mod app;
 mod awake;
@@ -27,6 +29,7 @@ mod look;
 mod lookout;
 mod model;
 mod notify;
+mod past;
 mod prose;
 mod sight;
 mod sources;
@@ -57,17 +60,28 @@ fn main() -> iced::Result {
         }
         None => {}
     }
-    let open = match arguments.first() {
-        Some(&"--log") => Some(app::Open::Log),
-        Some(&"--task") => Some(app::Open::NewTask),
-        Some(name) => Some(app::Open::Thing((*name).to_owned())),
-        None => None,
+    let (open, history) = match arguments[..] {
+        ["--log"] | ["--history", "sandboxes"] => (Some(app::Open::History), Some(app::Start::Sandboxes)),
+        ["--history"] => (Some(app::Open::History), Some(app::Start::Sessions)),
+        ["--history", "usage"] => (Some(app::Open::History), Some(app::Start::Usage)),
+        ["--history", "search", ref words @ ..] => {
+            (Some(app::Open::History), Some(app::Start::Search(words.join(" "))))
+        }
+        ["--history", file] => (Some(app::Open::History), Some(app::Start::Session(file.into()))),
+        ["--task"] => (Some(app::Open::NewTask), None),
+        [name, ..] => (Some(app::Open::Thing(name.to_owned())), None),
+        [] => (None, None),
     };
     let mode = look::Mode::at_start();
     iced::application(
         move || {
             let app = app::App::new(open.clone(), mode).remembering(folds::Folds::load());
-            let mut app = app.acting(switches::Switches::load());
+            let mut app = app
+                .acting(switches::Switches::load())
+                .reading_history(app::Sources::of_this_pc());
+            if let Some(start) = history.clone() {
+                app = app.starting_history(start);
+            }
             let first = app.first_task();
             (app, first)
         },

@@ -261,10 +261,7 @@ pub fn open_shell(project: &str, name: &str) -> Result<String> {
     logged("shell", name, "open a shell", || {
         let os = runtime()?.block_on(incus::guest_os(project, name))?;
         let line = incus::shell_line(project, name, &os);
-        let window_runs = Command::new("tern")
-            .args(["inspect", "--json"])
-            .output()
-            .is_ok_and(|out| out.status.success() && shows_a_window(&out.stdout));
+        let window_runs = tern_window_runs();
         let mut tern = Command::new("tern");
         tern.args(tern_line(&line, window_runs)).stdin(Stdio::null());
         if window_runs {
@@ -277,14 +274,29 @@ pub fn open_shell(project: &str, name: &str) -> Result<String> {
             }
             return Ok("Opened a shell in a new Tern tab.".to_owned());
         }
-        tern.stdout(Stdio::null()).stderr(Stdio::null());
-        workers::on_its_own(&mut tern);
-        let mut window = tern.spawn().context("could not start Tern")?;
-        // Waited for here, so that it does not linger as a zombie when it is closed while this
-        // window is open.
-        thread::spawn(move || window.wait());
+        start_tern_window(tern)?;
         Ok("Opened a shell in a new Tern window.".to_owned())
     })
+}
+
+/// Whether a Tern window is open, as `tern inspect --json` says: a new tab is seen only there.
+pub fn tern_window_runs() -> bool {
+    Command::new("tern")
+        .args(["inspect", "--json"])
+        .output()
+        .is_ok_and(|out| out.status.success() && shows_a_window(&out.stdout))
+}
+
+/// Starts `tern`, which opens a window of its own, in a session of its own, so that the window
+/// outlives this one.
+pub fn start_tern_window(mut tern: Command) -> Result<()> {
+    tern.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    workers::on_its_own(&mut tern);
+    let mut window = tern.spawn().context("could not start Tern")?;
+    // Waited for here, so that it does not linger as a zombie when it is closed while this
+    // window is open.
+    thread::spawn(move || window.wait());
+    Ok(())
 }
 
 /// The whole `tern` command line that runs `incus` with `line`: in a new tab of the Tern window
