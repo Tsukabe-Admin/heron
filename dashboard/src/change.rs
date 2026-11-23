@@ -8,11 +8,22 @@ use anyhow::{Context, Result, bail};
 use heron_core::{audit, incus};
 use serde_json::{Map, Value, json};
 
+use crate::sight;
+
 /// A change made from the window, to one thing.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Edit {
-    Sandbox { name: String, change: incus::Change },
-    Container { name: String, change: DockerChange },
+    Sandbox {
+        name: String,
+        change: incus::Change,
+    },
+    /// `id`: Docker's full id for the container, which `docker` is given; `name`: what it is
+    /// called, which the action log goes by.
+    Container {
+        id: String,
+        name: String,
+        change: DockerChange,
+    },
 }
 
 /// What `docker update` changes about a container: each part that is `Some` is set.
@@ -28,31 +39,39 @@ pub struct DockerChange {
 /// The restart policies Docker knows, in the order the window offers them.
 pub const RESTART: [&str; 4] = ["no", "on-failure", "unless-stopped", "always"];
 
-/// What a Docker container may use now: `None` where it has no limit.
+/// What a Docker container may use now: `None` where it has no limit. And whether it removes
+/// itself once stopped, which changes how it is deleted.
 #[derive(serde::Serialize, Clone, PartialEq, Default, Debug)]
 pub struct DockerLimits {
     pub cpus: Option<f64>,
     pub memory_mib: Option<u64>,
     pub restart: String,
+    /// Made with `--rm` and running (a paused one too): once it stops, Docker removes it by
+    /// itself, its unnamed volumes too. The same fact `remove` goes by.
+    pub removes_itself: bool,
 }
 
-/// Reads what the container `name` may use, from `docker inspect`.
-pub fn docker_limits(name: &str) -> Result<DockerLimits> {
-    let out = Command::new("docker")
-        .args(["inspect", "--format", "{{json .HostConfig}}", name])
-        .output()
-        .context("could not run `docker`")?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    limits_of(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// What a container may use, from its `HostConfig` in JSON. Docker says 0 for no limit.
-fn limits_of(host_config: &str) -> Result<DockerLimits> {
-    let config: Value = serde_json::from_str(host_config).context("unexpected `docker inspect` output")?;
-    let number = |key: &str| config.get(key).and_then(Value::as_u64).filter(|value| *value > 0);
+/// Reads what the container `id` may use, from `docker inspect`.
+pub fn docker_limits(id: &str) -> Result<DockerLimits> {
+    let container = inspect(&mut docker, id, ".")?;
     Ok(DockerLimits {
+        removes_itself: removes_itself(&container),
+        ..limits_of(&container["HostConfig"])
+    })
+}
+
+/// `part` of what `docker inspect` says about the container `id`: `.` for all of it. `docker`
+/// runs the command line.
+fn inspect(docker: &mut impl FnMut(&[String]) -> Result<Vec<u8>>, id: &str, part: &str) -> Result<Value> {
+    let format = format!("{{{{json {part}}}}}");
+    let line = ["inspect", "--format", &format, id].map(String::from);
+    serde_json::from_slice(&docker(&line)?).context("unexpected `docker inspect` output")
+}
+
+/// What a container may use, from its `HostConfig`. Docker says 0 for no limit.
+fn limits_of(config: &Value) -> DockerLimits {
+    let number = |key: &str| config.get(key).and_then(Value::as_u64).filter(|value| *value > 0);
+    DockerLimits {
         cpus: number("NanoCpus").map(|nanos| nanos as f64 / 1e9),
         memory_mib: number("Memory").map(|bytes| bytes >> 20),
         restart: config
@@ -61,32 +80,83 @@ fn limits_of(host_config: &str) -> Result<DockerLimits> {
             .filter(|name| !name.is_empty())
             .unwrap_or("no")
             .to_owned(),
-    })
+        removes_itself: false,
+    }
 }
 
-/// The whole `docker` command line that makes `change` to the container `name`. Docker takes a
-/// memory limit only with a limit for memory and swap together; this gives it twice the
-/// memory, which is what `docker run --memory` gives when nothing else is said.
-pub fn update_line(name: &str, change: &DockerChange) -> Vec<String> {
+/// How much swap a container may use on top of its memory.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Swap {
+    /// None was ever set, as for a container with no memory limit.
+    Unset,
+    /// As much as there is.
+    Unlimited,
+    /// This many MiB; 0 for none.
+    Mib(u64),
+}
+
+/// How much swap a container may use, from its `HostConfig`. Docker counts memory and swap
+/// together in `MemorySwap`: 0 when it was never set, -1 for no limit on swap.
+fn swap_of(config: &Value) -> Swap {
+    let number = |key: &str| config.get(key).and_then(Value::as_i64).unwrap_or(0);
+    match (number("Memory"), number("MemorySwap")) {
+        (_, -1) => Swap::Unlimited,
+        (memory, together) if memory > 0 && together >= memory => Swap::Mib((together - memory).unsigned_abs() >> 20),
+        _ => Swap::Unset,
+    }
+}
+
+/// The whole `docker` command line that makes `change` to the container `id`, which may use
+/// `swap` now. A new memory limit keeps the swap the container has on top of its memory: none
+/// stays none, unlimited stays unlimited, 512 MB stays 512 MB. Docker counts memory and swap
+/// together; given only the memory, it keeps that sum, which changes the swap, or refuses a
+/// memory above it. So the sum always comes with the memory. A container that never had swap
+/// set gets twice the memory, which is what `docker run --memory` gives when nothing else is said.
+pub fn update_line(id: &str, change: &DockerChange, swap: Swap) -> Vec<String> {
     let mut line = vec!["update".to_owned()];
     if let Some(cpus) = change.cpus {
         line.extend(["--cpus".to_owned(), format!("{cpus}")]);
     }
     if let Some(mib) = change.memory_mib {
+        let together = match swap {
+            Swap::Unset => format!("{}m", 2 * mib),
+            Swap::Unlimited => "-1".to_owned(),
+            Swap::Mib(swap) => format!("{}m", mib + swap),
+        };
         line.extend(["--memory".to_owned(), format!("{mib}m")]);
-        line.extend(["--memory-swap".to_owned(), format!("{}m", 2 * mib)]);
+        line.extend(["--memory-swap".to_owned(), together]);
     }
     if let Some(restart) = &change.restart {
         line.extend(["--restart".to_owned(), restart.clone()]);
     }
-    line.push(name.to_owned());
+    line.push(id.to_owned());
     line
 }
 
-/// The whole `docker` command line that removes the container `name`. Never with `--volumes`:
-/// what it kept in volumes stays.
-pub fn remove_line(name: &str) -> Vec<String> {
-    ["rm", "--force", name].map(String::from).to_vec()
+/// The whole `docker` command lines that remove the container `id`: one that stops it, and
+/// one that removes it after. It is stopped the way `docker stop` does it, with its own stop
+/// signal and only killed when it has not ended in its own stop time (10 seconds unless it was
+/// made with another), so that it can write down what it holds. Never with `--volumes`: what
+/// it kept in volumes stays. One that `removes_itself` once stopped would take its unnamed
+/// volumes with it; it gets one line, `rm --force`, which kills it at once but marks it as
+/// being removed first, so that Docker leaves its volumes alone.
+pub fn remove_lines(id: &str, removes_itself: bool) -> (Vec<String>, Option<Vec<String>>) {
+    match removes_itself {
+        true => (["rm", "--force", id].map(String::from).to_vec(), None),
+        false => (
+            ["stop", id].map(String::from).to_vec(),
+            Some(["rm", id].map(String::from).to_vec()),
+        ),
+    }
+}
+
+/// Whether Docker removes a container by itself once it is stopped, from all that `docker
+/// inspect` says about it: it was made with `--rm` and it runs. Docker says a paused one runs:
+/// stopped, it too goes by itself. Stopping one that does not run does nothing, so that one is
+/// removed like any other.
+fn removes_itself(container: &Value) -> bool {
+    let yes = |path| container.pointer(path).and_then(Value::as_bool) == Some(true);
+    yes("/HostConfig/AutoRemove") && yes("/State/Running")
 }
 
 /// Makes `edit` and says in a few words what was done.
@@ -96,11 +166,17 @@ pub fn apply(edit: &Edit) -> Result<String> {
             runtime()?.block_on(incus::change(name, change))?;
             Ok("Changed.".to_owned())
         }),
-        Edit::Container { name, change } => logged("edit", name, &words(edit), || {
-            docker(&update_line(name, change))?;
-            Ok("Changed.".to_owned())
+        Edit::Container { id, name, change } => logged("edit", &sight::docker_item_id(name), &words(edit), || {
+            update(id, change, &mut docker)
         }),
     }
+}
+
+/// Makes `change` to the container `id`, by the command lines `docker` runs.
+fn update(id: &str, change: &DockerChange, docker: &mut impl FnMut(&[String]) -> Result<Vec<u8>>) -> Result<String> {
+    let swap = swap_of(&inspect(docker, id, ".HostConfig")?);
+    docker(&update_line(id, change, swap))?;
+    Ok("Changed.".to_owned())
 }
 
 /// Deletes the sandbox `name`, its snapshots with it.
@@ -111,12 +187,24 @@ pub fn delete_sandbox(name: &str) -> Result<String> {
     })
 }
 
-/// Removes the Docker container `name`; its volumes stay.
-pub fn remove_container(name: &str) -> Result<String> {
-    logged("delete", name, "delete the container, not its volumes", || {
-        docker(&remove_line(name))?;
-        Ok("Deleted. Its volumes are still there.".to_owned())
-    })
+/// Removes the Docker container `id`, called `name`; its volumes stay.
+pub fn remove_container(id: &str, name: &str) -> Result<String> {
+    logged(
+        "delete",
+        &sight::docker_item_id(name),
+        "delete the container, not its volumes",
+        || remove(id, &mut docker),
+    )
+}
+
+/// Removes the container `id`, by the command lines `docker` runs.
+fn remove(id: &str, docker: &mut impl FnMut(&[String]) -> Result<Vec<u8>>) -> Result<String> {
+    let (first, then) = remove_lines(id, removes_itself(&inspect(docker, id, ".")?));
+    docker(&first)?;
+    if let Some(after) = then {
+        docker(&after).context("Docker stopped it, but did not remove it")?;
+    }
+    Ok("Deleted. Its volumes are still there.".to_owned())
 }
 
 /// What `edit` changes, in words: "2 processors, 4 GB of memory".
@@ -127,7 +215,8 @@ pub fn words(edit: &Edit) -> String {
             change.memory_mib.map(|mib| format!("{} GB of memory", gb(mib))),
             change.disk_gib.map(|gib| format!("a {gib} GB disk")),
             change.expires_at.map(|at| {
-                let left = at.saturating_sub(incus::now()) / 60;
+                // To the nearest minute: the time asked for was counted from a moment ago.
+                let left = (at.saturating_sub(incus::now()) + 30) / 60;
                 format!("{} left", plural(u32::try_from(left).unwrap_or(u32::MAX), "minute"))
             }),
         ]
@@ -163,10 +252,11 @@ pub fn gb(mib: u64) -> String {
     gb.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
-/// Writes the action into the action log before it is done and how it went after, the way the
-/// sandbox server does for its tool calls. Nothing is done when the log cannot be written.
-fn logged(tool: &str, name: &str, what: &str, work: impl FnOnce() -> Result<String>) -> Result<String> {
-    let arguments = json!({"env_id": name, "what": what});
+/// Writes the action into the action log, under `env_id`, before it is done and how it went
+/// after, the way the sandbox server does for its tool calls. Nothing is done when the log
+/// cannot be written.
+fn logged(tool: &str, env_id: &str, what: &str, work: impl FnOnce() -> Result<String>) -> Result<String> {
+    let arguments = json!({"env_id": env_id, "what": what});
     let arguments: Map<String, Value> = arguments.as_object().cloned().unwrap_or_default();
     let session = format!("window-{}", std::process::id());
     let call_id = audit::call(&session, Some("heron window"), tool, Some(&arguments))
@@ -180,7 +270,7 @@ fn logged(tool: &str, name: &str, what: &str, work: impl FnOnce() -> Result<Stri
     let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     // The change is made either way; a log that took the call but not the result shows it as
     // never answered, which is the truth about the log, not about the change.
-    let _ = audit::result(&call_id, tool, Some(name), done.is_ok(), millis, &summary);
+    let _ = audit::result(&call_id, tool, Some(env_id), done.is_ok(), millis, &summary);
     done
 }
 
@@ -191,8 +281,8 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .context("could not start the part that talks to Incus")
 }
 
-/// Runs `docker` with `line`; Docker's own words when it refuses.
-fn docker(line: &[String]) -> Result<()> {
+/// Runs `docker` with `line`: what it printed, or Docker's own words when it refuses.
+fn docker(line: &[String]) -> Result<Vec<u8>> {
     let out = Command::new("docker")
         .args(line)
         .output()
@@ -201,7 +291,7 @@ fn docker(line: &[String]) -> Result<()> {
         let said = String::from_utf8_lossy(&out.stderr);
         bail!("{}", said.trim().trim_start_matches("Error response from daemon: "));
     }
-    Ok(())
+    Ok(out.stdout)
 }
 
 #[cfg(test)]
@@ -220,16 +310,168 @@ mod tests {
             restart: Some("unless-stopped".to_owned()),
         };
         assert_eq!(
-            update_line("heron-test", &change),
+            update_line("heron-test", &change, Swap::Unset),
             line("update --cpus 0.5 --memory 64m --memory-swap 128m --restart unless-stopped heron-test")
         );
         let only_cpus = DockerChange {
             cpus: Some(2.0),
             ..DockerChange::default()
         };
-        assert_eq!(update_line("x", &only_cpus), line("update --cpus 2 x"));
-        // Never `--volumes`: what the container kept in volumes stays.
-        assert_eq!(remove_line("heron-test"), line("rm --force heron-test"));
+        assert_eq!(update_line("x", &only_cpus, Swap::Mib(0)), line("update --cpus 2 x"));
+        // Stopped first, with its own stop signal and time; never `--volumes`: what the
+        // container kept in volumes stays.
+        assert_eq!(
+            remove_lines("heron-test", false),
+            (line("stop heron-test"), Some(line("rm heron-test")))
+        );
+        // Made with --rm and running: stopped, Docker would take its unnamed volumes with it.
+        assert_eq!(remove_lines("heron-test", true), (line("rm --force heron-test"), None));
+    }
+
+    /// Every `docker` command line names the container by its full id, never by its name: a
+    /// name that is gone would be taken for the start of another container's id. What `docker
+    /// inspect` says decides how it is removed.
+    #[test]
+    fn a_container_is_inspected_changed_and_removed_by_its_full_id() {
+        let id = "0123456789abcdef".repeat(4);
+        let run = |container: Value, removing: bool| {
+            let mut lines = Vec::new();
+            // A stand-in for `docker`: `inspect` says the part of `container` it is asked for.
+            let mut docker = |line: &[String]| -> Result<Vec<u8>> {
+                lines.push(line.join(" "));
+                let answer = match line[0].as_str() {
+                    "inspect" => match line[2].as_str() {
+                        "{{json .}}" => container.to_string(),
+                        _ => container["HostConfig"].to_string(),
+                    },
+                    _ => String::new(),
+                };
+                Ok(answer.into_bytes())
+            };
+            let cpus = DockerChange {
+                cpus: Some(2.0),
+                ..DockerChange::default()
+            };
+            let said = match removing {
+                true => remove(&id, &mut docker),
+                false => update(&id, &cpus, &mut docker),
+            };
+            (said.unwrap(), lines)
+        };
+        let container = |auto_remove: bool, running: bool| json!({"HostConfig": {"AutoRemove": auto_remove, "Memory": 0, "MemorySwap": 0}, "State": {"Running": running}});
+        let deleted = "Deleted. Its volumes are still there.".to_owned();
+        let inspected = format!("inspect --format {{{{json .}}}} {id}");
+        assert_eq!(
+            run(container(false, true), false),
+            (
+                "Changed.".to_owned(),
+                vec![
+                    format!("inspect --format {{{{json .HostConfig}}}} {id}"),
+                    format!("update --cpus 2 {id}")
+                ]
+            )
+        );
+        for (auto_remove, running) in [(false, true), (true, false)] {
+            assert_eq!(
+                run(container(auto_remove, running), true),
+                (
+                    deleted.clone(),
+                    vec![inspected.clone(), format!("stop {id}"), format!("rm {id}")]
+                )
+            );
+        }
+        assert_eq!(
+            run(container(true, true), true),
+            (deleted, vec![inspected, format!("rm --force {id}")])
+        );
+    }
+
+    #[test]
+    fn a_new_memory_limit_keeps_the_swap_the_container_has() {
+        let mib: i64 = 1 << 20;
+        let one_gb = DockerChange {
+            memory_mib: Some(1024),
+            ..DockerChange::default()
+        };
+        let memory_line = |host_config: Value| update_line("x", &one_gb, swap_of(&host_config));
+        // No limit yet: what `docker run --memory 1g` gives.
+        assert_eq!(
+            memory_line(json!({"Memory": 0, "MemorySwap": 0})),
+            line("update --memory 1024m --memory-swap 2048m x")
+        );
+        assert_eq!(
+            memory_line(json!({"Memory": 512 * mib, "MemorySwap": -1})),
+            line("update --memory 1024m --memory-swap -1 x")
+        );
+        // 512 MB of memory and 1.5 GB of swap: the swap stays 1.5 GB.
+        assert_eq!(
+            memory_line(json!({"Memory": 512 * mib, "MemorySwap": 2048 * mib})),
+            line("update --memory 1024m --memory-swap 2560m x")
+        );
+        // No swap: none after either, though the sum it had is below the new memory.
+        assert_eq!(
+            memory_line(json!({"Memory": 512 * mib, "MemorySwap": 512 * mib})),
+            line("update --memory 1024m --memory-swap 1024m x")
+        );
+    }
+
+    #[test]
+    fn only_a_running_container_made_with_rm_is_removed_by_docker_itself() {
+        let container = |auto_remove: bool, running: bool| json!({"HostConfig": {"AutoRemove": auto_remove}, "State": {"Running": running}});
+        assert!(removes_itself(&container(true, true)));
+        assert!(!removes_itself(&container(true, false)));
+        assert!(!removes_itself(&container(false, true)));
+        let paused = json!({"HostConfig": {"AutoRemove": true}, "State": {"Running": true, "Paused": true}});
+        assert!(removes_itself(&paused));
+    }
+
+    #[test]
+    fn minutes_left_are_counted_to_the_nearest_minute() {
+        // 30 minutes asked for a second or two ago.
+        let thirty = Edit::Sandbox {
+            name: "x".to_owned(),
+            change: incus::Change {
+                expires_at: Some(incus::now() + 30 * 60 - 2),
+                ..incus::Change::default()
+            },
+        };
+        assert_eq!(words(&thirty), "30 minutes left");
+    }
+
+    /// The log's folder would be under a file, so it cannot be made. Where the log is comes
+    /// from the environment, which other tests read while this one runs, so the check runs in
+    /// a test program of its own, started here with that environment.
+    #[test]
+    fn nothing_is_done_when_the_action_log_cannot_be_written() {
+        const ALONE: &str = "HERON_TEST_UNWRITABLE_LOG";
+        if std::env::var_os(ALONE).is_some() {
+            let mut done = false;
+            let outcome = logged("edit", "heron-test", "nothing", || {
+                done = true;
+                Ok("Changed.".to_owned())
+            });
+            assert!(!done, "it was done with no record in the action log");
+            let error = format!("{:#}", outcome.unwrap_err());
+            assert!(
+                error.starts_with("nothing was done: the action log could not be written"),
+                "{error}"
+            );
+            return;
+        }
+        let file = std::env::temp_dir().join(format!("heron-change-test-{}", std::process::id()));
+        std::fs::write(&file, "").unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "change::tests::nothing_is_done_when_the_action_log_cannot_be_written",
+            ])
+            .env(ALONE, "1")
+            .env("XDG_STATE_HOME", &file)
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
     }
 
     #[test]
@@ -245,6 +487,7 @@ mod tests {
         };
         assert_eq!(words(&sandbox), "1 processor, 1.5 GB of memory, a 14 GB disk");
         let container = Edit::Container {
+            id: "0123456789ab".to_owned(),
             name: "x".to_owned(),
             change: DockerChange {
                 memory_mib: Some(256),

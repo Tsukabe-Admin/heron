@@ -517,22 +517,32 @@ pub struct Change {
     pub expires_at: Option<u64>,
 }
 
-/// The whole `incus` command lines that make `change` to the sandbox `id`, in the order they
-/// run: its settings at once, then its root disk. Each is confined to the sandboxes' project.
-pub fn change_lines(id: &str, change: &Change) -> Vec<Vec<String>> {
-    let settings: Vec<String> = [
-        change.cpus.map(|cpus| format!("limits.cpu={cpus}")),
-        change.memory_mib.map(|mib| format!("limits.memory={mib}MiB")),
-        change.expires_at.map(|at| format!("{KEY_EXPIRES_AT}={at}")),
+/// The settings `change` sets on a sandbox, as keys and values, in the order they are set.
+fn settings(change: &Change) -> Vec<(&'static str, String)> {
+    [
+        change.cpus.map(|cpus| ("limits.cpu", cpus.to_string())),
+        change.memory_mib.map(|mib| ("limits.memory", format!("{mib}MiB"))),
+        change.expires_at.map(|at| (KEY_EXPIRES_AT, at.to_string())),
     ]
     .into_iter()
     .flatten()
-    .collect();
+    .collect()
+}
+
+/// The whole `incus` command line that sets `settings` on the sandbox `id`. A setting set empty
+/// is taken away.
+fn set_line(id: &str, settings: &[(&str, String)]) -> Vec<String> {
+    let settings = settings.iter().map(|(key, value)| format!("{key}={value}"));
+    scoped(["config", "set", id].into_iter().map(String::from).chain(settings))
+}
+
+/// The whole `incus` command lines that make `change` to the sandbox `id`, in the order they
+/// run: its settings at once, then its root disk. Each is confined to the sandboxes' project.
+pub fn change_lines(id: &str, change: &Change) -> Vec<Vec<String>> {
+    let settings = settings(change);
     let mut lines = Vec::new();
     if !settings.is_empty() {
-        lines.push(scoped(
-            ["config", "set", id].into_iter().map(String::from).chain(settings),
-        ));
+        lines.push(set_line(id, &settings));
     }
     if let Some(gib) = change.disk_gib {
         let disk = ["config", "device", "set", id, "root"].map(String::from);
@@ -563,11 +573,50 @@ async fn admin_line(line: &[String], what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Makes `change` to the sandbox `id`.
+/// Makes `change` to the sandbox `id`, all of it or none of it.
 pub async fn change(id: &str, change: &Change) -> Result<()> {
     check_env_id(id)?;
-    for line in change_lines(id, change) {
-        admin_line(&line, "Incus did not make the change").await?;
+    // Incus takes the settings and the root disk in two steps. For the settings to be put back
+    // when it refuses the disk, what they are now is read first.
+    let before = match (settings(change).is_empty(), change.disk_gib) {
+        (false, Some(_)) => Some(instance(id).await?),
+        _ => None,
+    };
+    let run = async |line: &[String], what: &str| admin_line(line, what).await;
+    change_with(id, change, before.as_ref(), run).await
+}
+
+/// Makes `change` to the sandbox `id` with `run`, which runs one whole `incus` command line and
+/// says `what` when Incus refuses it. When Incus refuses the disk after it took the settings,
+/// they are put back to what they are in `before`, the sandbox as it was; when it refuses that
+/// too, the error says which settings are left changed.
+async fn change_with(
+    id: &str,
+    change: &Change,
+    before: Option<&Instance>,
+    mut run: impl AsyncFnMut(&[String], &str) -> Result<()>,
+) -> Result<()> {
+    for (step, line) in change_lines(id, change).iter().enumerate() {
+        let Err(refused) = run(line, "Incus did not make the change").await else {
+            continue;
+        };
+        // Only the disk comes after the settings, and only then is anything already changed.
+        let Some(before) = before.filter(|_| step > 0) else {
+            return Err(refused);
+        };
+        let made = settings(change);
+        let back: Vec<_> = made
+            .iter()
+            .map(|(key, _)| (*key, before.config.get(*key).cloned().unwrap_or_default()))
+            .collect();
+        let Err(stuck) = run(&set_line(id, &back), "could not put them back").await else {
+            return Err(refused);
+        };
+        let made: Vec<String> = made.iter().map(|(key, value)| format!("{key}={value}")).collect();
+        return Err(anyhow::anyhow!(
+            "{refused:#}. It had already set {}, and {stuck:#}",
+            made.join(" ")
+        ));
     }
     Ok(())
 }
@@ -807,19 +856,26 @@ pub async fn snapshot_create(id: &str, name: &str) -> Result<()> {
 /// give it more or less of it.
 pub async fn snapshot_restore(id: &str, name: &str) -> Result<()> {
     check_env_id(id)?;
-    let expires_at = instance(id).await?.expires_at();
-    admin(
-        &["snapshot", "restore", id, name],
-        None,
-        SHORT,
-        "could not restore the snapshot",
-    )
-    .await?;
+    let before = instance(id).await?;
+    let run = async |line: &[String], what: &str| admin_line(line, what).await;
+    restore_with(id, name, &before, run).await
+}
+
+/// Restores the snapshot `name` of the sandbox `id` with `run` (see `change_with`), then puts
+/// back the time limit it has in `before`, the sandbox as it was before.
+async fn restore_with(
+    id: &str,
+    name: &str,
+    before: &Instance,
+    mut run: impl AsyncFnMut(&[String], &str) -> Result<()>,
+) -> Result<()> {
+    let restore = scoped(["snapshot", "restore", id, name].map(String::from));
+    run(&restore, "could not restore the snapshot").await?;
     let keep = Change {
-        expires_at,
+        expires_at: before.expires_at(),
         ..Change::default()
     };
-    change(id, &keep)
+    change_with(id, &keep, None, run)
         .await
         .context("restored, but could not put its time limit back")
 }
@@ -911,5 +967,98 @@ mod tests {
         assert_eq!(mib("2048MiB"), Some(2048));
         assert_eq!(mib("10GiB"), Some(10_240));
         assert_eq!(mib("10GB"), None);
+    }
+
+    /// Runs `work`, which never waits: the Incus in these tests answers at once.
+    fn at_once<T>(work: impl Future<Output = T>) -> T {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(work).poll(&mut context) {
+            std::task::Poll::Ready(done) => done,
+            std::task::Poll::Pending => panic!("it waited for something"),
+        }
+    }
+
+    /// A stand-in for Incus: writes down each line it is given, and refuses the ones with a
+    /// word that starts with one of `refused`.
+    async fn fake_incus(ran: &mut Vec<String>, refused: &[&str], line: &[String], what: &str) -> Result<()> {
+        ran.push(line.join(" "));
+        match line
+            .iter()
+            .any(|word| refused.iter().any(|start| word.starts_with(start)))
+        {
+            true => Err(anyhow::anyhow!("{what}: refused {}", line[line.len() - 1])),
+            false => Ok(()),
+        }
+    }
+
+    fn sandbox(config: serde_json::Value) -> Instance {
+        let instance = serde_json::json!({"name": "debian-13-ab12cd", "status": "Running", "config": config});
+        serde_json::from_value(instance).unwrap()
+    }
+
+    #[test]
+    fn a_change_incus_refuses_halfway_is_put_back_or_said_exactly() {
+        let before = sandbox(serde_json::json!({"limits.cpu": "2", "limits.memory": "2GiB"}));
+        let asked = Change {
+            cpus: Some(4),
+            memory_mib: Some(8192),
+            disk_gib: Some(200),
+            expires_at: Some(1_795_400_000),
+        };
+        let made = |refused: &[&str]| {
+            let mut ran = Vec::new();
+            let run = async |line: &[String], what: &str| fake_incus(&mut ran, refused, line, what).await;
+            let outcome = at_once(change_with("debian-13-ab12cd", &asked, Some(&before), run));
+            (outcome.map_err(|error| format!("{error:#}")), ran)
+        };
+        let settings = "--project ai-sandbox config set debian-13-ab12cd \
+                        limits.cpu=4 limits.memory=8192MiB user.heron.expires_at=1795400000";
+        let disk = "--project ai-sandbox config device set debian-13-ab12cd root size=200GiB";
+        // What was not set before is taken away again.
+        let back = "--project ai-sandbox config set debian-13-ab12cd \
+                    limits.cpu=2 limits.memory=2GiB user.heron.expires_at=";
+
+        assert_eq!(made(&[]), (Ok(()), vec![settings.to_owned(), disk.to_owned()]));
+        // Over the budget: the settings go back, so nothing is changed, as the error says.
+        assert_eq!(
+            made(&["size="]),
+            (
+                Err("Incus did not make the change: refused size=200GiB".to_owned()),
+                vec![settings.to_owned(), disk.to_owned(), back.to_owned()]
+            )
+        );
+        let (stuck, ran) = made(&["size=", "limits.cpu=2"]);
+        assert_eq!(ran, [settings, disk, back]);
+        assert_eq!(
+            stuck.unwrap_err(),
+            "Incus did not make the change: refused size=200GiB. It had already set limits.cpu=4 \
+             limits.memory=8192MiB user.heron.expires_at=1795400000, and could not put them back: \
+             refused user.heron.expires_at="
+        );
+        // Settings refused: nothing was changed, and the disk is not tried.
+        let (refused, ran) = made(&["limits.cpu=4"]);
+        assert!(refused.is_err());
+        assert_eq!(ran, [settings]);
+    }
+
+    #[test]
+    fn a_restored_snapshot_keeps_the_time_limit_the_sandbox_has_now() {
+        let before = sandbox(serde_json::json!({"user.heron.expires_at": "1795400000"}));
+        let restored = |refused: &[&str]| {
+            let mut ran = Vec::new();
+            let run = async |line: &[String], what: &str| fake_incus(&mut ran, refused, line, what).await;
+            let outcome = at_once(restore_with("debian-13-ab12cd", "before-upgrade", &before, run));
+            (outcome.map_err(|error| format!("{error:#}")), ran)
+        };
+        let restore = "--project ai-sandbox snapshot restore debian-13-ab12cd before-upgrade";
+        let keep = "--project ai-sandbox config set debian-13-ab12cd user.heron.expires_at=1795400000";
+        assert_eq!(restored(&[]), (Ok(()), vec![restore.to_owned(), keep.to_owned()]));
+        let (outcome, ran) = restored(&["user.heron"]);
+        assert_eq!(ran, [restore, keep]);
+        assert!(
+            outcome
+                .unwrap_err()
+                .starts_with("restored, but could not put its time limit back")
+        );
     }
 }

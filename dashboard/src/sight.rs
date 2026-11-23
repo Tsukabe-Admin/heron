@@ -33,6 +33,8 @@ const RUNTIMES: [(&str, &str); 4] = [
 ];
 /// A model runtime that uses at least this much of one core is answering right now.
 const BUSY_PERCENT: u32 = 5;
+/// What the id of a Docker container's item starts with.
+const DOCKER: &str = "docker:";
 
 /// How busy and how big a container or a virtual machine is.
 #[derive(Clone, Copy, Default)]
@@ -89,7 +91,19 @@ pub fn incus_id(instance: &Instance) -> String {
 }
 
 pub fn docker_id(container: &Container) -> String {
-    format!("docker:{}", container.name)
+    docker_item_id(&container.name)
+}
+
+/// The id of the item of the Docker container called `name`. What the window does to the
+/// container is filed under it in the action log: a sandbox's calls are filed under its bare
+/// name, which an Incus machine can share with a container, and no Incus name has a colon.
+pub fn docker_item_id(name: &str) -> String {
+    format!("{DOCKER}{name}")
+}
+
+/// The name of the Docker container whose item has the id `id`.
+pub fn docker_name(id: &str) -> Option<&str> {
+    id.strip_prefix(DOCKER)
 }
 
 /// The processes that run language models: each is the topmost of its family, so that
@@ -434,6 +448,7 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
             },
             id,
             ending: Some(Ending::Container {
+                id: container.id.clone(),
                 name: container.name.clone(),
                 compose: container.compose_project().map(str::to_owned),
             }),

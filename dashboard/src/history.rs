@@ -10,18 +10,26 @@ const KEPT: usize = 2000;
 /// A command may run for an hour. A call still unanswered well after that never will be:
 /// its server was stopped before it could write the result.
 const NEVER_ANSWERED: Duration = Duration::from_secs(3600 + 300);
+/// How long a command may run when its call does not say: the sandbox server's default.
+const COMMAND_SECS: u64 = 120;
+/// How soon after its time limit a command is over for sure. The sandbox kills it at the
+/// limit, and for good 5 s later; the server stops waiting for it 15 s after the limit.
+const KILLED_WITHIN: Duration = Duration::from_secs(60);
 
 pub struct Action {
     call_id: String,
     pub at: SystemTime,
     tool: String,
-    /// The sandbox it was about. Unknown for a new sandbox until the result names it.
+    /// The sandbox it was about, by name. Unknown for a new sandbox until the result names it.
+    /// What the window does to a Docker container goes under the id of its item, `docker:<name>`.
     pub env_id: Option<String>,
     /// What was asked, in a few words: `$ make -j8`.
     pub what: String,
     /// The whole command, when it is longer than the one line `what` shows.
     pub whole: Option<String>,
     result: Option<Outcome>,
+    /// How long after `at` the call may still be answered; after that, no answer will come.
+    answered_within: Duration,
 }
 
 struct Outcome {
@@ -44,7 +52,7 @@ impl Action {
     pub fn verdict(&self, now: SystemTime) -> Verdict<'_> {
         let Some(outcome) = &self.result else {
             let age = now.duration_since(self.at).unwrap_or_default();
-            return if age > NEVER_ANSWERED {
+            return if age > self.answered_within {
                 Verdict::Lost
             } else {
                 Verdict::Running(age)
@@ -109,6 +117,7 @@ impl History {
                 } => {
                     let env_id = arguments.get("env_id").and_then(Value::as_str).map(str::to_owned);
                     let (what, whole) = (describe(&tool, &arguments), whole_command(&tool, &arguments));
+                    let answered_within = answered_within(&tool, &arguments);
                     self.items.push(Item::Action(Action {
                         call_id,
                         at: time,
@@ -117,6 +126,7 @@ impl History {
                         what,
                         whole,
                         result: None,
+                        answered_within,
                     }));
                 }
                 Event::Result {
@@ -171,6 +181,21 @@ impl History {
 
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+}
+
+/// How long a call may take before it is given up as never answered. A command is killed in
+/// its sandbox at its time limit, whether or not the server that started it is still there to
+/// write how it went: one whose agent was ended mid-call is over by then too.
+fn answered_within(tool: &str, arguments: &Value) -> Duration {
+    match tool {
+        "exec" => {
+            let secs = arguments.get("timeout_secs").and_then(Value::as_u64);
+            Duration::from_secs(secs.unwrap_or(COMMAND_SECS))
+                .saturating_add(KILLED_WITHIN)
+                .min(NEVER_ANSWERED)
+        }
+        _ => NEVER_ANSWERED,
     }
 }
 
@@ -278,5 +303,30 @@ mod tests {
             Verdict::Lost
         ));
         assert!(!history.anything_running(action.at + Duration::from_secs(2 * 3600)));
+    }
+
+    #[test]
+    fn a_command_whose_agent_was_ended_is_over_at_its_time_limit() {
+        let mut history = History::default();
+        history.absorb(vec![
+            // The agent is ended while `make` runs: its server never writes the result.
+            entry(1, json!({"event": "call", "call_id": "a", "session": "s1", "client": "omp 1", "tool": "exec", "arguments": {"env_id": "e", "command": "make"}})),
+            entry(2, json!({"event": "call", "call_id": "b", "session": "s1", "client": "omp 1", "tool": "exec", "arguments": {"env_id": "f", "command": "cargo build", "timeout_secs": 1800}})),
+            // Another agent goes on in the first sandbox.
+            entry(30, json!({"event": "call", "call_id": "c", "session": "s2", "client": "omp 1", "tool": "exec", "arguments": {"env_id": "e", "command": "ls"}})),
+            entry(31, json!({"event": "result", "call_id": "c", "tool": "exec", "env_id": "e", "ok": true, "ms": 40, "summary": "exit code: 0"})),
+        ]);
+        let running = |env_id, seconds| {
+            let now = at(1) + Duration::from_secs(seconds);
+            history.running_in(env_id, now).map(|action| action.call_id.as_str())
+        };
+        // Within its two minutes `make` may still run in the sandbox, whoever waits for it.
+        assert_eq!(running("e", 100), Some("a"));
+        // Past them, and the minute the sandbox and the server take to stop it, it is not.
+        assert_eq!(running("e", 120 + 61), None);
+        // A command given half an hour runs for as long.
+        assert_eq!(running("f", 1700), Some("b"));
+        assert_eq!(running("f", 1800 + 62), None);
+        assert!(!history.anything_running(at(1) + Duration::from_secs(1800 + 62)));
     }
 }

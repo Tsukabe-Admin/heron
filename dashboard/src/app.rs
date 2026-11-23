@@ -12,6 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     future::Future,
+    hash::{DefaultHasher, Hash, Hasher},
     process::Command,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -41,7 +42,7 @@ use crate::{
     look::{self, FIELD_PAD, Mode, ON_VIEW, ON_VIEW_SOFT, Press, Square, Tone, cut, fact, name, title, typed},
     lookout::{self, Update},
     model::{Ask, Detail, Ending, Gauge, Isolation, Item, Kind, Meter, Prompt, Sight, Trace},
-    prose,
+    prose, sight,
     sources::{omp, workers},
     view::{self, Seen, Want},
     worker::Order,
@@ -157,7 +158,8 @@ pub enum Message {
         key: String,
         reply: Option<Map<String, Value>>,
     },
-    /// Leaves a question unanswered: OMP goes on with the question's defaults.
+    /// Leaves a question unanswered. OMP then ends the agent's turn: it stops, and waits for
+    /// the user to tell it more.
     Decline(String),
     /// How sending an answer went.
     Answered {
@@ -184,6 +186,12 @@ pub enum Message {
     /// What is being typed to an agent Heron started, by its id.
     Saying(String, String),
     Say(String),
+    /// What was said to an agent Heron started that did not reach it: its id, the text, and why.
+    Unsaid {
+        id: String,
+        text: String,
+        problem: String,
+    },
     Stop(String),
     /// Asks whether to end something in an item's view; `EndNow` ends it, `KeepIt` does not.
     End {
@@ -262,8 +270,15 @@ pub struct App {
     changing: Option<(String, Edit)>,
     /// The dial whose card stands open over the window, showing what holds its memory.
     inspecting: Option<Gauge>,
+    /// The thing whose view is open, once it has gone from the wall: its id and its name as
+    /// last seen. Its view still goes by them.
+    vanished: Option<(String, String)>,
     /// The models each harness can use, as far as they have been asked for.
     models: HashMap<Harness, Models>,
+    /// How an order reaches the keeper of an agent Heron started, and how a thing is ended:
+    /// `workers::order` and `end::end`. Tests put their own here, so that nothing is done.
+    keeper: fn(&str, &Order) -> anyhow::Result<()>,
+    ender: fn(&Ending) -> anyhow::Result<String>,
 }
 
 /// The task for a new agent, while it is written.
@@ -330,6 +345,9 @@ impl App {
             typed_limits: HashMap::new(),
             changing: None,
             inspecting: None,
+            vanished: None,
+            keeper: workers::order,
+            ender: end::end,
         };
         if app.open == Some(Open::NewTask) {
             app.draft.folders = app.folders();
@@ -358,6 +376,11 @@ impl App {
             Message::Watch(Update::Sight(sight)) => {
                 if self.sight.as_ref().is_none_or(|seen| seen.busy != sight.busy) {
                     self.waves.clear();
+                }
+                if let Some(item) = self.open_thing()
+                    && !sight.items.iter().any(|new| new.id == item.id)
+                {
+                    self.vanished = Some((item.id.clone(), item.name.clone()));
                 }
                 self.sight = Some(sight);
                 self.keep_questions();
@@ -424,7 +447,8 @@ impl App {
                 }
                 Task::none()
             }
-            // What was typed stays, so that a change Incus or Docker refuses can be put right.
+            // What was typed stays until the change is made, so that one Incus or Docker refuses
+            // can be put right.
             Message::ChangeNow => match self.changing.take() {
                 Some((item, edit)) => Task::perform(
                     background(move || change::apply(&edit).map_err(|error| format!("{error:#}"))),
@@ -433,6 +457,12 @@ impl App {
                 None => Task::none(),
             },
             Message::Changed(item, result) => {
+                // Once made, the time left typed in goes: it would stay while the real one runs
+                // down, and go out again with the next change. The other fields keep what was
+                // typed, which is what the thing has now, or was typed while it was changed.
+                if result.is_ok() && self.open_thing().is_some_and(|open| open.id == item) {
+                    self.typed_limits.remove(&Limit::Minutes);
+                }
                 self.changed = Some((item, result.unwrap_or_else(|problem| problem)));
                 lookout::look_again();
                 Task::none()
@@ -468,10 +498,7 @@ impl App {
                 Task::none()
             }
             Message::Answer { key, reply } => self.answer(key, reply),
-            Message::Decline(key) => {
-                let reply = json!({"cancelled": true}).as_object().cloned();
-                self.answer(key, reply)
-            }
+            Message::Decline(key) => self.answer(key, Some(unanswered())),
             Message::Answered { key, item, result } => {
                 if let Err(problem) = result {
                     self.sent.remove(&key);
@@ -534,10 +561,46 @@ impl App {
                 self.sayings.insert(id, text);
                 Task::none()
             }
+            // The text leaves its field at once, so that a second Send does not send it again; it
+            // comes back when it did not arrive, so that it need not be typed again. Not when it
+            // went out and only the answer did not come: it may still arrive, and twice is worse.
             Message::Say(id) => match self.sayings.remove(&id) {
-                Some(text) if !text.trim().is_empty() => self.order(&id, Order::Say { text }, "Sent."),
+                Some(text) if !text.trim().is_empty() => {
+                    let said = Order::Say { text: text.clone() };
+                    let (worker, item, keeper) = (id.clone(), format!("worker:{id}"), self.keeper);
+                    Task::perform(
+                        background(move || {
+                            keeper(&worker, &said).map_err(|error| match error.downcast_ref::<workers::Unanswered>() {
+                                Some(_) => (true, format!("It may not have been told: {error:#}")),
+                                None => (false, format!("It could not be told: {error:#}")),
+                            })
+                        }),
+                        move |result| match result {
+                            Ok(()) => Message::Done(item.clone(), Ok("Sent.".to_owned())),
+                            Err((true, problem)) => Message::Done(item.clone(), Err(problem)),
+                            Err((false, problem)) => Message::Unsaid {
+                                id: id.clone(),
+                                text: text.clone(),
+                                problem,
+                            },
+                        },
+                    )
+                }
                 _ => Task::none(),
             },
+            Message::Unsaid { id, text, problem } => {
+                // Before whatever was typed since.
+                let back = match self.sayings.remove(&id).filter(|typed| !typed.trim().is_empty()) {
+                    Some(typed) => format!("{text} {typed}"),
+                    None => text,
+                };
+                self.sayings.insert(id.clone(), back);
+                // The field's caret stays where it was in what was typed since, which is now
+                // inside the text: what is typed next goes at the end.
+                let caret = iced::widget::operation::move_cursor_to_end(saying_id(&id));
+                let done = self.update(Message::Done(format!("worker:{id}"), Err(problem)));
+                return Task::batch([caret, done]);
+            }
             Message::Stop(id) => self.order(&id, Order::Stop, "Asked to stop."),
             // An agent that has ended only leaves its report: that goes without asking. A
             // machine that does not run is still asked about: deleting it loses what is in it.
@@ -602,9 +665,21 @@ impl App {
 
     /// Sends an agent Heron started the answer to one of its questions.
     fn answer(&mut self, key: String, reply: Option<Map<String, Value>>) -> Task<Message> {
-        let Some((item, ask)) = self.question(&key) else {
+        let Some((item, worker, order)) = self.answer_order(&key, reply) else {
             return Task::none();
         };
+        self.sent.insert(key.clone());
+        let keeper = self.keeper;
+        Task::perform(
+            background(move || keeper(&worker, &order).map_err(|error| format!("{error:#}"))),
+            move |result| Message::Answered { key, item, result },
+        )
+    }
+
+    /// The order that answers the question `key` with `reply`, or else with what has been filled
+    /// in, and the item and the agent it goes to. `None` while there is nothing to send.
+    fn answer_order(&mut self, key: &str, reply: Option<Map<String, Value>>) -> Option<(String, String, Order)> {
+        let (item, ask) = self.question(key)?;
         let (
             Detail::Agent {
                 worker: Some(worker), ..
@@ -612,47 +687,41 @@ impl App {
             Some(ask_id),
         ) = (&item.detail, ask.id.clone())
         else {
-            return Task::none();
+            return None;
         };
         let (item, worker, prompt) = (item.id.clone(), worker.id.clone(), ask.prompt.clone());
         let reply = match (reply, &prompt) {
             (Some(reply), _) => reply,
             (None, Prompt::Form { .. }) => {
-                let Some((form, Some(answers))) = self.forms.get_mut(&key) else {
-                    return Task::none();
+                let Some((form, Some(answers))) = self.forms.get_mut(key) else {
+                    return None;
                 };
                 // When a field breaks a rule of the form, it says so under itself.
-                let Some(data) = answers.submit(form) else {
-                    return Task::none();
-                };
+                let data = answers.submit(form)?;
                 Map::from_iter([("data".to_owned(), Value::Object(data))])
             }
             (None, Prompt::Write { lines, .. }) => {
                 let text = self
                     .writings
-                    .get(&key)
+                    .get(key)
                     .map(text_editor::Content::text)
                     .unwrap_or_default();
                 let text = if *lines { text } else { text.replace('\n', " ") };
                 Map::from_iter([("value".to_owned(), Value::String(text.trim_end().to_owned()))])
             }
             // A pick, a yes or a no is sent by its own click.
-            (None, Prompt::Pick { .. } | Prompt::Confirm { .. }) => return Task::none(),
+            (None, Prompt::Pick { .. } | Prompt::Confirm { .. }) => return None,
         };
-        self.sent.insert(key.clone());
-        let order = Order::Answer { id: ask_id, reply };
-        Task::perform(
-            background(move || workers::order(&worker, &order).map_err(|error| format!("{error:#}"))),
-            move |result| Message::Answered { key, item, result },
-        )
+        Some((item, worker, Order::Answer { id: ask_id, reply }))
     }
 
     /// Gives an agent Heron started an order; `done` says how it went when it went well.
     fn order(&self, id: &str, order: Order, done: &'static str) -> Task<Message> {
         let (worker, item) = (id.to_owned(), format!("worker:{id}"));
+        let keeper = self.keeper;
         Task::perform(
             background(move || {
-                workers::order(&worker, &order)
+                keeper(&worker, &order)
                     .map(|()| done.to_owned())
                     .map_err(|error| format!("It could not be told: {error:#}"))
             }),
@@ -677,14 +746,20 @@ impl App {
     }
 
     fn end_now(&mut self, item: String, ending: Ending) -> Task<Message> {
+        // Until it says how it went: a container can take its whole stop time to end.
+        if matches!(ending, Ending::Sandbox { .. } | Ending::Container { .. }) {
+            self.outcome = Some((item.clone(), "Deleting…".to_owned()));
+        }
+        let ender = self.ender;
         Task::perform(
-            background(move || end::end(&ending).map_err(|error| format!("{error:#}"))),
+            background(move || ender(&ending).map_err(|error| format!("{error:#}"))),
             move |result| Message::Done(item, result),
         )
     }
 
     /// Forgets what belonged to the open view: what its sources said, a question it asked, how
-    /// the last thing done from it went, and what was typed into its limits.
+    /// the last thing done from it went, what was typed into its limits, and the thing itself
+    /// once it is gone.
     fn leave_view(&mut self) {
         self.seen.clear();
         self.screen = None;
@@ -693,11 +768,13 @@ impl App {
         self.outcome = None;
         self.changed = None;
         self.typed_limits.clear();
+        self.vanished = None;
     }
 
-    /// What a Docker container may use now, once its view has read it.
-    fn docker_limits(&self, name: &str) -> Option<&change::DockerLimits> {
-        match self.seen.get(&Want::DockerLimits { name: name.to_owned() }) {
+    /// What a Docker container may use now, once its view has read it: by Docker's full id for
+    /// the container, `id`.
+    fn docker_limits(&self, id: &str) -> Option<&change::DockerLimits> {
+        match self.seen.get(&Want::DockerLimits { id: id.to_owned() }) {
             Some(Seen::Limits(limits)) => Some(limits),
             _ => None,
         }
@@ -727,17 +804,18 @@ impl App {
                     cpus: cpus.filter(|cpus| Some(*cpus) != limits.cpus),
                     memory_mib: memory_mib.filter(|mib| Some(*mib) != limits.memory_mib),
                     disk_gib: disk_gib.map(u64::from).filter(|gib| Some(*gib) != limits.disk_gib),
+                    // Counted from the clock now, not from the last news, which can be seconds old.
                     expires_at: minutes
-                        .filter(|minutes| Some(u64::from(*minutes)) != self.seconds_left(item).map(|left| left / 60))
-                        .map(|minutes| self.now_secs() + 60 * u64::from(minutes)),
+                        .filter(|minutes| Some(u64::from(*minutes)) != self.minutes_left(item))
+                        .map(|minutes| heron_core::incus::now() + 60 * u64::from(minutes)),
                 };
                 Ok((change != heron_core::incus::Change::default()).then(|| Edit::Sandbox {
                     name: name.clone(),
                     change,
                 }))
             }
-            (Some(Ending::Container { name, .. }), Detail::Docker { .. }) => {
-                let now = self.docker_limits(name).cloned().unwrap_or_default();
+            (Some(Ending::Container { id, name, .. }), Detail::Docker { .. }) => {
+                let now = self.docker_limits(id).cloned().unwrap_or_default();
                 let cpus = typed(Limit::Cpus)
                     .map(|text| match text.parse::<f64>() {
                         Ok(cpus) if cpus > 0.0 => Ok(cpus),
@@ -752,6 +830,7 @@ impl App {
                     restart: restart.filter(|restart| *restart != now.restart),
                 };
                 Ok((change != DockerChange::default()).then(|| Edit::Container {
+                    id: id.clone(),
                     name: name.clone(),
                     change,
                 }))
@@ -884,9 +963,15 @@ impl App {
     /// sandbox with a command running in it.
     fn in_use(&self, item: &Item) -> bool {
         match &item.detail {
-            Detail::Incus { template: Some(_), .. } => self.history.running_in(&item.name, self.now).is_some(),
+            Detail::Incus { template: Some(_), .. } => self.command_in(item).is_some(),
             _ => item.running && item.active,
         }
+    }
+
+    /// The command running in a sandbox right now, by the action log. One that is stopped
+    /// runs none, whatever the log says: a call whose result was never written stays open there.
+    fn command_in<'a>(&'a self, item: &'a Item) -> Option<&'a Action> {
+        self.history.running_in(&item.name, self.now).filter(|_| item.running)
     }
 
     /// Whether anything on the wall is in use, which is all the live sign and the blink say.
@@ -966,6 +1051,12 @@ impl App {
         }
     }
 
+    /// The time a sandbox has left, to the nearest minute, as its field shows it and as the
+    /// question before a change says it.
+    fn minutes_left(&self, item: &Item) -> Option<u64> {
+        self.seconds_left(item).map(|left| (left + 30) / 60)
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         responsive(move |size| self.page(size)).into()
     }
@@ -994,8 +1085,10 @@ impl App {
             .into(),
             Some(open) => self.side(open, size.width, false),
         };
+        // The page stands in a stack with the card closed too: Iced keeps what a widget holds,
+        // such as how far the wall is scrolled, by its place, and the card must not move it.
         let Some((meter, colour)) = self.inspecting.and_then(|gauge| self.meter(gauge)) else {
-            return page;
+            return stack![page].into();
         };
         // The card takes every click on it; a click beside it closes it, and nothing under
         // the scrim can be reached meanwhile.
@@ -1359,7 +1452,7 @@ impl App {
             },
             Detail::Incus { task, .. } => {
                 let task = task.as_ref().map(|task| (task.clone(), false));
-                match (self.history.running_in(&item.name, self.now), self.seconds_left(item)) {
+                match (self.command_in(item), self.seconds_left(item)) {
                     (Some(action), _) => Doing {
                         words: format!("running a command, {}", ending(action, self.now).0),
                         at_work: true,
@@ -1369,7 +1462,8 @@ impl App {
                     (None, Some(left)) if left <= LAST_STRETCH => {
                         quiet(format!("{}:{:02} left", left / 60, left % 60), task)
                     }
-                    (None, Some(left)) => quiet(format!("{} min left", left.div_ceil(60)), task),
+                    // To the nearest minute, as its Time left field and the change question say it.
+                    (None, Some(left)) => quiet(format!("{} min left", (left + 30) / 60), task),
                     // A machine that is no sandbox has no time left; it is at work while its
                     // processors are busy. (The lookout never marks a sandbox active.)
                     (None, None) => Doing {
@@ -1407,7 +1501,15 @@ impl App {
                 None if self.starting.as_ref() == Some(key) => {
                     ("A new agent".to_owned(), fact("It is starting.", ON_VIEW_SOFT).into())
                 }
-                None => (key.clone(), self.gone(key, room)),
+                // What was deleted from its own view still goes by its name there; what was
+                // opened from the log by the key it was filed under, a container's by its name.
+                None => match &self.vanished {
+                    Some((id, name)) => (name.clone(), self.gone(id, name, room)),
+                    None => (
+                        sight::docker_name(key).unwrap_or(key).to_owned(),
+                        self.gone(key, key, room),
+                    ),
+                },
             },
         };
         let head = row![
@@ -1452,19 +1554,23 @@ impl App {
                 worker,
                 ..
             } => {
-                page = self.actions(page, item);
+                // What comes and goes above the field to tell it something stands in a column of
+                // its own: Iced keeps a widget's state, its focus too, by its place among its
+                // siblings, and the field must keep its place.
+                let mut above = self.actions(Column::new(), item);
                 for ask in asks {
-                    page = self.asked(page, item, ask, *pane);
+                    above = self.asked(above, item, ask, *pane);
                 }
                 if let Some(worker) = worker {
-                    page = page.push(part("Its task", prose::view(&worker.task, Message::Visit)));
+                    above = above.push(part("Its task", prose::view(&worker.task, Message::Visit)));
                 }
                 let said = session
                     .and_then(|(_, words)| words.said.as_deref())
                     .or(worker.as_ref().and_then(|worker| worker.said.as_deref()));
                 if let Some(said) = said {
-                    page = page.push(part("What it said last", prose::view(said, Message::Visit)));
+                    above = above.push(part("What it said last", prose::view(said, Message::Visit)));
                 }
+                page = page.push(above);
                 if let Some(worker) = worker {
                     if let Some(why) = &worker.ended {
                         page = page.push(part(
@@ -1477,6 +1583,7 @@ impl App {
                         let saying = self.sayings.get(&id).map_or("", String::as_str);
                         page = page.push(heading("Tell it something")).push(
                             text_input("What it should know, or do next", saying)
+                                .id(saying_id(&id))
                                 .on_input({
                                     let id = id.clone();
                                     move |text| Message::Saying(id.clone(), text)
@@ -1808,7 +1915,7 @@ impl App {
         if let Some(asking) = item.ending.as_ref().and_then(|ending| self.asks_to_end(item, ending)) {
             page = page.push(asking);
         }
-        if let Some(words) = said(&self.outcome, item) {
+        if let Some(words) = said(&self.outcome, &item.id) {
             page = page
                 .push(space().height(look::S8))
                 .push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
@@ -1841,12 +1948,27 @@ impl App {
                     .unwrap_or_default();
                 format!("Delete this sandbox? Everything in it is lost{lost}.{user}")
             }
-            (Ending::Container { compose, .. }, _) => {
+            (Ending::Container { id, compose, .. }, _) => {
+                // Stopped the usual way, one made with --rm would take its unnamed volumes with
+                // it, so it is removed at once instead. Its view reads that from Docker, as the
+                // delete does: a paused one counts as running there, not on the wall.
+                let at_once = self.docker_limits(id).map(|limits| limits.removes_itself);
+                let how = match at_once {
+                    Some(false) => "",
+                    Some(true) => {
+                        " It was made with --rm, so it is stopped at once, with no time to finish what it is \
+                         doing: given that time, Docker would delete its unnamed volumes with it."
+                    }
+                    None => {
+                        " If it runs and was made with --rm, it is stopped at once, with no time to finish what \
+                         it is doing."
+                    }
+                };
                 let again = compose
                     .as_ref()
                     .map(|project| format!(" The next docker compose up in {project} makes it again."))
                     .unwrap_or_default();
-                format!("Delete this container? Only the container goes; its volumes stay.{again}")
+                format!("Delete this container? Only the container goes; its volumes stay.{how}{again}")
             }
             _ if item.ending.as_ref() != Some(ending) => "End this program?".to_owned(),
             (_, Detail::Agent { .. }) => "End this agent? What it did so far stays saved in its session.".to_owned(),
@@ -1898,7 +2020,7 @@ impl App {
         let mut fields = Column::new().spacing(look::S8);
         match (&item.ending, &item.detail) {
             (Some(Ending::Sandbox { .. }), Detail::Incus { limits, .. }) => {
-                let minutes_left = number(self.seconds_left(item).map(|left| left / 60));
+                let minutes_left = number(self.minutes_left(item));
                 fields = fields
                     .push(field(
                         Limit::Cpus,
@@ -1923,9 +2045,9 @@ impl App {
                     ))
                     .push(field(Limit::Minutes, "Time left", minutes_left, "minutes", ""));
             }
-            (Some(Ending::Container { name, .. }), Detail::Docker { .. }) => {
+            (Some(Ending::Container { id, .. }), Detail::Docker { .. }) => {
                 // Until its view has read them, there is nothing to show them against.
-                let Some(now) = self.docker_limits(name) else {
+                let Some(now) = self.docker_limits(id) else {
                     return page;
                 };
                 let cpus = now.cpus.map(|cpus| cpus.to_string()).unwrap_or_default();
@@ -1954,8 +2076,14 @@ impl App {
             Press::Plain,
             Message::Change,
         ));
+        // A change asked about for a container that compose has since made again is not asked
+        // about the new one: that has a new id.
         if let Some((of, edit)) = &self.changing
             && *of == item.id
+            && match (edit, &item.ending) {
+                (Edit::Container { id, .. }, Some(Ending::Container { id: now, .. })) => id == now,
+                _ => true,
+            }
         {
             page = page.push(
                 column![
@@ -1970,7 +2098,7 @@ impl App {
                 .spacing(look::S4),
             );
         }
-        if let Some(words) = said(&self.changed, item) {
+        if let Some(words) = said(&self.changed, &item.id) {
             page = page
                 .push(space().height(look::S8))
                 .push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
@@ -2201,10 +2329,21 @@ impl App {
         page.into()
     }
 
-    /// The view of a sandbox that no longer exists: what was done in it is still known.
-    fn gone<'a>(&'a self, name: &'a str, room: f32) -> Element<'a, Message> {
-        let page = column![fact("It no longer exists.", ON_VIEW_SOFT)];
-        self.story(page, name, room).into()
+    /// The view of a thing that no longer exists, by its `id` and `name` as last seen: how the
+    /// last thing done from its view went, and what was done in it. The action log knows a
+    /// sandbox by its name, and a Docker container by its id.
+    fn gone<'a>(&'a self, id: &'a str, name: &'a str, room: f32) -> Element<'a, Message> {
+        let mut page = column![fact("It no longer exists.", ON_VIEW_SOFT)];
+        if let Some(words) = said(&self.outcome, id) {
+            page = page
+                .push(space().height(look::S8))
+                .push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
+        }
+        let filed = match sight::docker_name(id) {
+            Some(_) => id,
+            None => name,
+        };
+        self.story(page, filed, room).into()
     }
 
     /// What was done in one sandbox, newest first, each command whole.
@@ -2259,7 +2398,7 @@ impl App {
             format!("{ago} ago")
         };
         if let (true, Some(sandbox)) = (in_log, sandbox) {
-            when = format!("{when}, in {sandbox}");
+            when = format!("{when}, in {}", place(sandbox));
         }
         let entry = match happening {
             Happening::Reaped { .. } => column![
@@ -2419,11 +2558,11 @@ fn escape(event: keyboard::Event) -> Option<Message> {
     }
 }
 
-/// The words of `outcome` when they are about `item`'s view.
-fn said<'a>(outcome: &'a Option<(String, String)>, item: &Item) -> Option<&'a str> {
+/// The words of `outcome` when they are about the view of the item `id`.
+fn said<'a>(outcome: &'a Option<(String, String)>, id: &str) -> Option<&'a str> {
     outcome
         .as_ref()
-        .filter(|(of, words)| *of == item.id && !words.is_empty())
+        .filter(|(of, words)| of == id && !words.is_empty())
         .map(|(_, words)| words.as_str())
 }
 
@@ -2524,12 +2663,37 @@ fn link<'a>(words: impl iced::widget::text::IntoFragment<'a>, message: Message) 
         .into()
 }
 
-/// What names one question of one agent for as long as it is open.
+/// What names one question of one agent for as long as it is open. One OMP did not name goes
+/// by when it was asked and by what it asks: the questions of one message share their time.
 fn ask_key(item: &Item, ask: &Ask) -> String {
     match &ask.id {
         Some(id) => format!("{} {id}", item.id),
-        None => format!("{} {}", item.id, ask.at),
+        None => {
+            let mut asks = DefaultHasher::new();
+            ask.prompt.hash(&mut asks);
+            format!("{} {} {:x}", item.id, ask.at, asks.finish())
+        }
     }
+}
+
+/// What the field to tell the agent `id` something is known by, so that its caret can be moved.
+fn saying_id(id: &str) -> iced::widget::Id {
+    iced::widget::Id::from(format!("saying {id}"))
+}
+
+/// Where something in the action log was done, in words: a sandbox by its name; a Docker
+/// container, which only the window acts on, as one.
+fn place(env_id: &str) -> String {
+    match sight::docker_name(env_id) {
+        Some(container) => format!("the Docker container {container}"),
+        None => env_id.to_owned(),
+    }
+}
+
+/// The reply to a question left unanswered. OMP ends the agent's turn on it: the agent stops,
+/// and waits for the user to tell it more.
+fn unanswered() -> Map<String, Value> {
+    Map::from_iter([("cancelled".to_owned(), Value::Bool(true))])
 }
 
 /// `~` at the start of a path is the home folder, as in a shell.
@@ -2577,11 +2741,12 @@ fn whole(text: &str, what: &str) -> Result<u32, String> {
     }
 }
 
-/// GB typed into the limit called `what`, in MiB.
+/// GB typed into the limit called `what`, in MiB. It is 0.01 GB or more: less is shown as 0 GB
+/// (`change::gb` keeps two decimals), and a question would offer to set the memory to that.
 fn mib(text: &str, what: &str) -> Result<u64, String> {
     match text.parse::<f64>() {
-        Ok(gb) if gb > 0.0 && gb.is_finite() => Ok((gb * GB as f64).round() as u64),
-        _ => Err(format!("{what} must be a number of GB above 0, like 2 or 1.5.")),
+        Ok(gb) if gb >= 0.01 && gb.is_finite() => Ok((gb * GB as f64).round() as u64),
+        _ => Err(format!("{what} must be a number of GB of 0.01 or more, like 2 or 1.5.")),
     }
 }
 
@@ -2656,6 +2821,16 @@ fn every(millis: &u64) -> mpsc::UnboundedReceiver<()> {
 
 #[cfg(test)]
 mod tests {
+    use iced_test::{
+        core::{
+            Event, Font, Pixels, clipboard, mouse,
+            renderer::Headless,
+            widget::{Operation, operation},
+        },
+        futures::futures::{StreamExt, executor::block_on},
+        runtime::{Action, UserInterface, user_interface::Cache},
+        selector::{self, Selector},
+    };
     use serde_json::json;
 
     use super::*;
@@ -2678,6 +2853,76 @@ mod tests {
     fn shows(app: &App, text: &str) -> bool {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         iced_test::simulator(app.view()).find(text).is_ok()
+    }
+
+    /// The window, drawn by hand. `redraw` draws it anew after a change with its widgets keeping
+    /// what they hold (focus, how far they are scrolled), as the real window does; a simulator
+    /// starts from nothing each time.
+    type Ui<'a> = UserInterface<'a, Message, iced::Theme, iced::Renderer>;
+
+    /// A renderer like the simulator's.
+    fn renderer() -> iced::Renderer {
+        let backend = std::env::var("ICED_TEST_BACKEND").ok();
+        block_on(<iced::Renderer as Headless>::new(
+            Font::with_name("Fira Sans"),
+            Pixels(16.0),
+            backend.as_deref(),
+        ))
+        .expect("a renderer")
+    }
+
+    /// Draws `app` anew, at the simulator's size, with what its widgets held in `kept`, and lets
+    /// `act` work on it. Gives back what the widgets hold then, and the messages sent.
+    fn redraw(
+        app: &App,
+        kept: Cache,
+        renderer: &mut iced::Renderer,
+        act: impl FnOnce(&mut Ui<'_>, &mut iced::Renderer, &mut Vec<Message>),
+    ) -> (Cache, Vec<Message>) {
+        let mut ui = UserInterface::build(app.view(), Size::new(1024.0, 768.0), kept, renderer);
+        let mut messages = Vec::new();
+        act(&mut ui, renderer, &mut messages);
+        (ui.into_cache(), messages)
+    }
+
+    /// Everything `selector` finds in `ui`, in the order of the widget tree.
+    fn found<S>(ui: &mut Ui<'_>, renderer: &iced::Renderer, selector: S) -> Vec<S::Output>
+    where
+        S: Selector + Send,
+        S::Output: Clone + Send,
+    {
+        let mut finding = selector.find_all();
+        ui.operate(renderer, &mut operation::black_box(&mut finding));
+        match finding.finish() {
+            operation::Outcome::Some(all) => all,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Hands `events` to `ui`, with the pointer at `cursor`.
+    fn simulate(
+        ui: &mut Ui<'_>,
+        renderer: &mut iced::Renderer,
+        messages: &mut Vec<Message>,
+        cursor: mouse::Cursor,
+        events: impl IntoIterator<Item = Event>,
+    ) {
+        let events: Vec<Event> = events.into_iter().collect();
+        let _ = ui.update(&events, cursor, renderer, &mut clipboard::Null, messages);
+    }
+
+    /// The messages `task` ends in, once the work it set going is done.
+    fn outputs(task: Task<Message>) -> Vec<Message> {
+        let Some(stream) = iced_test::runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        let outputs = stream.filter_map(|action| async move {
+            match action {
+                Action::Output(message) => Some(message),
+                _ => None,
+            }
+        });
+        block_on(outputs.collect())
     }
 
     fn sandbox(name: &str) -> Item {
@@ -2710,6 +2955,9 @@ mod tests {
         }
     }
 
+    /// Docker's full id for the container `docker` makes.
+    const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     /// A Docker container, of the compose project `compose` when there is one.
     fn docker(name: &str, compose: Option<&str>) -> Item {
         Item {
@@ -2726,15 +2974,32 @@ mod tests {
             active: false,
             since: None,
             detail: Detail::Docker {
-                container_id: "0123456789ab".to_owned(),
+                container_id: CONTAINER_ID.to_owned(),
                 image: "busybox".to_owned(),
                 ports: String::new(),
             },
             ending: Some(Ending::Container {
+                id: CONTAINER_ID.to_owned(),
                 name: name.to_owned(),
                 compose: compose.map(str::to_owned),
             }),
         }
+    }
+
+    /// The view of a container `docker` makes has read what it may use: 512 MB of memory and
+    /// no other limit. `removes_itself`: it was made with --rm and runs.
+    fn read_limits(app: &mut App, removes_itself: bool) {
+        app.seen.insert(
+            Want::DockerLimits {
+                id: CONTAINER_ID.to_owned(),
+            },
+            Seen::Limits(change::DockerLimits {
+                cpus: None,
+                memory_mib: Some(512),
+                restart: "no".to_owned(),
+                removes_itself,
+            }),
+        );
     }
 
     /// A window with `item` on its wall and its view open.
@@ -3097,6 +3362,7 @@ mod tests {
             ),
         ] {
             let mut app = viewing(item);
+            read_limits(&mut app, false);
             let delete = clicks(&app, "Delete it");
             assert!(matches!(&delete[..], [Message::End { .. }]));
             feed(&mut app, delete);
@@ -3105,6 +3371,46 @@ mod tests {
             assert!(app.ending.is_none());
             assert!(!shows(&app, "Yes, delete it"));
         }
+    }
+
+    /// Deleting a running container made with --rm says first that it is stopped at once; the
+    /// view says it is being deleted until it says how that went; and the container goes by its
+    /// full id. "Yes, delete it" would delete it in Docker: here the ending is only kept.
+    #[test]
+    fn a_container_made_with_rm_is_said_to_stop_at_once_and_its_delete_shows() {
+        static ENDED: std::sync::Mutex<Vec<Ending>> = std::sync::Mutex::new(Vec::new());
+        fn kept(ending: &Ending) -> anyhow::Result<String> {
+            ENDED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ending.clone());
+            Ok("Deleted. Its volumes are still there.".to_owned())
+        }
+        let mut app = viewing(docker("scratch", None));
+        app.ender = kept;
+        let delete = clicks(&app, "Delete it");
+        feed(&mut app, delete);
+        // Before its view has read what it was made with.
+        assert!(shows(
+            &app,
+            "Delete this container? Only the container goes; its volumes stay. If it runs and was made with \
+             --rm, it is stopped at once, with no time to finish what it is doing."
+        ));
+        read_limits(&mut app, true);
+        assert!(shows(
+            &app,
+            "Delete this container? Only the container goes; its volumes stay. It was made with --rm, so it \
+             is stopped at once, with no time to finish what it is doing: given that time, Docker would delete \
+             its unnamed volumes with it."
+        ));
+        let yes = clicks(&app, "Yes, delete it");
+        assert!(matches!(&yes[..], [Message::EndNow]));
+        let deleting = app.update(Message::EndNow);
+        assert!(shows(&app, "Deleting…"), "nothing says it is being deleted");
+        feed(&mut app, outputs(deleting));
+        assert!(shows(&app, "Deleted. Its volumes are still there."));
+        let ended = ENDED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(matches!(&ended[..], [Ending::Container { id, .. }] if id == CONTAINER_ID));
     }
 
     #[test]
@@ -3159,16 +3465,7 @@ mod tests {
         let mut app = viewing(docker("shop-db-1", Some("shop")));
         // Nothing to change a container against until its view has read what it may use.
         assert!(!shows(&app, "Save changes"));
-        app.seen.insert(
-            Want::DockerLimits {
-                name: "shop-db-1".to_owned(),
-            },
-            Seen::Limits(change::DockerLimits {
-                cpus: None,
-                memory_mib: Some(512),
-                restart: "no".to_owned(),
-            }),
-        );
+        read_limits(&mut app, false);
         feed(
             &mut app,
             vec![
@@ -3185,6 +3482,12 @@ mod tests {
         ));
         says_no(&mut app);
         assert!(app.changing.is_none());
+        // Docker is given the container's full id; the action log goes by its name.
+        feed(&mut app, vec![Message::Change]);
+        assert!(matches!(
+            &app.changing,
+            Some((_, Edit::Container { id, name, .. })) if id == CONTAINER_ID && name == "shop-db-1"
+        ));
     }
 
     #[test]
@@ -3237,5 +3540,506 @@ mod tests {
             &app,
             "Its models could not be listed (no omp); it will use its own choice."
         ));
+    }
+
+    /// An agent Heron started that has finished its turn and waits.
+    fn waiting_worker() -> Item {
+        let mut item = asking_worker();
+        item.now = "waiting for you".to_owned();
+        if let Detail::Agent { asks, .. } = &mut item.detail {
+            asks.clear();
+        }
+        item
+    }
+
+    /// The field to tell an agent something stays focused when something appears above it: the
+    /// word that it was sent, the agent's first answer, a question. What is typed next still
+    /// goes into it.
+    #[test]
+    fn the_field_to_tell_an_agent_something_keeps_its_focus_when_something_appears_above_it() {
+        let answered = {
+            let mut item = waiting_worker();
+            if let Detail::Agent {
+                worker: Some(worker), ..
+            } = &mut item.detail
+            {
+                worker.said = Some("I picked blue.".to_owned());
+            }
+            item
+        };
+        let sees = |item: Item| {
+            Message::Watch(Update::Sight(Sight {
+                items: vec![item],
+                ..Sight::default()
+            }))
+        };
+        let happenings = [
+            (
+                "the word that it was sent",
+                Message::Done("worker:ab12".to_owned(), Ok("Sent.".to_owned())),
+            ),
+            ("its first answer", sees(answered)),
+            ("a question", sees(asking_worker())),
+        ];
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut renderer = renderer();
+        for (what, happening) in happenings {
+            let mut app = viewing(waiting_worker());
+            let _ = app.update(Message::Saying("ab12".to_owned(), "draft".to_owned()));
+            let (kept, typed) = redraw(&app, Cache::default(), &mut renderer, |ui, renderer, messages| {
+                let field = found(ui, renderer, "draft").into_iter().next().expect("the field");
+                let at = mouse::Cursor::Available(field.visible_bounds().expect("the field shows").center());
+                simulate(ui, renderer, messages, at, iced_test::simulator::click());
+                simulate(ui, renderer, messages, at, iced_test::simulator::typewrite("x"));
+            });
+            feed(&mut app, typed);
+            let _ = app.update(happening);
+            let (_, typed) = redraw(&app, kept, &mut renderer, |ui, renderer, messages| {
+                let typing = iced_test::simulator::typewrite("y");
+                simulate(ui, renderer, messages, mouse::Cursor::Unavailable, typing);
+            });
+            assert!(
+                matches!(&typed[..], [Message::Saying(id, text)] if id == "ab12" && text == "draftxy"),
+                "what was typed after {what} went nowhere"
+            );
+        }
+    }
+
+    /// A dial's card, opened over a wall scrolled down and closed again, leaves the wall where
+    /// it was.
+    #[test]
+    fn the_wall_keeps_its_place_while_a_dials_card_stands_over_it() {
+        let mut app = App::new(None, Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: (0..40).map(|n| sandbox(&format!("debian-13-{n:06}"))).collect(),
+            meters: vec![Meter::new(Gauge::Ram, "RAM", 11_878, 30_983)],
+            ..Sight::default()
+        })));
+        // How far the wall, the first thing that scrolls, is scrolled down.
+        let wall = |ui: &mut Ui<'_>, renderer: &iced::Renderer| {
+            let scrolled = |candidate: selector::Candidate<'_>| match candidate {
+                selector::Candidate::Scrollable { translation, .. } => Some(translation.y),
+                _ => None,
+            };
+            found(ui, renderer, scrolled).first().copied().expect("the wall")
+        };
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut renderer = renderer();
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -30.0 },
+        });
+        let mut down = 0.0;
+        let (kept, _) = redraw(&app, Cache::default(), &mut renderer, |ui, renderer, messages| {
+            let on_the_wall = mouse::Cursor::Available(iced::Point::new(500.0, 600.0));
+            simulate(ui, renderer, messages, on_the_wall, [wheel]);
+            down = wall(ui, renderer);
+        });
+        assert!(down > 0.0, "the wall did not scroll");
+        let _ = app.update(Message::Inspect(Gauge::Ram));
+        let mut open = 0.0;
+        let (kept, _) = redraw(&app, kept, &mut renderer, |ui, renderer, _| open = wall(ui, renderer));
+        let _ = app.update(Message::Uninspect);
+        let mut closed = 0.0;
+        let _ = redraw(&app, kept, &mut renderer, |ui, renderer, _| closed = wall(ui, renderer));
+        assert_eq!((open, closed), (down, down));
+    }
+
+    /// What is said to an agent leaves its field when it is sent, and comes back, before what
+    /// was typed since, when it does not arrive. The keeper of "ab12" cannot exist: real ids
+    /// have 8 digits.
+    #[test]
+    fn what_does_not_reach_an_agent_goes_back_into_its_field() {
+        let mut app = viewing(waiting_worker());
+        let _ = app.update(Message::Saying("ab12".to_owned(), "use the blue one".to_owned()));
+        let sending = app.update(Message::Say("ab12".to_owned()));
+        assert!(!app.sayings.contains_key("ab12"), "the text stayed while it was sent");
+        let _ = app.update(Message::Saying("ab12".to_owned(), "and hurry".to_owned()));
+        feed(&mut app, outputs(sending));
+        assert_eq!(
+            app.sayings.get("ab12").map(String::as_str),
+            Some("use the blue one and hurry")
+        );
+        assert!(
+            matches!(&app.outcome, Some((item, words)) if item == "worker:ab12" && words.starts_with("It could not be told:"))
+        );
+    }
+
+    /// An order that went out but drew no answer may still arrive: what was said does not come
+    /// back into the field, where a second Send would say it twice.
+    #[test]
+    fn what_may_have_reached_an_agent_does_not_come_back() {
+        fn unanswered(_: &str, _: &Order) -> anyhow::Result<()> {
+            Err(anyhow::anyhow!(workers::Unanswered))
+        }
+        let mut app = viewing(waiting_worker());
+        app.keeper = unanswered;
+        let _ = app.update(Message::Saying("ab12".to_owned(), "use the blue one".to_owned()));
+        let sending = app.update(Message::Say("ab12".to_owned()));
+        feed(&mut app, outputs(sending));
+        assert_eq!(app.sayings.get("ab12"), None, "what may have arrived came back");
+        assert!(
+            matches!(&app.outcome, Some((item, words)) if item == "worker:ab12" && words.starts_with("It may not have been told:"))
+        );
+    }
+
+    /// The work `task` sets going, each step as the runtime would be handed it.
+    fn steps(task: Task<Message>) -> Vec<Action<Message>> {
+        iced_test::runtime::task::into_stream(task).map_or_else(Vec::new, |stream| block_on(stream.collect()))
+    }
+
+    /// When what was said comes back into its field, before what was typed since, the caret
+    /// goes to the end: what is typed next follows all of it, and does not land inside it.
+    #[test]
+    fn what_is_typed_after_words_come_back_goes_at_the_end() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut renderer = renderer();
+        let mut app = viewing(waiting_worker());
+        // "use the blue one" is on its way, and "and hurry" is typed meanwhile.
+        let _ = app.update(Message::Saying("ab12".to_owned(), "and hurr".to_owned()));
+        let (kept, typed) = redraw(&app, Cache::default(), &mut renderer, |ui, renderer, messages| {
+            let field = found(ui, renderer, "and hurr").into_iter().next().expect("the field");
+            let at = mouse::Cursor::Available(field.visible_bounds().expect("the field shows").center());
+            simulate(ui, renderer, messages, at, iced_test::simulator::click());
+            simulate(ui, renderer, messages, at, iced_test::simulator::typewrite("y"));
+        });
+        assert!(matches!(&typed[..], [Message::Saying(_, text)] if text == "and hurry"));
+        feed(&mut app, typed);
+        let back = app.update(Message::Unsaid {
+            id: "ab12".to_owned(),
+            text: "use the blue one".to_owned(),
+            problem: "It could not be told: its keeper does not answer".to_owned(),
+        });
+        let (_, typed) = redraw(&app, kept, &mut renderer, |ui, renderer, messages| {
+            for step in steps(back) {
+                if let Action::Widget(mut operation) = step {
+                    ui.operate(renderer, operation.as_mut());
+                }
+            }
+            let typing = iced_test::simulator::typewrite("!");
+            simulate(ui, renderer, messages, mouse::Cursor::Unavailable, typing);
+        });
+        assert!(
+            matches!(&typed[..], [Message::Saying(id, text)] if id == "ab12" && text == "use the blue one and hurry!"),
+            "what was typed next did not go at the end"
+        );
+    }
+
+    /// A sandbox with `minutes` left.
+    fn sandbox_with(minutes: u64) -> Item {
+        let mut item = sandbox("debian-13-abc123");
+        if let Detail::Incus { expires_at, .. } = &mut item.detail {
+            *expires_at = Some(heron_core::incus::now() + 60 * minutes);
+        }
+        item
+    }
+
+    /// What was typed into the limits stays while a change is refused, so that it can be put
+    /// right. Once the change is made, the time left typed in goes, so that it does not go out
+    /// again with the next change; the other fields keep what was typed, which is what the
+    /// thing has now, or was typed while the change was made.
+    #[test]
+    fn a_change_that_is_made_clears_the_time_left_typed_in_and_a_refused_one_keeps_it() {
+        let mut app = viewing(sandbox_with(10));
+        feed(
+            &mut app,
+            vec![Message::Limit(Limit::Minutes, "30".to_owned()), Message::Change],
+        );
+        // "Yes, change it" would change the sandbox in Incus: what it brings back is fed instead.
+        let (item, _) = app.changing.take().expect("it asks first");
+        let _ = app.update(Message::Changed(item.clone(), Err("Incus refused it.".to_owned())));
+        assert_eq!(app.typed_limits.get(&Limit::Minutes).map(String::as_str), Some("30"));
+        // Typed while the change is made.
+        let _ = app.update(Message::Limit(Limit::Memory, "3".to_owned()));
+        let _ = app.update(Message::Changed(item, Ok("Changed.".to_owned())));
+        assert!(
+            !app.typed_limits.contains_key(&Limit::Minutes),
+            "the time left typed in stayed after the change was made"
+        );
+        assert_eq!(app.typed_limits.get(&Limit::Memory).map(String::as_str), Some("3"));
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![sandbox_with(30)],
+            ..Sight::default()
+        })));
+        feed(
+            &mut app,
+            vec![Message::Limit(Limit::Cpus, "4".to_owned()), Message::Change],
+        );
+        let asked = Edit::Sandbox {
+            name: "debian-13-abc123".to_owned(),
+            change: heron_core::incus::Change {
+                cpus: Some(4),
+                memory_mib: Some(3 * GB),
+                ..Default::default()
+            },
+        };
+        assert_eq!(app.changing.as_ref().map(|(_, edit)| edit), Some(&asked));
+    }
+
+    /// The time left is shown and compared to the nearest minute, as the question says it: 30
+    /// minutes set a moment ago read 30, not 29, and 30 typed again changes nothing.
+    #[test]
+    fn the_time_left_is_counted_to_the_nearest_minute() {
+        let mut app = viewing(sandbox_with(30));
+        app.now += Duration::from_secs(1);
+        assert!(
+            shows(&app, "30") && !shows(&app, "29"),
+            "the time left does not read 30"
+        );
+        let _ = app.update(Message::Limit(Limit::Minutes, "30".to_owned()));
+        app.now += Duration::from_secs(1);
+        assert_eq!(app.open_thing().map(|item| app.edit_of(item)), Some(Ok(None)));
+    }
+
+    /// The time left typed in is counted from the clock when it is saved, not from the window's
+    /// last news, which can be seconds old.
+    #[test]
+    fn a_new_time_left_is_counted_from_now() {
+        let mut app = viewing(sandbox_with(10));
+        let _ = app.update(Message::Limit(Limit::Minutes, "30".to_owned()));
+        app.now -= Duration::from_secs(5);
+        let before = heron_core::incus::now();
+        let edit = app.open_thing().map(|item| app.edit_of(item));
+        let Some(Ok(Some(Edit::Sandbox { change, .. }))) = edit else {
+            panic!("no change of the time left");
+        };
+        assert!(
+            change.expires_at >= Some(before + 30 * 60),
+            "it has less than 30 minutes"
+        );
+    }
+
+    /// A sandbox deleted from the view the wall opened keeps that view: its name, how the
+    /// deleting went, and what was done in it, which is known by its name.
+    #[test]
+    fn a_sandbox_deleted_from_its_view_keeps_its_name_its_history_and_how_it_went() {
+        let mut app = viewing(sandbox("debian-13-abc123"));
+        let call = json!({"time": "2026-11-20T21:00:00.000Z", "event": "call", "call_id": "a", "session": "s", "client": "omp 1",
+            "tool": "exec", "arguments": {"env_id": "debian-13-abc123", "command": "uname -r"}});
+        let _ = app.update(Message::Watch(Update::Log(vec![serde_json::from_value(call).unwrap()])));
+        assert!(shows(&app, "$ uname -r"));
+        let delete = clicks(&app, "Delete it");
+        feed(&mut app, delete);
+        // "Yes, delete it" would delete it in Incus: what that brings back is fed instead.
+        let (item, _) = app.ending.take().expect("it asks first");
+        let _ = app.update(Message::Watch(Update::Sight(Sight::default())));
+        let _ = app.update(Message::Done(item, Ok("Deleted.".to_owned())));
+        for words in ["debian-13-abc123", "It no longer exists.", "Deleted.", "$ uname -r"] {
+            assert!(
+                shows(&app, words),
+                "the view of what was deleted does not show {words:?}"
+            );
+        }
+        assert!(!shows(&app, "incus:ai-sandbox/debian-13-abc123"));
+    }
+
+    /// What the window sends OMP for an answer: a form's answers under `data`, a yes or a no as
+    /// `confirmed`, and "Do not answer" as `cancelled`.
+    #[test]
+    fn an_answer_goes_to_omp_in_the_shape_it_takes() {
+        let key = "worker:ab12 f1".to_owned();
+        let order = |reply: Value| Order::Answer {
+            id: "f1".to_owned(),
+            reply: reply.as_object().cloned().unwrap_or_default(),
+        };
+        let mut app = viewing(asking_worker());
+        let _ = app.update(Message::Answering(key.clone(), form::Change::Pick(0, 1)));
+        let filled_in = app.answer_order(&key, None).map(|(.., order)| order);
+        assert_eq!(filled_in, Some(order(json!({"data": {"colour": "blue"}}))));
+        let decline = clicks(&app, "Do not answer");
+        assert!(matches!(&decline[..], [Message::Decline(declined)] if *declined == key));
+        // Sent as the click sends it, to a keeper that only keeps what it is given; the form's
+        // own answer is filled in, so a decline that sent it would show here.
+        static ORDERS: std::sync::Mutex<Vec<(String, Order)>> = std::sync::Mutex::new(Vec::new());
+        fn kept(worker: &str, order: &Order) -> anyhow::Result<()> {
+            let mut orders = ORDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            orders.push((worker.to_owned(), order.clone()));
+            Ok(())
+        }
+        app.keeper = kept;
+        for message in decline {
+            let sent = outputs(app.update(message));
+            assert!(matches!(&sent[..], [Message::Answered { result: Ok(()), .. }]));
+        }
+        let orders = ORDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(*orders, [("ab12".to_owned(), order(json!({"cancelled": true})))]);
+        drop(orders);
+
+        let mut confirming = asking_worker();
+        if let Detail::Agent { asks, .. } = &mut confirming.detail {
+            asks[0].prompt = Prompt::Confirm {
+                title: "Delete these files?".to_owned(),
+                message: "Three files in /home/u/work.".to_owned(),
+            };
+        }
+        let mut app = viewing(confirming);
+        for (words, confirmed) in [("Yes", true), ("No", false)] {
+            let click = clicks(&app, words);
+            let [Message::Answer { key: sent, reply }] = &click[..] else {
+                panic!("{words} sent {} messages", click.len());
+            };
+            assert_eq!(*sent, key);
+            let answered = app.answer_order(&key, reply.clone()).map(|(.., order)| order);
+            assert_eq!(answered, Some(order(json!({ "confirmed": confirmed }))), "{words}");
+        }
+    }
+
+    /// A limit is a whole number of 1 or more, a container's processors a number above 0, and
+    /// memory 0.01 GB or more, the least the window shows: nothing typed sets a limit to 0.
+    #[test]
+    fn a_limit_is_never_set_to_zero() {
+        for typed in ["0", "-1", "1.5", "two"] {
+            assert!(whole(typed, "Time left").is_err(), "{typed:?} was taken");
+        }
+        assert_eq!(whole("1", "Time left"), Ok(1));
+        for typed in ["0", "-1", "0.0001", "0.009", "NaN", "inf", "a lot"] {
+            assert!(mib(typed, "Memory").is_err(), "{typed:?} was taken");
+        }
+        assert_eq!(mib("0.01", "Memory"), Ok(10));
+        assert_eq!(mib("1.5", "Memory"), Ok(1536));
+
+        let mut app = viewing(docker("shop-db-1", None));
+        read_limits(&mut app, false);
+        for typed in ["0", "-0.5"] {
+            feed(
+                &mut app,
+                vec![Message::Limit(Limit::Cpus, typed.to_owned()), Message::Change],
+            );
+            assert!(app.changing.is_none(), "{typed:?} processors were asked about");
+            assert!(matches!(&app.changed, Some((_, problem)) if problem.starts_with("Processors must be")));
+        }
+    }
+
+    /// What the window does to a Docker container is filed under the container's own item, so
+    /// that an Incus sandbox of the same name does not take it for its own: it is not in the
+    /// sandbox's view, and in the log it names the container and opens the container's view.
+    #[test]
+    fn what_was_done_to_a_container_is_not_taken_for_a_sandbox_of_the_same_name() {
+        let mut app = App::new(Some(Open::Thing("incus:ai-sandbox/web".to_owned())), Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![sandbox("web"), docker("web", None)],
+            ..Sight::default()
+        })));
+        let edit = json!({"time": "2026-11-20T21:00:00.000Z", "event": "call", "call_id": "a", "session": "window-1",
+            "client": "heron window", "tool": "edit", "arguments": {"env_id": sight::docker_item_id("web"), "what": "1 processor"}});
+        let _ = app.update(Message::Watch(Update::Log(vec![serde_json::from_value(edit).unwrap()])));
+        assert!(
+            !shows(&app, "from the window: set 1 processor"),
+            "the sandbox web lists what was done to the container web"
+        );
+        feed(&mut app, vec![Message::Open(Open::Log)]);
+        let from_log = clicks(&app, "from the window: set 1 processor");
+        let [Message::Open(Open::Thing(key))] = &from_log[..] else {
+            panic!("the entry in the log opens nothing");
+        };
+        assert_eq!(app.find(key).map(|item| item.source), Some(Source::Docker));
+        assert_eq!(place(key), "the Docker container web");
+        assert_eq!(place("web"), "web");
+        // Opened from the log once it is gone, it is still called by its name.
+        let key = key.clone();
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![sandbox("web")],
+            ..Sight::default()
+        })));
+        feed(&mut app, from_log);
+        assert!(!shows(&app, &key), "the view is titled with the key it was filed under");
+        assert!(shows(&app, "It no longer exists."));
+    }
+
+    /// A change asked about for a container is not asked about the one compose made in its
+    /// place: that has another id.
+    #[test]
+    fn a_change_asked_for_a_container_made_again_is_not_asked_about_the_new_one() {
+        let mut app = viewing(docker("web", None));
+        read_limits(&mut app, false);
+        feed(
+            &mut app,
+            vec![Message::Limit(Limit::Cpus, "1".to_owned()), Message::Change],
+        );
+        assert!(shows(&app, "Yes, change it"));
+        if let Some((_, Edit::Container { id, .. })) = &mut app.changing {
+            *id = "fedcba".repeat(10);
+        }
+        assert!(!shows(&app, "Yes, change it"), "the new container is asked about");
+    }
+
+    /// A sandbox's card says its time to the nearest minute, as its Time left field does.
+    #[test]
+    fn a_sandboxs_card_and_field_say_the_same_minutes() {
+        let mut item = sandbox("debian-13-abc123");
+        let app = viewing(item.clone());
+        if let Detail::Incus { expires_at, .. } = &mut item.detail {
+            *expires_at = Some(app.now_secs() + 29 * 60 + 10);
+        }
+        assert_eq!(app.minutes_left(&item), Some(29));
+        assert_eq!(app.doing(&item).words, "29 min left");
+    }
+
+    /// A paused container is not running on the wall, but Docker says it runs: deleted, one made
+    /// with --rm is stopped at once, and the question says so.
+    #[test]
+    fn a_paused_container_made_with_rm_is_said_to_stop_at_once() {
+        let mut paused = docker("scratch", None);
+        paused.running = false;
+        let mut app = viewing(paused);
+        read_limits(&mut app, true);
+        let delete = clicks(&app, "Delete it");
+        feed(&mut app, delete);
+        assert!(shows(
+            &app,
+            "Delete this container? Only the container goes; its volumes stay. It was made with --rm, so it \
+             is stopped at once, with no time to finish what it is doing: given that time, Docker would delete \
+             its unnamed volumes with it."
+        ));
+    }
+
+    /// A command the action log still counts as running does not make a stopped sandbox in use
+    /// or at work: one that is stopped runs none.
+    #[test]
+    fn a_stopped_sandbox_runs_no_command_whatever_the_log_says() {
+        let mut app = App::new(None, Mode::LightGrey);
+        let call = json!({"time": "2026-11-20T21:00:00.000Z", "event": "call", "call_id": "a", "session": "s", "client": "omp 1",
+            "tool": "exec", "arguments": {"env_id": "debian-13-abc123", "command": "make"}});
+        let _ = app.update(Message::Watch(Update::Log(vec![serde_json::from_value(call).unwrap()])));
+        let Some(Happening::Action(action)) = app.history.newest_first().next() else {
+            panic!("the call is not in the history");
+        };
+        app.now = action.at + Duration::from_secs(10);
+        let mut item = sandbox("debian-13-abc123");
+        assert!(app.in_use(&item) && app.doing(&item).at_work);
+        item.running = false;
+        assert!(!app.in_use(&item), "a stopped sandbox is in use");
+        assert!(!app.doing(&item).at_work, "a stopped sandbox is at work");
+    }
+
+    /// The questions of one message share their time. When the first is answered in Tern, the
+    /// second is what the window holds, not the first one's form; a question that stays the
+    /// same keeps its name.
+    #[test]
+    fn the_next_question_of_one_message_takes_the_place_of_the_first() {
+        let asking = |legend: &str| {
+            let mut item = asking_worker();
+            if let Detail::Agent { asks, worker, pane, .. } = &mut item.detail {
+                // An agent in Tern, whose questions OMP does not name to the window.
+                *worker = None;
+                *pane = Some(3);
+                asks[0].id = None;
+                asks[0].prompt = Prompt::Form {
+                    html: format!("<form><fieldset><legend>{legend}</legend><input name=\"a\"></fieldset></form>"),
+                };
+            }
+            item
+        };
+        let mut app = App::new(None, Mode::LightGrey);
+        let mut keys = Vec::new();
+        for legend in ["First?", "Second?", "Second?"] {
+            let _ = app.update(Message::Watch(Update::Sight(Sight {
+                items: vec![asking(legend)],
+                ..Sight::default()
+            })));
+            let held: Vec<String> = app.forms.values().map(|(form, _)| form.headline()).collect();
+            assert_eq!(held, [legend]);
+            keys.extend(app.forms.keys().cloned());
+        }
+        assert!(keys[0] != keys[1] && keys[1] == keys[2]);
     }
 }

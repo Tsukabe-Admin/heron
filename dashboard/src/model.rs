@@ -81,9 +81,15 @@ pub enum Ending {
     SystemService { unit: String },
     /// A sandbox Heron's server made: deleted, with its snapshots.
     Sandbox { name: String },
-    /// A Docker container: removed; its volumes stay. `compose`: the `docker compose` project
-    /// that made it, which makes it again at its next `up`.
-    Container { name: String, compose: Option<String> },
+    /// A Docker container: removed; its volumes stay. `id`: Docker's full id for it, which
+    /// every `docker` command is given; a name that is gone would be taken as the start of
+    /// another container's id. `compose`: the `docker compose` project that made it, which
+    /// makes it again at its next `up`.
+    Container {
+        id: String,
+        name: String,
+        compose: Option<String>,
+    },
 }
 
 /// What a machine may use, as far as it is known: what the window can change about it.
@@ -106,7 +112,7 @@ pub struct Ask {
 }
 
 /// What a question looks like.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Prompt {
     /// The `ask` tool's question: a whole HTML form.

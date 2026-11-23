@@ -47,9 +47,10 @@ pub enum Want {
     DockerLog {
         name: String,
     },
-    /// What a Docker container may use: its processors, its memory, its restart policy.
+    /// What a Docker container may use: its processors, its memory, its restart policy; and
+    /// whether it was made with `--rm`. By Docker's full id for it, as all the window does to it.
     DockerLimits {
-        name: String,
+        id: String,
     },
     Cards,
     /// What an agent's session says: what it did last, its model, what it said last.
@@ -102,12 +103,12 @@ impl Want {
                 }
             }
             Detail::Incus { .. } => Vec::new(),
-            Detail::Docker { .. } => vec![
+            Detail::Docker { container_id, .. } => vec![
                 Self::DockerLog {
                     name: item.name.clone(),
                 },
                 Self::DockerLimits {
-                    name: item.name.clone(),
+                    id: container_id.clone(),
                 },
             ],
             Detail::Model { .. } => vec![Self::Cards],
@@ -141,7 +142,7 @@ impl Want {
             Self::DockerLog { name } => {
                 printed("docker", &["logs", "--tail", &LINES.to_string(), name]).map(Seen::Lines)
             }
-            Self::DockerLimits { name } => change::docker_limits(name).map(Seen::Limits),
+            Self::DockerLimits { id } => change::docker_limits(id).map(Seen::Limits),
             Self::Cards => gpu::cards().map(Seen::Cards),
             Self::Session { session_file } => Ok(Seen::Session {
                 deeds: omp::latest(session_file, DEEDS),
