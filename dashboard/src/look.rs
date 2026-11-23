@@ -10,7 +10,7 @@
 use std::{fs, io, path::PathBuf, process::Command, sync::LazyLock};
 
 use iced::{
-    Background, Border, Color, Element, Font, Length, Shadow, Theme, Vector, border, color,
+    Background, Border, Color, Element, Font, Length, Padding, Shadow, Theme, Vector, border, color,
     font::{Family, Weight},
     overlay::menu,
     widget::{
@@ -38,8 +38,9 @@ pub const ON_VIEW_SOFT: Color = color!(0xb9c3dc);
 /// What a field in a view lies in: the navy a step darker, like a hollow. Also the empty part
 /// of a dial.
 pub const WELL: Color = color!(0x1a2d58);
-/// A button in a view that is not the one thing to do next: the navy a step lighter.
-const GHOST: Color = color!(0x2e4783);
+/// A button in a view that is not the one thing to do next: the navy a step lighter. Also
+/// what `inline code` lies on in what an agent wrote.
+pub const GHOST: Color = color!(0x2e4783);
 
 /// The waves and dials of the panel at the top of the wall, in order: the processor and the
 /// PC's memory, then each graphics card. Inside the panel these colours name what is
@@ -257,7 +258,7 @@ pub const BODY: f32 = 17.0;
 pub const LARGE: f32 = 24.0;
 /// How tall a line of the small size is, typed or not: on the spacing scale below, so that lines
 /// stacked with no gap between them keep the rhythm.
-const SMALL_LINE: f32 = 20.0;
+pub const SMALL_LINE: f32 = 20.0;
 
 /// Every distance in the window is one of these steps, four pixels apart, so that things line
 /// up and the same kind of gap is the same everywhere (LOOK.md rule 17). Each is named by its
@@ -279,19 +280,19 @@ pub const ROUND_BUTTON: f32 = 8.0;
 pub const FIELD_PAD: [f32; 2] = [S8, S12];
 
 /// Facts, and words that can be clicked: Nunito, rounded and heavy enough to read when small.
-const TEXT: Font = Font {
+pub const TEXT: Font = Font {
     family: Family::Name("Nunito"),
     weight: Weight::Semibold,
     ..Font::DEFAULT
 };
 /// The one fact of a card that is read first: what the thing is doing.
-const STRONG: Font = Font {
+pub const STRONG: Font = Font {
     family: Family::Name("Nunito"),
     weight: Weight::ExtraBold,
     ..Font::DEFAULT
 };
 /// Names, titles and the words on buttons: Fredoka, round like the logo's name.
-const HEAD: Font = Font {
+pub const HEAD: Font = Font {
     family: Family::Name("Fredoka"),
     weight: Weight::Semibold,
     ..Font::DEFAULT
@@ -679,6 +680,52 @@ pub fn hollow_entry(of: Square) -> impl Fn(&Theme, button::Status) -> button::St
     }
 }
 
+/// `content` in a hollow pressed into a thing of `of`'s colour: on its floor, under the shade
+/// of its upper lip, with light along its lower lip. A card's facts lie in one; in a view each
+/// part that reads as one block does, so that the parts stand apart.
+pub fn sunk<'a, Message: 'a>(content: impl Into<Element<'a, Message>>, of: Square) -> Element<'a, Message> {
+    let floor = container(content)
+        .padding(HOLLOW_PAD)
+        .width(Length::Fill)
+        .clip(true)
+        .style(hollow(of));
+    sunk_floor(floor, of)
+}
+
+/// A floor made elsewhere, such as a button for a hollow that can be clicked, in its hollow.
+pub fn sunk_floor<'a, Message: 'a>(floor: impl Into<Element<'a, Message>>, of: Square) -> Element<'a, Message> {
+    let shade = container(floor)
+        .padding(Padding::ZERO.top(HOLLOW_SHADE_HEIGHT))
+        .style(hollow_shade(of));
+    container(shade)
+        .padding(Padding::ZERO.bottom(1))
+        .style(hollow_lip(of))
+        .into()
+}
+
+/// What a program printed, or what is typed into a shell, set apart as code: on the view's
+/// well, a step deeper than the hollow it lies in and less round.
+pub fn code_box<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .padding(FIELD_PAD)
+        .width(Length::Fill)
+        .clip(true)
+        .style(|_: &Theme| flat(WELL, ROUND_PLATE))
+        .into()
+}
+
+/// `text` as code, each line whole as it was written: one longer than the room scrolls
+/// sideways, as in a terminal, instead of breaking where a terminal would not.
+pub fn code<'a, Message: 'a>(text: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+    let sideways =
+        scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3).spacing(S4));
+    code_box(
+        scrollable(typed(text, ON_VIEW).wrapping(Wrapping::None))
+            .direction(sideways)
+            .style(scroll(ON_VIEW_SOFT)),
+    )
+}
+
 /// What stands behind a plate with a number on it, raised off the floor of a card's hollow:
 /// the light along its top and a small shadow.
 pub fn plate_rim(of: Square) -> impl Fn(&Theme) -> container::Style {
@@ -1043,6 +1090,16 @@ pub fn fits_typed(width: f32) -> usize {
 pub fn cut(text: &str, max: usize) -> String {
     match text.char_indices().nth(max.saturating_sub(1)) {
         Some((end, _)) if text[end..].chars().nth(1).is_some() => format!("{}…", &text[..end]),
+        _ => text.to_owned(),
+    }
+}
+
+/// `text` cut to `max` characters from the front, starting with `…` when something was left
+/// out: for a path, whose end says the most.
+pub fn cut_start(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    match count.checked_sub(max.max(1)) {
+        Some(over) if over > 0 => format!("…{}", text.chars().skip(over + 1).collect::<String>()),
         _ => text.to_owned(),
     }
 }

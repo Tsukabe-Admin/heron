@@ -41,7 +41,8 @@ use crate::{
     look::{self, FIELD_PAD, Mode, ON_VIEW, ON_VIEW_SOFT, Press, Square, Tone, cut, fact, name, title, typed},
     lookout::{self, Update},
     model::{Ask, Detail, Ending, Gauge, Isolation, Item, Kind, Meter, Prompt, Sight, Trace},
-    sources::workers,
+    prose,
+    sources::{omp, workers},
     view::{self, Seen, Want},
     worker::Order,
 };
@@ -211,6 +212,8 @@ pub enum Message {
     /// closes it again.
     Inspect(Gauge),
     Uninspect,
+    /// Opens a link from what an agent wrote, in the desktop's own program for it.
+    Visit(String),
 }
 
 pub struct App {
@@ -386,6 +389,13 @@ impl App {
                 if let Some(gauge) = self.inspecting.take() {
                     self.seen.remove(&Want::Holders(gauge));
                 }
+                Task::none()
+            }
+            Message::Visit(link) => {
+                // Waited for on a thread of its own, so that it leaves no process behind.
+                thread::spawn(move || {
+                    let _ = Command::new("xdg-open").arg(link).status();
+                });
                 Task::none()
             }
             Message::Blink => {
@@ -1247,7 +1257,7 @@ impl App {
         ];
         let lines = column![
             card_name(&item.name, square, column_width, 1.0, None),
-            hollow(facts, square)
+            look::sunk(facts, square)
         ];
         container(card(lines, square, item.id.clone()))
             .width(column_width)
@@ -1288,7 +1298,7 @@ impl App {
         let lines = if folded {
             column![named]
         } else {
-            column![named, hollow(facts, square)]
+            column![named, look::sunk(facts, square)]
         };
         card(lines, square, item.id.clone())
     }
@@ -1340,8 +1350,8 @@ impl App {
                 worker
                     .said
                     .as_ref()
-                    .and_then(|said| said.lines().find(|line| !line.trim().is_empty()))
-                    .map(|line| (line.trim().to_owned(), false)),
+                    .and_then(|said| said.lines().map(prose::plain).find(|line| !line.is_empty()))
+                    .map(|line| (line, false)),
             ),
             Detail::Agent { pane: Some(_), .. } => match item.since {
                 Some(since) => quiet(format!("waiting for you, {}", waited(since)), None),
@@ -1422,70 +1432,45 @@ impl App {
             .into()
     }
 
+    /// The view of one thing: its facts in a hollow, what can be done to it, then each part of
+    /// what is known about it under its name, in a hollow of its own.
     fn about<'a>(&'a self, item: &'a Item, room: f32) -> Element<'a, Message> {
-        let doing = self.doing(item);
         let mut page = Column::new();
         if let (Isolation::Vm, Some(screen)) = (item.isolation, &self.screen) {
             let screen = image(screen.clone()).width(Fill).border_radius(look::ROUND_BUTTON);
-            page = page.push(screen).push(space().height(look::S20));
+            page = page.push(screen).push(space().height(look::S16));
         }
-        // Read first, so in the heavier weight, as on the card.
-        page = page.push(
-            look::status(
-                format!("{}, {}", what(item), doing.words),
-                if doing.at_work { ON_VIEW } else { ON_VIEW_SOFT },
-            )
-            .wrapping(Wrapping::WordOrGlyph),
-        );
-        if let Some((note, is_typed)) = doing.note {
-            page = page.push(match is_typed {
-                true => typed(note, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph),
-                false => fact(note, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph),
-            });
-        }
-        page = page.push(fact(who(item), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
-        if item.running {
-            page = page.push(fact(numbers(item, false).join(", "), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
-        }
-
+        let session = self.session_of(item);
+        page = page.push(self.facts(item, session.map(|(_, words)| words), room));
+        // What a part holds has the hollow's padding less room than the view.
+        let inside = room - 2.0 * look::HOLLOW_PAD[1];
         match &item.detail {
             Detail::Agent {
-                harness,
-                folder,
                 pane,
-                session_file,
                 helpers,
                 asks,
                 worker,
                 ..
             } => {
-                page = page.push(fact(format!("a session of {harness}"), ON_VIEW_SOFT));
-                if let Some(folder) = folder {
-                    page = page.push(typed(
-                        cut(&look::short_path(folder), look::fits_typed(room)),
-                        ON_VIEW_SOFT,
-                    ));
-                }
                 page = self.actions(page, item);
                 for ask in asks {
-                    page = self.asked(page, item, ask, *pane, room);
+                    page = self.asked(page, item, ask, *pane);
                 }
                 if let Some(worker) = worker {
-                    if let Some(model) = &worker.model {
-                        page = page.push(heading("Its model")).push(typed(model.as_str(), ON_VIEW));
-                    }
-                    page = page
-                        .push(heading("Its task"))
-                        .push(fact(worker.task.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph));
-                    if let Some(said) = &worker.said {
-                        page = page
-                            .push(heading("What it said last"))
-                            .push(fact(said.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph));
-                    }
+                    page = page.push(part("Its task", prose::view(&worker.task, Message::Visit)));
+                }
+                let said = session
+                    .and_then(|(_, words)| words.said.as_deref())
+                    .or(worker.as_ref().and_then(|worker| worker.said.as_deref()));
+                if let Some(said) = said {
+                    page = page.push(part("What it said last", prose::view(said, Message::Visit)));
+                }
+                if let Some(worker) = worker {
                     if let Some(why) = &worker.ended {
-                        page = page
-                            .push(heading("Why it ended"))
-                            .push(fact(why.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph));
+                        page = page.push(part(
+                            "Why it ended",
+                            fact(why.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph),
+                        ));
                     }
                     if item.running {
                         let id = worker.id.clone();
@@ -1509,37 +1494,21 @@ impl App {
                         }
                     }
                 }
-                page = page.push(heading("What it did last"));
-                let deeds = session_file.as_ref().and_then(|file| {
-                    self.seen.get(&Want::Deeds {
-                        session_file: file.clone(),
-                    })
+                let deeds = session.map(|(deeds, _)| deeds).filter(|deeds| !deeds.is_empty());
+                page = page.push(match deeds {
+                    Some(deeds) => part("What it did last", self.deeds(deeds, inside)),
+                    None => column![
+                        heading("What it did last"),
+                        fact("Nothing that is written down.", ON_VIEW_SOFT)
+                    ]
+                    .into(),
                 });
-                match deeds {
-                    Some(Seen::Deeds(deeds)) if !deeds.is_empty() => {
-                        for deed in deeds.iter().rev().take(SHOWN) {
-                            let ago = look::span(self.now_secs().saturating_sub(deed.at));
-                            let ago = if ago.starts_with("under") {
-                                "now".to_owned()
-                            } else {
-                                ago
-                            };
-                            let what = look::short_path(&deed.what);
-                            page = page.push(row![
-                                container(fact(ago, ON_VIEW_SOFT)).width(56),
-                                container(fact(deed.tool.clone(), ON_VIEW_SOFT)).width(48),
-                                container(typed(cut(&what, look::fits_typed(room - 104.0)), ON_VIEW)).clip(true)
-                            ]);
-                        }
-                    }
-                    _ => page = page.push(fact("Nothing that is written down.", ON_VIEW_SOFT)),
-                }
                 if !helpers.is_empty() {
-                    page = page.push(heading("Running under it"));
+                    let mut under = Column::new().spacing(look::S4);
                     for helper in helpers {
-                        let command = cut(&look::short_path(&helper.command), look::fits_typed(room - 40.0));
-                        page = page.push(row![
-                            container(typed(command, ON_VIEW_SOFT)).width(Fill).clip(true),
+                        let command = cut(&look::short_path(&helper.command), look::fits_typed(inside - 40.0));
+                        under = under.push(row![
+                            container(typed(command, ON_VIEW)).width(Fill).clip(true),
                             link(
                                 "end",
                                 Message::End {
@@ -1549,9 +1518,10 @@ impl App {
                             ),
                         ]);
                         if let Some(asking) = self.asks_to_end(item, &helper.ending) {
-                            page = page.push(asking);
+                            under = under.push(asking);
                         }
                     }
+                    page = page.push(part("Running under it", under));
                 }
                 let made: Vec<&Item> = self
                     .things()
@@ -1571,46 +1541,132 @@ impl App {
                 if loaded.is_empty() {
                     page = page.push(fact("None that it tells about.", ON_VIEW_SOFT));
                 }
+                let mut models = Column::new().spacing(look::S8);
                 for model in loaded {
                     let kept = model
                         .unloads_at
                         .map(|at| format!(", kept for {}", look::span(at.saturating_sub(self.now_secs()))));
-                    page = page
-                        .push(container(name(cut(&model.name, look::fits(room, look::BODY)), ON_VIEW)).clip(true))
-                        .push(fact(
-                            format!(
-                                "{} in memory, {} of it on a graphics card",
-                                look::memory(model.memory_mib),
-                                look::memory(model.gpu_mib)
+                    models = models.push(look::sunk(
+                        column![
+                            container(name(cut(&model.name, look::fits(inside, look::BODY)), ON_VIEW)).clip(true),
+                            fact(
+                                format!(
+                                    "{} in memory, {} of it on a graphics card",
+                                    look::memory(model.memory_mib),
+                                    look::memory(model.gpu_mib)
+                                ),
+                                ON_VIEW_SOFT,
                             ),
-                            ON_VIEW_SOFT,
-                        ))
-                        .push(fact(
-                            format!("reads {} tokens at once{}", model.context, kept.unwrap_or_default()),
-                            ON_VIEW_SOFT,
-                        ));
+                            fact(
+                                format!("reads {} tokens at once{}", model.context, kept.unwrap_or_default()),
+                                ON_VIEW_SOFT,
+                            ),
+                        ],
+                        Square::Open,
+                    ));
                 }
-                page = page.push(heading("Graphics cards"));
+                page = page.push(models).push(heading("Graphics cards"));
                 match self.seen.get(&Want::Cards) {
                     Some(Seen::Cards(cards)) => {
+                        let mut shown = Column::new().spacing(look::S8);
                         for (number, card) in cards.iter().enumerate() {
-                            page = page
-                                .push(fact(format!("{}, card {number}", card.name), ON_VIEW))
-                                .push(fact(
-                                    format!(
-                                        "{} of {} in use, {}% busy",
-                                        look::memory(card.used_mib),
-                                        look::memory(card.total_mib),
-                                        card.busy_percent
+                            shown = shown.push(look::sunk(
+                                column![
+                                    fact(format!("{} (card {number})", card.name), ON_VIEW),
+                                    fact(
+                                        format!(
+                                            "{} of {} in use, {}% busy",
+                                            look::memory(card.used_mib),
+                                            look::memory(card.total_mib),
+                                            card.busy_percent
+                                        ),
+                                        ON_VIEW_SOFT,
                                     ),
-                                    ON_VIEW_SOFT,
-                                ));
+                                ],
+                                Square::Open,
+                            ));
                         }
+                        page = page.push(shown);
                     }
                     Some(Seen::Nothing(why)) => {
                         page = page.push(fact(why.clone(), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph))
                     }
                     _ => {}
+                }
+            }
+            Detail::Incus { project, .. } => {
+                page = self.limits_part(page, item);
+                page = self.actions(page, item);
+                page = self.story(page, &item.name, room);
+                let console = Want::Console {
+                    project: project.clone(),
+                    name: item.name.clone(),
+                };
+                page = self.printed(page, "On its console", self.seen.get(&console));
+            }
+            Detail::Docker { .. } => {
+                page = self.limits_part(page, item);
+                page = self.actions(page, item);
+                let log = Want::DockerLog {
+                    name: item.name.clone(),
+                };
+                page = self.printed(page, "What it printed last", self.seen.get(&log));
+            }
+        }
+        page.into()
+    }
+
+    /// The top of a thing's view: what it is doing, in the heavier weight, and under it each
+    /// fact by its name, in a hollow. `words` is what its session says, for an agent.
+    fn facts<'a>(&'a self, item: &'a Item, words: Option<&'a omp::Words>, room: f32) -> Element<'a, Message> {
+        let doing = self.doing(item);
+        let mut block = column![
+            look::status(
+                format!("{}, {}", what(item), doing.words),
+                if doing.at_work { ON_VIEW } else { ON_VIEW_SOFT },
+            )
+            .wrapping(Wrapping::WordOrGlyph)
+        ];
+        if let Some((note, is_typed)) = doing.note {
+            block = block.push(match is_typed {
+                true => typed(note, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph),
+                false => fact(note, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph),
+            });
+        }
+        // A value takes what the hollow leaves beside the names.
+        let value_room = room - 2.0 * look::HOLLOW_PAD[1] - LABEL - look::S12;
+        let plain =
+            |words: String| -> Element<'a, Message> { fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph).into() };
+        let shell = |words: &str| -> Element<'a, Message> {
+            container(typed(
+                cut(&look::short_path(words), look::fits_typed(value_room)),
+                ON_VIEW,
+            ))
+            .clip(true)
+            .into()
+        };
+        let mut facts: Vec<(&str, Element<'a, Message>)> = vec![("Started by", plain(item.started_by.clone()))];
+        match &item.detail {
+            Detail::Agent {
+                harness,
+                folder,
+                worker,
+                ..
+            } => {
+                facts.push(("Program", plain(harness.clone())));
+                // What its session says it runs on, before what it was told to run on.
+                let model = words
+                    .and_then(|words| words.model.as_deref())
+                    .or(worker.as_ref().and_then(|worker| worker.model.as_deref()));
+                facts.push((
+                    "Model",
+                    match model {
+                        Some(model) => shell(model),
+                        None => fact("its program's own choice", ON_VIEW_SOFT).into(),
+                    },
+                ));
+                if let Some(folder) = folder {
+                    facts.push(("Folder", shell(folder)));
                 }
             }
             Detail::Incus {
@@ -1619,40 +1675,79 @@ impl App {
                 snapshots,
                 ..
             } => {
-                let made_from = match template {
-                    Some(template) => format!("made from {template}"),
-                    None => format!("in the Incus project {project}"),
-                };
-                page = page.push(fact(made_from, ON_VIEW_SOFT));
+                facts.push(match template {
+                    Some(template) => ("Made from", plain(template.clone())),
+                    None => ("Incus project", plain(project.clone())),
+                });
                 if !snapshots.is_empty() {
-                    page = page.push(
-                        fact(format!("snapshots: {}", snapshots.join(", ")), ON_VIEW_SOFT)
-                            .wrapping(Wrapping::WordOrGlyph),
-                    );
+                    facts.push(("Snapshots", plain(snapshots.join(", "))));
                 }
-                page = self.limits_part(page, item);
-                page = self.actions(page, item);
-                page = self.story(page, &item.name, room);
-                let console = Want::Console {
-                    project: project.clone(),
-                    name: item.name.clone(),
-                };
-                page = self.printed(page, "On its console", self.seen.get(&console), room);
             }
             Detail::Docker { image, ports, .. } => {
-                page = page.push(container(typed(cut(image, look::fits_typed(room)), ON_VIEW_SOFT)).clip(true));
+                facts.push(("Image", shell(image)));
                 if !ports.is_empty() {
-                    page = page.push(fact(format!("ports: {ports}"), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
+                    facts.push(("Ports", plain(ports.clone())));
                 }
-                page = self.limits_part(page, item);
-                page = self.actions(page, item);
-                let log = Want::DockerLog {
-                    name: item.name.clone(),
-                };
-                page = self.printed(page, "What it printed last", self.seen.get(&log), room);
             }
+            Detail::Model { .. } => {}
         }
-        page.into()
+        if item.running {
+            facts.push(("Uses", plain(numbers(item, false).join(", "))));
+        }
+        let mut named = Column::new();
+        for (name, value) in facts {
+            named = named.push(
+                row![
+                    container(fact(name, ON_VIEW_SOFT)).width(LABEL),
+                    container(value).width(Fill)
+                ]
+                .spacing(look::S12),
+            );
+        }
+        look::sunk(block.push(space().height(look::S8)).push(named), Square::Open)
+    }
+
+    /// What an agent's session says, while its view watches it: its deeds, and its words.
+    fn session_of(&self, item: &Item) -> Option<(&[omp::Deed], &omp::Words)> {
+        let Detail::Agent {
+            session_file: Some(file),
+            ..
+        } = &item.detail
+        else {
+            return None;
+        };
+        match self.seen.get(&Want::Session {
+            session_file: file.clone(),
+        }) {
+            Some(Seen::Session { deeds, words }) => Some((deeds, words)),
+            _ => None,
+        }
+    }
+
+    /// What an agent did last, newest first: how long ago, with what, and on what.
+    fn deeds<'a>(&'a self, deeds: &'a [omp::Deed], room: f32) -> Element<'a, Message> {
+        let mut rows = Column::new();
+        for deed in deeds.iter().rev().take(SHOWN) {
+            let ago = look::span(self.now_secs().saturating_sub(deed.at));
+            let ago = if ago.starts_with("under") {
+                "now".to_owned()
+            } else {
+                ago
+            };
+            let what = look::short_path(&deed.what);
+            let room = look::fits_typed(room - 104.0);
+            // A changed file's path is cut from its front, so that the file's name shows.
+            let what = match deed.tool.as_str() {
+                "edit" | "write" | "delete" | "move" => look::cut_start(&what, room),
+                _ => cut(&what, room),
+            };
+            rows = rows.push(row![
+                container(fact(ago, ON_VIEW_SOFT)).width(56),
+                container(fact(deed.tool.clone(), ON_VIEW_SOFT)).width(48),
+                container(typed(what, ON_VIEW)).clip(true)
+            ]);
+        }
+        rows.into()
     }
 
     /// What can be done to a thing from its view, as words to click, and how the last of it
@@ -1707,7 +1802,8 @@ impl App {
                     "The system keeps it running; only root can stop it:",
                     ON_VIEW_SOFT,
                 ))
-                .push(typed(format!("sudo systemctl stop {unit}"), ON_VIEW));
+                .push(space().height(look::S8))
+                .push(look::code(format!("sudo systemctl stop {unit}")));
         }
         if let Some(asking) = item.ending.as_ref().and_then(|ending| self.asks_to_end(item, ending)) {
             page = page.push(asking);
@@ -1922,7 +2018,6 @@ impl App {
         item: &'a Item,
         ask: &'a Ask,
         pane: Option<u64>,
-        room: f32,
     ) -> Column<'a, Message> {
         let key = ask_key(item, ask);
         page = page.push(heading("It asks you"));
@@ -1932,11 +2027,13 @@ impl App {
         let wrapped = |words: String, tone| fact(words, tone).wrapping(Wrapping::WordOrGlyph);
         if ask.id.is_none() {
             if let Some((form, _)) = self.forms.get(&key) {
+                let mut lines = Column::new();
                 for (depth, line) in form.lines() {
                     let tone = if depth == 0 { ON_VIEW } else { ON_VIEW_SOFT };
-                    page =
-                        page.push(container(wrapped(line, tone)).padding(Padding::ZERO.left(12.0 * f32::from(depth))));
+                    lines =
+                        lines.push(container(wrapped(line, tone)).padding(Padding::ZERO.left(12.0 * f32::from(depth))));
                 }
+                page = page.push(look::sunk(lines, Square::Open));
             }
             page = page.push(space().height(look::S12));
             return page.push(match pane {
@@ -1971,18 +2068,15 @@ impl App {
                 if let Some((form, Some(answers))) = self.forms.get(&key) {
                     let changes = key.clone();
                     page = page
-                        .push(
-                            form::view(form, answers, room)
-                                .map(move |change| Message::Answering(changes.clone(), change)),
-                        )
+                        .push(form::view(form, answers).map(move |change| Message::Answering(changes.clone(), change)))
                         .push(space().height(look::S16))
                         .push(answer_or_not(&key));
                 }
             }
             Prompt::Pick { title, options } => {
                 page = page
-                    .push(wrapped(title.clone(), ON_VIEW))
-                    .push(space().height(look::S8));
+                    .push(look::sunk(wrapped(title.clone(), ON_VIEW), Square::Open))
+                    .push(space().height(look::S12));
                 let mut picks = Column::new().spacing(look::S8);
                 for option in options {
                     let pick = Message::Answer {
@@ -2003,8 +2097,10 @@ impl App {
                     reply: reply(json!({ "confirmed": confirmed })),
                 };
                 page = page
-                    .push(wrapped(title.clone(), ON_VIEW))
-                    .push(wrapped(message.clone(), ON_VIEW_SOFT))
+                    .push(look::sunk(
+                        column![wrapped(title.clone(), ON_VIEW), wrapped(message.clone(), ON_VIEW_SOFT)],
+                        Square::Open,
+                    ))
                     .push(space().height(look::S12))
                     .push(
                         row![
@@ -2023,7 +2119,7 @@ impl App {
                 if let Some(content) = self.writings.get(&key) {
                     let typing = key.clone();
                     page = page
-                        .push(wrapped(title.clone(), ON_VIEW))
+                        .push(look::sunk(wrapped(title.clone(), ON_VIEW), Square::Open))
                         .push(space().height(look::S8))
                         .push(
                             text_editor(content)
@@ -2197,27 +2293,24 @@ impl App {
                     .width(Fill)
                     .style(look::hollow_entry(Square::Open))
                     .on_press(Message::Open(Open::Thing(sandbox.to_owned())));
-                pressed_in(floor.into(), Square::Open)
+                look::sunk_floor(floor, Square::Open)
             }
-            _ => hollow(entry, Square::Open),
+            _ => look::sunk(entry, Square::Open),
         }
     }
 
-    /// The last lines a console or a log holds, if it holds any.
+    /// The last lines a console or a log holds, if it holds any, as code: each line whole,
+    /// scrolling sideways when it is long.
     fn printed<'a>(
         &'a self,
         mut page: Column<'a, Message>,
         label: &'a str,
         seen: Option<&'a Seen>,
-        room: f32,
     ) -> Column<'a, Message> {
         match seen {
             Some(Seen::Lines(lines)) if !lines.is_empty() => {
-                page = page.push(heading(label));
                 let from = lines.len().saturating_sub(SHOWN);
-                for line in &lines[from..] {
-                    page = page.push(container(typed(cut(line, look::fits_typed(room)), ON_VIEW)).clip(true));
-                }
+                page = page.push(heading(label)).push(look::code(lines[from..].join("\n")));
             }
             Some(Seen::Nothing(why)) => {
                 page = page
@@ -2274,6 +2367,11 @@ fn heading<'a>(label: &'a str) -> Element<'a, Message> {
         space().height(look::S8)
     ]
     .into()
+}
+
+/// A part of a view: its name, then what it holds, in a hollow of its own.
+fn part<'a>(label: &'a str, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    column![heading(label), look::sunk(content, Square::Open)].into()
 }
 
 /// How full a memory is: a ring filled in `colour` with the gigabytes in use in its middle,
@@ -2367,27 +2465,6 @@ fn fold_control<'a>(key: String, folded: bool, of: Square) -> Element<'a, Messag
 /// What the fold control of the card `key` is known by, to find it in tests.
 fn fold_id(key: &str) -> iced::widget::Id {
     iced::widget::Id::from(format!("fold {key}"))
-}
-
-/// The facts of a card, in a hollow pressed into it, so that they stand apart from its name.
-fn hollow<'a>(facts: Column<'a, Message>, of: Square) -> Element<'a, Message> {
-    let floor = container(facts.clip(true))
-        .padding(look::HOLLOW_PAD)
-        .width(Fill)
-        .style(look::hollow(of));
-    pressed_in(floor.into(), of)
-}
-
-/// `floor` laid in a hollow of a thing of `of`'s colour: under the shade of its upper lip,
-/// with light along its lower lip.
-fn pressed_in<'a>(floor: Element<'a, Message>, of: Square) -> Element<'a, Message> {
-    let shade = container(floor)
-        .padding(Padding::ZERO.top(look::HOLLOW_SHADE_HEIGHT))
-        .style(look::hollow_shade(of));
-    container(shade)
-        .padding(Padding::ZERO.bottom(1))
-        .style(look::hollow_lip(of))
-        .into()
 }
 
 /// What a thing uses, each number on a plate of its own that stands in the card's hollow.
@@ -2749,7 +2826,8 @@ mod tests {
         );
         feed(&mut app, from_wall);
         // Its view names who started it and what it is for.
-        clicks(&app, "by MCP: Test the sandbox tools");
+        clicks(&app, "Started by");
+        clicks(&app, "MCP: Test the sandbox tools");
         clicks(&app, "build the parser");
         let closed = clicks(&app, "Close");
         assert!(matches!(&closed[..], [Message::Close]));

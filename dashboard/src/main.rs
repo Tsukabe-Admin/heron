@@ -23,6 +23,7 @@ mod holding;
 mod look;
 mod lookout;
 mod model;
+mod prose;
 mod sight;
 mod sources;
 mod view;

@@ -1,8 +1,8 @@
 //! What an OMP session did last: the commands it ran, the files it changed and the commits
 //! it made. OMP keeps these in a small file of their own next to the session
 //! (`<session>/changes.jsonl`), so for those the session file itself, which grows to tens of
-//! megabytes, is never read. Only its end is read, to see whether the agent waits on an
-//! answer to a question.
+//! megabytes, is never read. Only its end is read: to see whether the agent waits on an
+//! answer to a question, which model it runs on, and what it said last.
 
 use std::{
     fs::File,
@@ -20,6 +20,9 @@ const TAIL_BYTES: u64 = 96 * 1024;
 /// How much of the end of a session file is read to find a question: room for the longest
 /// message an agent writes, its thinking included.
 const QUESTION_TAIL_BYTES: u64 = 1024 * 1024;
+/// How far back the last words are looked for when the end holds none: an agent at work can
+/// fill megabytes with tool calls and what they printed before it writes again.
+const WORDS_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Debug, serde::Serialize)]
 pub struct Deed {
@@ -85,6 +88,75 @@ pub fn open_question(session_file: &str) -> Option<Ask> {
         at: last.timestamp.unwrap_or(0) / 1000,
         prompt: Prompt::Form { html: html.to_owned() },
     })
+}
+
+/// Which model the agent of a session runs on, and what it said last.
+#[derive(Clone, PartialEq, Default, Debug, serde::Serialize)]
+pub struct Words {
+    /// The model of its last message: "anthropic/claude-opus-5-5".
+    pub model: Option<String>,
+    /// Its last message that has words in it, in Markdown, as it wrote it.
+    pub said: Option<String>,
+}
+
+/// What `Words` says of the session in `session_file`, from the end of it: the last
+/// megabyte, and only when that holds no words, the last eight.
+pub fn last_words(session_file: &str) -> Words {
+    let path = Path::new(session_file);
+    let words = words_in(&tail(path, QUESTION_TAIL_BYTES));
+    let size = path.metadata().map_or(0, |about| about.len());
+    match words.said {
+        None if size > QUESTION_TAIL_BYTES => Words {
+            model: words.model,
+            said: words_in(&tail(path, WORDS_TAIL_BYTES)).said,
+        },
+        _ => words,
+    }
+}
+
+/// `Words` from the last lines of a session file.
+fn words_in(tail: &str) -> Words {
+    #[derive(Deserialize)]
+    struct Entry {
+        message: Option<Message>,
+    }
+    #[derive(Deserialize)]
+    struct Message {
+        role: String,
+        #[serde(default)]
+        content: Value,
+        provider: Option<String>,
+        model: Option<String>,
+    }
+    let mut words = Words::default();
+    // Only the agent's own messages are read whole; the rest are passed over unread.
+    let theirs = tail.lines().rev().filter(|line| line.contains(r#""role":"assistant""#));
+    for message in theirs.filter_map(|line| serde_json::from_str::<Entry>(line).ok()?.message) {
+        if message.role != "assistant" {
+            continue;
+        }
+        if words.model.is_none() {
+            words.model = match (message.provider, message.model) {
+                (Some(provider), Some(model)) => Some(format!("{provider}/{model}")),
+                (None, model) => model,
+                (Some(_), None) => None,
+            };
+        }
+        let text: Vec<&str> = message
+            .content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        if !text.is_empty() {
+            words.said = Some(text.join("\n\n"));
+            break;
+        }
+    }
+    words
 }
 
 /// The last `bytes` of a file as text, from the first whole line on.
@@ -200,5 +272,20 @@ mod tests {
         std::fs::write(&session, format!("{user}\n")).unwrap();
         assert!(open_question(session_file).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_model_is_the_last_messages_and_the_words_the_last_ones_with_words() {
+        let said = r#"{"type":"message","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-5-5","content":[{"type":"text","text":"Done: **the picker**.\n\n```sh\ncargo test\n```"}]}}"#;
+        let user = r#"{"type":"message","message":{"role":"user","content":"and \"role\":\"assistant\" in words"}}"#;
+        let working = r#"{"type":"message","message":{"role":"assistant","provider":"anthropic","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"…"},{"type":"text","text":"  "},{"type":"toolCall","id":"t1","name":"bash","arguments":{}}]}}"#;
+        let words = words_in(&format!("{said}\n{user}\n{working}\n"));
+        // The model was changed after its last words: the newer one is what it runs on.
+        assert_eq!(words.model.as_deref(), Some("anthropic/claude-opus-5-5"));
+        assert_eq!(
+            words.said.as_deref(),
+            Some("Done: **the picker**.\n\n```sh\ncargo test\n```")
+        );
+        assert_eq!(words_in(&format!("{user}\n")), Words::default());
     }
 }

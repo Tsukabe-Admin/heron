@@ -33,6 +33,8 @@ tokio = { workspace = true, features = ["rt"] }
 scraper = { version = "0.29.0", default-features = false }
 # The `pattern` a form puts on a text field.
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode"] }
+# What an agent writes is Markdown; read here and drawn in the window's own look (`prose.rs`).
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 iced_test = "=0.14.0"

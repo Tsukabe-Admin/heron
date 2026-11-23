@@ -80,10 +80,18 @@ in both.
     colour a step darker, a shade under its upper lip and light along its lower lip. In it,
     first what the thing is doing, in the heavier weight; then the last thing it did, typed;
     then who started it; then what it uses, each number on a small plate of the card's own
-    colour that stands up off the floor of the hollow. In a view, each thing done in a
-    sandbox lies in a hollow of its own pressed into the navy, like a block of code: when and
-    where and how it ended, the command typed, and why it was refused. In the log a click on
-    it opens that sandbox, and its floor lightens under the pointer.
+    colour that stands up off the floor of the hollow.
+
+    **A view is made of hollows too**, pressed into the navy, so that its parts never run
+    together. First the thing's facts: what it is doing, in the heavier weight, then each fact
+    by its name (started by, program, model, folder, image, uses). Then its buttons, on the
+    navy. Then each part under its name in a hollow of its own: a question (its words, then
+    each field with its legend), the task, what it said last, what it did last, what runs
+    under it; each model a runtime holds, and each graphics card. Each thing done in a sandbox
+    lies in a hollow of its own, like a block of code: when, where, how it ended, the command
+    typed, why it was refused; in the log a click on it opens that sandbox, and its floor
+    lightens under the pointer. What a console or a log printed lies in a code box: the well,
+    a step deeper than a hollow and less round (6), in JetBrains Mono.
 13. **The panel at the top is the PC's own instruments**, in the manner of GlassWire: a navy
     card like a view, in two groups, each under its heading. "How busy", with its legend at
     the right of the heading (each colour with its newest value): how busy the processor and
@@ -137,6 +145,14 @@ in both.
     system keeps; a graphics card lists every process on it, how it uses the card (computes,
     draws, or both), and what the driver keeps. The rows and bars add up to what the dial
     shows. It is read every two seconds, and only while the card is open.
+20. **What an agent wrote is drawn as it wrote it**, the way OMP draws it in a terminal: its
+    last words and its task are Markdown. Headings in Fredoka (17) or the heavier weight;
+    paragraphs apart; lists with bullets or numbers, stood in; **bold** heavier and *stressed*
+    words slanted; quotes beside a bar; tables over a faint line; `inline code` in JetBrains
+    Mono on a chip of the flat button's tone; blocks of code in the code box, each line whole
+    and scrolling sideways when it is longer than the room, as in a terminal. Links are yellow
+    and underlined, and open in the desktop's browser. Its card shows the first line of it in
+    plain words. The model it runs on is the one its session names on its last message.
 
 ## Not allowed
 
@@ -182,7 +198,10 @@ over one on the panel's heading, and the slow fade over a hard on and off.
 Then the user asked for the dials to open what takes up their memory, like dgop or GPU
 Taskman, as a card over the window, and for the cards' model names, "RTX 2080 Ti (card 0)",
 instead of "Card 0" alone: rule 19, and the names in rule 13. Then they wanted each entry
-of the log "in its own little separated code block": the hollows of rule 12.
+of the log "in its own little separated code block": the hollows of rule 12. Then they found
+every view hard to read ("it seems like a plain text document") and wanted its parts kept
+apart, code set as code, the model in use named, and an agent's text "the same format omp
+uses": the views of rule 12 and the Markdown of rule 20.
 
 - **Layout:** at the top of the wall the app's picture and name (with the light of rule 10
   beside it while something is in use), one line that says what is going on, and the two
@@ -197,7 +216,8 @@ of the log "in its own little separated code block": the hollows of rule 12.
 - **Colours:** those of rule 2 and rule 16, and the tones made from them: `#434b46` and
   `#b1b8b3`, the softer ink on the light grey and on the dark wall; `#b9c3dc`, the softer one
   in a view and on the panel; `#1a2d58`, what a field lies in and the empty part of a dial;
-  `#2e4783`, a button that lies flat in a view; `#364c7c`, the faint lines across the waves;
+  `#2e4783`, a button that lies flat in a view, and the chip under `inline code`; `#364c7c`,
+  the faint lines across the waves and under a table's head;
   `#d3d6d1` and `#2f3532`, where the switch lies under the pointer; `#101512` and black,
   what shadows are made of, and the scrim of rule 19. A card's hollow is its colour mixed
   with 11 % black, the shade under its upper lip with 38 % black (two pixels), its lower lip

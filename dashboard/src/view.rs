@@ -8,6 +8,7 @@ use std::{
     fs,
     io::{Read, Write},
     os::unix::net::UnixStream,
+    path::Path,
     process::Command,
     thread,
     time::Duration,
@@ -51,7 +52,8 @@ pub enum Want {
         name: String,
     },
     Cards,
-    Deeds {
+    /// What an agent's session says: what it did last, its model, what it said last.
+    Session {
         session_file: String,
     },
     /// What holds the memory a dial shows: the programs in RAM, the processes on a card.
@@ -66,7 +68,11 @@ pub enum Seen {
     Screen(Vec<u8>),
     Lines(Vec<String>),
     Cards(Vec<gpu::Card>),
-    Deeds(Vec<omp::Deed>),
+    /// What an agent did last, oldest first, and its model and last words.
+    Session {
+        deeds: Vec<omp::Deed>,
+        words: omp::Words,
+    },
     Limits(change::DockerLimits),
     Holders(Vec<Holder>),
     /// Why there is nothing to show.
@@ -107,7 +113,7 @@ impl Want {
             Detail::Model { .. } => vec![Self::Cards],
             Detail::Agent { session_file, .. } => session_file
                 .iter()
-                .map(|file| Self::Deeds {
+                .map(|file| Self::Session {
                     session_file: file.clone(),
                 })
                 .collect(),
@@ -117,7 +123,7 @@ impl Want {
     /// How often it is looked at while its view is open.
     fn period(&self) -> Duration {
         match self {
-            Self::Screen { .. } | Self::Deeds { .. } => Duration::from_secs(1),
+            Self::Screen { .. } | Self::Session { .. } => Duration::from_secs(1),
             Self::Console { .. } | Self::DockerLog { .. } | Self::Cards | Self::Holders(_) => Duration::from_secs(2),
             // It changes only when it is changed, from here or by hand.
             Self::DockerLimits { .. } => Duration::from_secs(5),
@@ -137,7 +143,10 @@ impl Want {
             }
             Self::DockerLimits { name } => change::docker_limits(name).map(Seen::Limits),
             Self::Cards => gpu::cards().map(Seen::Cards),
-            Self::Deeds { session_file } => Ok(Seen::Deeds(omp::latest(session_file, DEEDS))),
+            Self::Session { session_file } => Ok(Seen::Session {
+                deeds: omp::latest(session_file, DEEDS),
+                words: omp::last_words(session_file),
+            }),
             Self::Holders(Gauge::Ram) => holders::ram().map(Seen::Holders),
             Self::Holders(Gauge::Card(index)) => holders::card(*index).map(Seen::Holders),
         };
@@ -146,10 +155,12 @@ impl Want {
 
     /// Something that changes whenever what `look` would return may have: lets a look be skipped.
     fn stamp(&self) -> Option<std::time::SystemTime> {
+        let changed = |file: &Path| fs::metadata(file).and_then(|about| about.modified()).ok();
         match self {
-            Self::Deeds { session_file } => fs::metadata(omp::deeds_file(session_file))
-                .and_then(|about| about.modified())
-                .ok(),
+            // The deeds are written to a file of their own, the words to the session itself.
+            Self::Session { session_file } => {
+                changed(&omp::deeds_file(session_file)).max(changed(Path::new(session_file)))
+            }
             _ => None,
         }
     }

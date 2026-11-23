@@ -8,14 +8,14 @@
 use std::collections::{HashMap, HashSet};
 
 use iced::{
-    Element, Fill, Padding,
-    widget::{Column, Row, checkbox, pick_list, radio, text::Wrapping, text_editor, text_input},
+    Element, Fill,
+    widget::{Column, Row, checkbox, container, pick_list, radio, row, text::Wrapping, text_editor, text_input},
 };
 use regex::Regex;
 use scraper::{ElementRef, Html, Node};
 use serde_json::{Map, Value};
 
-use crate::look::{self, ON_VIEW, ON_VIEW_SOFT};
+use crate::look::{self, ON_VIEW, ON_VIEW_SOFT, Square};
 
 /// Space between the parts of a question: its texts and its fields.
 const GAP: f32 = look::S16;
@@ -1106,22 +1106,35 @@ fn characters(count: f64) -> String {
     }
 }
 
-/// The form drawn on the sheet (the view at the right of the window), `room` pixels wide.
-pub fn view<'a>(form: &'a Form, answers: &'a Answers, room: f32) -> Element<'a, Change> {
-    let mut sheet: Column<'a, Change> = Column::new().spacing(GAP).width(room);
+/// The form drawn on the sheet (the view at the right of the window): its words first, then
+/// each part that starts with a heading (a field and its legend, as a rule) in a hollow of its
+/// own, so that every question stands apart.
+pub fn view<'a>(form: &'a Form, answers: &'a Answers) -> Element<'a, Change> {
+    let mut sheet: Column<'a, Change> = Column::new().spacing(NEAR).width(Fill);
+    let mut part: Column<'a, Change> = Column::new().spacing(GAP);
+    let mut empty = true;
     for block in &form.blocks {
-        let part: Element<'a, Change> = match block {
+        if matches!(block, Block::Heading { .. }) && !empty {
+            sheet = sheet.push(look::sunk(
+                std::mem::replace(&mut part, Column::new().spacing(GAP)),
+                Square::Open,
+            ));
+        }
+        let drawn: Element<'a, Change> = match block {
             Block::Heading { text, .. } => look::name(text.as_str(), ON_VIEW)
                 .wrapping(Wrapping::WordOrGlyph)
                 .into(),
             Block::Text(text) => said(text),
-            Block::Code(text) => look::typed(text.as_str(), ON_VIEW)
-                .wrapping(Wrapping::WordOrGlyph)
-                .into(),
-            Block::List(items) => Column::with_children(items.iter().map(|item| said(item)))
-                .spacing(NEAR)
-                .padding(Padding::ZERO.left(INDENT))
-                .into(),
+            Block::Code(text) => look::code(text.as_str()),
+            Block::List(items) => Column::with_children(items.iter().map(|item| {
+                row![
+                    container(look::fact("•", ON_VIEW_SOFT)).width(INDENT + look::S8),
+                    said(item)
+                ]
+                .into()
+            }))
+            .spacing(NEAR)
+            .into(),
             Block::Table(rows) => Column::with_children(rows.iter().map(|cells| -> Element<'a, Change> {
                 Row::with_children(cells.iter().map(|cell| -> Element<'a, Change> {
                     look::fact(cell.as_str(), ON_VIEW)
@@ -1144,7 +1157,11 @@ pub fn view<'a>(form: &'a Form, answers: &'a Answers, room: f32) -> Element<'a, 
                 question(*at, field, given, answers.problems.get(*at).and_then(Option::as_ref))
             }
         };
-        sheet = sheet.push(part);
+        part = part.push(drawn);
+        empty = false;
+    }
+    if !empty {
+        sheet = sheet.push(look::sunk(part, Square::Open));
     }
     sheet.into()
 }
