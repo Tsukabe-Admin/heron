@@ -54,6 +54,9 @@ const NOW_AND_THEN: Duration = Duration::from_secs(60);
 /// kept: five minutes.
 const SAMPLE: Duration = Duration::from_secs(2);
 const HISTORY: usize = 150;
+/// How old a card's reading may be and still be shown. nvidia-smi tells every two seconds: a
+/// card it has not told of for three of those has stopped being told of.
+const STALE: Duration = Duration::from_secs(6);
 /// How often a source is asked that tells of its changes itself, in case one was missed.
 const SELDOM: Duration = Duration::from_secs(300);
 
@@ -202,7 +205,7 @@ pub fn once() -> anyhow::Result<Sight> {
             busy_percent: card.busy_percent.min(100) as u8,
             model: card.name.clone(),
         };
-        lookout.cards.insert(index, now);
+        lookout.cards.insert(index, (now, Instant::now()));
     }
     lookout.refresh(&mut ALL.into());
     thread::sleep(Duration::from_millis(500));
@@ -222,9 +225,10 @@ struct Lookout {
     meters_at: Option<Instant>,
     /// Processor time each Incus instance had used, and when that was read.
     incus_cpu: HashMap<String, (u64, Instant)>,
-    /// The budget in use, and the sandboxes it was counted for: it changes only when they do.
+    /// The budget in use, and what it was counted from: it changes only when that does, as when
+    /// a sandbox comes or goes or the window gives one more processors. `None`: count it again.
     budget: Usage,
-    budget_for: Vec<String>,
+    budget_for: Option<Allowances>,
     /// When each session's file of deeds was last changed.
     deeds_at: HashMap<String, SystemTime>,
     /// When each agent's session file was last written to.
@@ -236,8 +240,8 @@ struct Lookout {
     cards_for: (Vec<u32>, Vec<String>),
     /// How much of the PC's memory is in use.
     memory: Option<Meter>,
-    /// Each graphics card as it was told last, by its number.
-    cards: BTreeMap<u32, gpu::Now>,
+    /// Each graphics card as it was told last, by its number, and when that was.
+    cards: BTreeMap<u32, (gpu::Now, Instant)>,
     /// Where the cards are told from, every two seconds while the window is open.
     cards_feed: Option<wake::Receiver<gpu::Now>>,
     /// When the last sample was taken, and the processor's time then.
@@ -259,7 +263,7 @@ impl Lookout {
             meters_at: None,
             incus_cpu: HashMap::new(),
             budget: Usage::default(),
-            budget_for: Vec::new(),
+            budget_for: None,
             deeds_at: HashMap::new(),
             sessions_at: HashMap::new(),
             questions_at: HashMap::new(),
@@ -316,8 +320,9 @@ impl Lookout {
             asked = true;
         }
         if self.sampled_at.is_none_or(|at| at.elapsed() >= SAMPLE) {
-            self.sampled_at = Some(Instant::now());
-            self.sample();
+            let at = Instant::now();
+            self.sampled_at = Some(at);
+            self.sample(at);
             asked = true;
         }
         asked
@@ -430,15 +435,21 @@ impl Lookout {
         }
     }
 
-    /// One sample: how busy the processor and the cards are now, and how much memory is in
-    /// use. The processor is told by its time since the sample before.
-    fn sample(&mut self) {
+    /// One sample, taken `at`: how busy the processor and the cards are now, and how much
+    /// memory is in use. The processor is told by its time since the sample before.
+    fn sample(&mut self, at: Instant) {
         self.memory = procs::memory().map(|(used, all)| Meter::new(Gauge::Ram, "RAM", used, all));
         if let Some(feed) = &self.cards_feed {
             for card in feed.try_iter() {
-                self.cards.insert(card.index, card);
+                self.cards.insert(card.index, (card, at));
             }
+            // A card nvidia-smi no longer tells of shows nothing, not its last reading as if new.
+            // Without a feed, as for `--json`, the cards were asked once for this one look, and
+            // their readings stay however long the other looks take.
+            self.cards.retain(|_, (_, told)| at.duration_since(*told) < STALE);
         }
+        let cards = &self.cards;
+        self.cards_busy.retain(|index, _| cards.contains_key(index));
         let now = procs::processor();
         if let (Some((worked, all)), Some((worked_then, all_then))) = (now, self.processor_then)
             && all > all_then
@@ -447,7 +458,7 @@ impl Lookout {
             keep(&mut self.processor_busy, busy.min(100) as u8);
         }
         self.processor_then = now;
-        for card in self.cards.values() {
+        for (card, _) in self.cards.values() {
             keep(self.cards_busy.entry(card.index).or_default(), card.busy_percent);
         }
     }
@@ -554,20 +565,17 @@ impl Lookout {
     }
 
     fn count_budget(&mut self) {
-        let sandboxes = self
-            .facts
-            .instances
-            .iter()
-            .flatten()
-            .filter(|instance| instance.project == incus::PROJECT);
-        let names: Vec<String> = sandboxes.map(|instance| instance.name.clone()).collect();
-        if names != self.budget_for {
-            self.budget = match names.is_empty() {
-                true => Usage::default(),
-                false => self.runtime.block_on(incus::usage()).unwrap_or_default(),
-            };
-            self.budget_for = names;
+        let allowed = allowances(self.facts.instances.as_deref().unwrap_or(&[]));
+        if self.budget_for.as_ref() == Some(&allowed) {
+            return;
         }
+        let counted = match allowed.is_empty() {
+            true => Ok(Usage::default()),
+            false => self.runtime.block_on(incus::usage()),
+        };
+        // A count that failed is tried again at the next look.
+        self.budget_for = counted.is_ok().then_some(allowed);
+        self.budget = counted.unwrap_or_default();
     }
 
     fn sight(&self) -> Sight {
@@ -592,9 +600,9 @@ impl Lookout {
                 .iter()
                 .cloned()
                 .chain(
-                    self.cards
-                        .values()
-                        .map(|card| Meter::new(Gauge::Card(card.index), &card.model, card.used_mib, card.total_mib)),
+                    self.cards.values().map(|(card, _)| {
+                        Meter::new(Gauge::Card(card.index), &card.model, card.used_mib, card.total_mib)
+                    }),
                 )
                 .collect(),
             busy: std::iter::once(Trace {
@@ -607,7 +615,7 @@ impl Lookout {
                     name: self
                         .cards
                         .get(index)
-                        .map_or_else(String::new, |card| card.model.clone()),
+                        .map_or_else(String::new, |(card, _)| card.model.clone()),
                     card: Some(*index),
                     percent: busy.iter().copied().collect(),
                 }
@@ -623,4 +631,103 @@ fn keep(history: &mut VecDeque<u8>, value: u8) {
         history.pop_front();
     }
     history.push_back(value);
+}
+
+/// Each sandbox and what it may use: what Incus counts the budget in use from. The window can
+/// give a sandbox more processors, memory or disk without its name changing.
+type Allowances = Vec<(String, Option<u32>, Option<u64>, Option<u64>)>;
+
+fn allowances(instances: &[incus::Instance]) -> Allowances {
+    instances
+        .iter()
+        .filter(|instance| instance.project == incus::PROJECT)
+        .map(|instance| {
+            (
+                instance.name.clone(),
+                instance.cpus(),
+                instance.memory_mib(),
+                instance.disk_gib(),
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn the_budget_is_counted_again_when_a_sandbox_may_use_more() {
+        let sandboxes = |cpus: &str, memory: &str, disk: &str| -> Vec<incus::Instance> {
+            serde_json::from_value(json!([
+                {"name": "debian-13-ab12cd", "status": "Running", "project": "ai-sandbox",
+                 "config": {"limits.cpu": cpus, "limits.memory": memory},
+                 "devices": {"root": {"path": "/", "pool": "default", "size": disk}}},
+                {"name": "by-hand", "status": "Running", "project": "default", "config": {"limits.cpu": "16"}},
+            ]))
+            .unwrap()
+        };
+        let counted_for = allowances(&sandboxes("1", "2048MiB", "10GiB"));
+        assert_eq!(allowances(&sandboxes("1", "2048MiB", "10GiB")), counted_for);
+        // The name stays the same; what it may use does not.
+        assert_ne!(allowances(&sandboxes("4", "2048MiB", "10GiB")), counted_for);
+        assert_ne!(allowances(&sandboxes("1", "4096MiB", "10GiB")), counted_for);
+        assert_ne!(allowances(&sandboxes("1", "2048MiB", "14GiB")), counted_for);
+        assert_eq!(
+            counted_for.len(),
+            1,
+            "a machine outside the sandboxes' project is not in the budget"
+        );
+    }
+
+    #[test]
+    fn a_card_no_longer_told_of_shows_no_reading() {
+        let mut lookout = Lookout::new().unwrap();
+        let (told, feed) = wake::channel();
+        lookout.cards_feed = Some(feed);
+        let card = gpu::Now {
+            index: 0,
+            used_mib: 3080,
+            total_mib: 11264,
+            busy_percent: 97,
+            model: "RTX 2080 Ti".to_owned(),
+        };
+        let start = Instant::now();
+        told.send(card.clone()).unwrap();
+        lookout.sample(start);
+        // A sample that comes before the next line still shows the last one.
+        lookout.sample(start + SAMPLE);
+        assert_eq!(lookout.cards.get(&0).map(|(card, _)| card), Some(&card));
+        assert_eq!(lookout.cards_busy[&0], [97, 97]);
+
+        // nvidia-smi says nothing more that can be read.
+        lookout.sample(start + SAMPLE * 4);
+        assert!(lookout.cards.is_empty(), "no dial for the card");
+        assert!(lookout.cards_busy.is_empty(), "no wave for the card");
+
+        // It comes back: its wave starts again.
+        told.send(card).unwrap();
+        lookout.sample(start + SAMPLE * 5);
+        assert_eq!(lookout.cards_busy[&0], [97]);
+    }
+
+    #[test]
+    fn a_card_asked_once_is_shown_however_long_the_other_looks_take() {
+        // `--json` runs no feed: it asks the cards once, before the looks that may be slow.
+        let mut lookout = Lookout::new().unwrap();
+        let card = gpu::Now {
+            index: 0,
+            used_mib: 3080,
+            total_mib: 11264,
+            busy_percent: 97,
+            model: "RTX 2080 Ti".to_owned(),
+        };
+        let start = Instant::now();
+        lookout.cards.insert(0, (card.clone(), start));
+        lookout.sample(start + STALE * 2);
+        assert_eq!(lookout.cards.get(&0).map(|(card, _)| card), Some(&card));
+        assert_eq!(lookout.cards_busy[&0], [97]);
+    }
 }
