@@ -85,11 +85,13 @@ const ALL: [Src; 7] = [
 /// started an agent. Set while a lookout runs.
 static POKE: Mutex<Option<wake::Sender<Src>>> = Mutex::new(None);
 
-/// Asks the lookout to look at the processes and the agents Heron started again now.
+/// Asks the lookout to look at the processes, the agents Heron started and Ollama's models
+/// again now.
 pub fn look_again() {
     if let Some(poke) = POKE.lock().ok().as_deref().and_then(Option::as_ref) {
         let _ = poke.send(Src::Processes);
         let _ = poke.send(Src::Workers);
+        let _ = poke.send(Src::Ollama);
     }
 }
 
@@ -203,6 +205,7 @@ pub fn once() -> anyhow::Result<Sight> {
             used_mib: card.used_mib,
             total_mib: card.total_mib,
             busy_percent: card.busy_percent.min(100) as u8,
+            health: card.health,
             model: card.name.clone(),
         };
         lookout.cards.insert(index, (now, Instant::now()));
@@ -599,11 +602,10 @@ impl Lookout {
                 .memory
                 .iter()
                 .cloned()
-                .chain(
-                    self.cards.values().map(|(card, _)| {
-                        Meter::new(Gauge::Card(card.index), &card.model, card.used_mib, card.total_mib)
-                    }),
-                )
+                .chain(self.cards.values().map(|(card, _)| Meter {
+                    health: Some(card.health),
+                    ..Meter::new(Gauge::Card(card.index), &card.model, card.used_mib, card.total_mib)
+                }))
                 .collect(),
             busy: std::iter::once(Trace {
                 name: "Processor".to_owned(),
@@ -692,6 +694,7 @@ mod tests {
             used_mib: 3080,
             total_mib: 11264,
             busy_percent: 97,
+            health: Default::default(),
             model: "RTX 2080 Ti".to_owned(),
         };
         let start = Instant::now();
@@ -722,6 +725,7 @@ mod tests {
             used_mib: 3080,
             total_mib: 11264,
             busy_percent: 97,
+            health: Default::default(),
             model: "RTX 2080 Ti".to_owned(),
         };
         let start = Instant::now();

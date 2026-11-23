@@ -2,9 +2,11 @@
 //! programs that run language models, containers and virtual machines.
 //!
 //! It works whether or not an agent or an MCP server is running. Looking changes nothing;
-//! three things are done on purpose, from a thing's view: answering an agent's question,
-//! giving an agent a task (`--worker` is the program that keeps such an agent), and ending
-//! a program.
+//! things are done on purpose, from a thing's view: answering an agent's question, giving an
+//! agent a task (`--worker` is the program that keeps such an agent), ending a program, and
+//! having Ollama let go of a model. While the window is open it tells the desktop when an
+//! agent starts to wait for you, and keeps the PC from sleeping while something is in use;
+//! switches at its foot turn either off.
 //!
 //! `--json` prints what it sees, and `--view <name>` what the view of one thing shows, both
 //! from the same code the window uses. `<name>` alone opens the window with that thing's
@@ -12,6 +14,7 @@
 //! view where a task for a new agent is written.
 
 mod app;
+mod awake;
 mod change;
 mod end;
 mod folds;
@@ -23,9 +26,11 @@ mod holding;
 mod look;
 mod lookout;
 mod model;
+mod notify;
 mod prose;
 mod sight;
 mod sources;
+mod switches;
 mod view;
 mod worker;
 
@@ -61,7 +66,8 @@ fn main() -> iced::Result {
     let mode = look::Mode::at_start();
     iced::application(
         move || {
-            let mut app = app::App::new(open.clone(), mode).remembering(folds::Folds::load());
+            let app = app::App::new(open.clone(), mode).remembering(folds::Folds::load());
+            let mut app = app.acting(switches::Switches::load());
             let first = app.first_task();
             (app, first)
         },

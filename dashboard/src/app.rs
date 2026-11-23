@@ -20,17 +20,19 @@ use std::{
 
 use heron_core::config::{Budget, Config};
 use iced::{
-    Center, Color, Element, Fill, Length, Padding, Size, Subscription, Task,
+    Center, Color, Element, Fill, Length, Padding, Size, Subscription, Task, event,
     futures::channel::{mpsc, oneshot},
     keyboard,
     widget::{
         Column, Row, button, canvas, center, column, combo_box, container, image, mouse_area, opaque, pick_list,
         responsive, row, scrollable, space, stack, text::Wrapping, text_editor, text_input,
     },
+    window,
 };
 use serde_json::{Map, Value, json};
 
 use crate::{
+    awake::Awake,
     change::{self, DockerChange, Edit},
     end,
     folds::{self, Folds},
@@ -41,9 +43,11 @@ use crate::{
     holding,
     look::{self, FIELD_PAD, Mode, ON_VIEW, ON_VIEW_SOFT, Press, Square, Tone, cut, fact, name, title, typed},
     lookout::{self, Update},
-    model::{Ask, Detail, Ending, Gauge, Isolation, Item, Kind, Meter, Prompt, Sight, Trace},
+    model::{Ask, Detail, Ending, Gauge, Health, Isolation, Item, Kind, Meter, Prompt, Sight, Trace},
+    notify::{self, Notice, Watch},
     prose, sight,
-    sources::{omp, workers},
+    sources::{ollama, omp, workers},
+    switches::{Switch, Switches},
     view::{self, Seen, Want},
     worker::Order,
 };
@@ -93,6 +97,10 @@ const DEFAULT_MODEL: &str = "Its own choice";
 /// The two ways out of the wall, at its top, and the names of the views they open.
 const NEW_TASK: &str = "Give an agent a task";
 const LOG: &str = "What agents did in sandboxes";
+/// What the panel says while the PC is kept awake.
+const AWAKE: &str = "Keeping the PC awake";
+/// The button that has Ollama let go of a model.
+const UNLOAD: &str = "Unload";
 /// How far what is in use shows at each step of its blink: down to a fifth and back up in
 /// 1.6 seconds (the user picked this slow fade over on and off). A step every 200 ms is five
 /// redraws a second, well under the three flashes a second a blink must stay below.
@@ -207,6 +215,18 @@ pub enum Message {
     Done(String, Result<String, String>),
     /// Puts the window in another mode, and remembers it.
     Look(Mode),
+    /// Turns a switch at the foot of the wall on or off, and remembers it.
+    Switch(Switch),
+    /// The window came to the front, or went behind another.
+    Focus(bool),
+    /// "Open" was clicked on a notification about the item: its view opens, and the window is
+    /// asked to come forward.
+    Raise(String),
+    /// Has Ollama let go of one of its models now, from the view of the item.
+    Unload {
+        item: String,
+        model: String,
+    },
     /// The next step of the blink of what is in use.
     Blink,
     /// Folds a card away to its dash and name, or opens it again, by the card's fold key.
@@ -276,6 +296,9 @@ pub struct App {
     snapshotting: Option<(String, change::Snapshot)>,
     /// How the last thing done to a snapshot went, under the snapshots: the item and the words.
     snapshotted: Option<(String, String)>,
+    /// The sandboxes a snapshot is being taken, restored or deleted in right now: one at a time
+    /// each, so a second click or Enter does nothing until the first is done.
+    snapshot_busy: HashSet<String>,
     /// How a snapshot is taken, restored or deleted, and how a shell is opened:
     /// `change::snapshot` and `change::open_shell`. Tests put their own here, so that nothing
     /// is done.
@@ -283,6 +306,17 @@ pub struct App {
     shell_opener: fn(&str, &str) -> anyhow::Result<String>,
     /// Light grey or dark.
     mode: Mode,
+    /// The switches at the foot of the wall beside the mode's.
+    switches: Switches,
+    /// Whether the window is in front of you: notifications wait while it is.
+    focused: bool,
+    /// What the agents were doing at the last look, which tells what is news.
+    watch: Watch,
+    /// How a notification is shown and its "Open" waited for: `notify::show`. Tests put their own
+    /// here, so that nothing is shown.
+    notifier: fn(&Notice) -> anyhow::Result<bool>,
+    /// The lock that keeps the PC from going to sleep while something is in use.
+    awake: Awake,
     /// How many steps the blink of what is in use has taken.
     blink: u32,
     /// Which cards are folded.
@@ -366,9 +400,15 @@ impl App {
             snapshot_name: String::new(),
             snapshotting: None,
             snapshotted: None,
+            snapshot_busy: HashSet::new(),
             snapshotter: change::snapshot,
             shell_opener: change::open_shell,
             mode,
+            switches: Switches::default(),
+            focused: false,
+            watch: Watch::default(),
+            notifier: |_| Ok(false),
+            awake: Awake::default(),
             blink: 0,
             folds: Folds::default(),
             typed_limits: HashMap::new(),
@@ -392,6 +432,18 @@ impl App {
         self
     }
 
+    /// The same window, telling the desktop when an agent starts to wait for you and keeping the
+    /// PC awake while something is in use, as far as `switches` let it, and remembering the
+    /// switches where `switches` keeps them. Without this it does neither for real, and keeps
+    /// its switches only while it is open: tests use that, so that they never show a
+    /// notification, hold a lock or write the user's settings.
+    pub fn acting(mut self, switches: Switches) -> Self {
+        self.switches = switches;
+        self.notifier = notify::show;
+        self.awake = Awake::real();
+        self
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = match message {
             Message::Look(mode) => {
@@ -401,6 +453,43 @@ impl App {
                     eprintln!("heron: could not remember the mode: {error}");
                 }
                 Task::none()
+            }
+            Message::Switch(switch) => {
+                // The switch is turned either way; only the next start would not know.
+                if let Err(error) = self.switches.flip(switch) {
+                    eprintln!("heron: could not remember the switch: {error}");
+                }
+                Task::none()
+            }
+            Message::Focus(focused) => {
+                self.focused = focused;
+                Task::none()
+            }
+            Message::Raise(item) => {
+                let open = self.update(Message::Open(Open::Thing(item)));
+                // On Wayland a window may take the focus only with a token from a click on it,
+                // which the notification does not pass on: there `gain_focus` does nothing, and
+                // niri marks the window as asking for attention instead (seen 2026-11-23).
+                let forward = window::latest().and_then(|id| {
+                    Task::batch([
+                        window::gain_focus(id),
+                        window::request_user_attention(id, Some(window::UserAttention::Informational)),
+                    ])
+                });
+                Task::batch([open, forward])
+            }
+            // No question first: unloading loses nothing, and the next request loads the model again.
+            Message::Unload { item, model } => {
+                self.outcome = Some((item.clone(), format!("Unloading {model}…")));
+                Task::perform(
+                    background(move || match ollama::unload(&model) {
+                        Ok(()) => Ok(format!(
+                            "{model} is unloaded and its memory is free. The next request to it loads it again."
+                        )),
+                        Err(error) => Err(format!("{model} could not be unloaded: {error:#}")),
+                    }),
+                    move |result| Message::Done(item, result),
+                )
             }
             Message::Watch(Update::Sight(sight)) => {
                 if self.sight.as_ref().is_none_or(|seen| seen.busy != sight.busy) {
@@ -416,7 +505,7 @@ impl App {
                 if self.starting.as_deref().is_some_and(|id| self.find(id).is_some()) {
                     self.starting = None;
                 }
-                Task::none()
+                self.tell()
             }
             Message::Watch(Update::Log(entries)) => {
                 self.history.absorb(entries);
@@ -514,7 +603,13 @@ impl App {
             }
             Message::SnapshotName(name) => {
                 self.snapshot_name = name;
-                self.snapshotted = None;
+                // While a snapshot is being dealt with, its words stay: they are the only sign.
+                if !self
+                    .open_thing()
+                    .is_some_and(|item| self.snapshot_busy.contains(&item.id))
+                {
+                    self.snapshotted = None;
+                }
                 Task::none()
             }
             // Taking a snapshot loses nothing, so it is not asked about.
@@ -539,10 +634,11 @@ impl App {
                 None => Task::none(),
             },
             Message::Snapshotted(item, deed, result) => {
-                // Once it is taken, the name typed in goes: the next snapshot needs another.
-                if result.is_ok()
-                    && matches!(deed, change::Snapshot::Take(_))
+                self.snapshot_busy.remove(&item);
+                // Once it is taken, its name goes from the field, unless another was typed since.
+                if let (Ok(_), change::Snapshot::Take(taken)) = (&result, &deed)
                     && self.open_thing().is_some_and(|open| open.id == item)
+                    && self.snapshot_name.trim() == taken
                 {
                     self.snapshot_name.clear();
                 }
@@ -713,6 +809,7 @@ impl App {
             }
         };
         self.now = SystemTime::now();
+        self.keep_awake();
         task
     }
 
@@ -847,6 +944,9 @@ impl App {
         let Some(Ending::Sandbox { name }) = self.find(&item).and_then(|thing| thing.ending.clone()) else {
             return Task::none();
         };
+        if !self.snapshot_busy.insert(item.clone()) {
+            return Task::none();
+        }
         let doing = match &deed {
             change::Snapshot::Take(_) => "Taking the snapshot…",
             change::Snapshot::Restore(_) => "Restoring…",
@@ -1026,6 +1126,8 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let mut all = vec![Subscription::run_with((), lookout::start).map(Message::Watch)];
+        // Notifications wait while the window is in front.
+        all.push(event::listen_with(focus));
         // A view's own sources are read only while it is open: closing it ends them.
         let wants = self.open_thing().map(Want::of).unwrap_or_default();
         all.extend(
@@ -1083,6 +1185,48 @@ impl App {
     /// Whether anything on the wall is in use, which is all the live sign and the blink say.
     fn blinking(&self) -> bool {
         self.things().iter().any(|item| self.in_use(item))
+    }
+
+    /// Holds the lock that keeps the PC from going to sleep while something is in use, the same
+    /// as the live sign says, and the switch lets it; names what is in use in it; and lets go
+    /// of it otherwise. Asked after every message, it takes the lock anew only when what is in
+    /// use has changed.
+    fn keep_awake(&mut self) {
+        let allowed = self.switches.is_on(Switch::Awake);
+        let in_use = self
+            .things()
+            .iter()
+            .filter(|item| allowed && self.in_use(item))
+            .map(|item| item.name.as_str());
+        if self.awake.is_for(in_use.clone()) {
+            return;
+        }
+        let names = in_use.map(str::to_owned).collect();
+        if let Err(error) = self.awake.keep(names) {
+            eprintln!("heron: could not keep the PC awake: {error}");
+        }
+    }
+
+    /// Tells the desktop what is new on the wall since the last look, unless the window is in
+    /// front of you, where you see it anyway, or notifications are switched off. A click on a
+    /// notification's "Open" opens the view of its agent.
+    fn tell(&mut self) -> Task<Message> {
+        let items = self.sight.as_ref().map_or(&[][..], |sight| &sight.items);
+        let news = self.watch.news(items, heron_core::incus::now());
+        if self.focused || !self.switches.is_on(Switch::Notify) {
+            return Task::none();
+        }
+        let notifier = self.notifier;
+        Task::batch(news.into_iter().map(|notice| {
+            Task::future(background(move || match notifier(&notice) {
+                Ok(opened) => opened.then_some(notice.item),
+                Err(error) => {
+                    eprintln!("heron: could not show a notification: {error:#}");
+                    None
+                }
+            }))
+            .and_then(|item| Task::done(Message::Raise(item)))
+        }))
     }
 
     /// "Heron", with the live sign after it while something is in use: the user picked this
@@ -1178,7 +1322,7 @@ impl App {
             column![
                 self.head(width, short),
                 container(self.wall(width)).height(Fill),
-                self.key()
+                self.key(width)
             ]
         };
         let page: Element<'_, Message> = match &self.open {
@@ -1248,7 +1392,8 @@ impl App {
     /// the same colour are of the same thing. In a `short` window the waves are lower and lose
     /// their time labels, and the dials are smaller and lose their totals, so that the cards
     /// still show under the panel. A card is named in full in the legend where `width`, the
-    /// wall's, leaves room for that.
+    /// wall's, leaves room for that. While the PC is kept awake, the memory's heading says so
+    /// at its right, shorter where there is no room.
     fn panel<'a>(&'a self, sight: &'a Sight, short: bool, width: f32) -> Element<'a, Message> {
         let now = |trace: &Trace| {
             trace
@@ -1309,17 +1454,27 @@ impl App {
         ]
         .spacing(gap)
         .width(Length::FillPortion(62));
+        let memory_room = (width - 2.0 * MARGIN - 2.0 * look::S20 - look::S32) * 0.38;
+        // What each dial leaves for the words under its ring.
+        let count = sight.meters.len().max(1) as f32;
+        let under_room = (memory_room - look::S8 * (count - 1.0)) / count - 2.0 * look::S4;
         let dials = sight
             .meters
             .iter()
             .zip(look::TRACES.iter().cycle())
-            .map(|(meter, &colour)| dial(meter, colour, short));
-        let memory = column![
-            name("Memory in use", ON_VIEW),
-            Row::with_children(dials).spacing(look::S8)
-        ]
-        .spacing(gap)
-        .width(Length::FillPortion(38));
+            .map(|(meter, &colour)| dial(meter, colour, short, under_room));
+        let mut memory_heading = row![name("Memory in use", ON_VIEW)].align_y(Center);
+        if self.awake.is_held() {
+            let fits = |words: &str| {
+                look::takes("Memory in use".len(), look::BODY) + look::S16 + look::takes(words.len(), look::SMALL)
+                    <= memory_room
+            };
+            let words = if fits(AWAKE) { AWAKE } else { "Kept awake" };
+            memory_heading = memory_heading.push(space().width(Fill)).push(fact(words, ON_VIEW_SOFT));
+        }
+        let memory = column![memory_heading, Row::with_children(dials).spacing(look::S8)]
+            .spacing(gap)
+            .width(Length::FillPortion(38));
         let face = container(row![waves, memory].spacing(look::S32))
             .padding([look::S16, look::S20])
             .width(Fill)
@@ -1748,20 +1903,44 @@ impl App {
                     }
                 }
             }
-            Detail::Model { loaded, .. } => {
+            Detail::Model { runtime, loaded, .. } => {
                 page = self.actions(page, item);
                 page = page.push(heading("Models in memory"));
                 if loaded.is_empty() {
                     page = page.push(fact("None that it tells about.", ON_VIEW_SOFT));
                 }
+                // Ollama lets go of a model when asked; the window knows of no other runtime that does.
+                let unloads = runtime == "ollama";
+                let button_room = look::takes(UNLOAD.len(), look::SMALL) + 2.0 * BUTTON_PAD + BETWEEN;
+                let name_room = if unloads { inside - button_room } else { inside };
                 let mut models = Column::new().spacing(look::S8);
                 for model in loaded {
                     let kept = model
                         .unloads_at
                         .map(|at| format!(", kept for {}", look::span(at.saturating_sub(self.now_secs()))));
+                    let named = container(name(cut(&model.name, look::fits(name_room, look::BODY)), ON_VIEW))
+                        .width(Fill)
+                        .clip(true);
+                    let top: Element<'a, Message> = match unloads {
+                        true => row![
+                            named,
+                            press(
+                                UNLOAD,
+                                Press::Plain,
+                                Message::Unload {
+                                    item: item.id.clone(),
+                                    model: model.name.clone(),
+                                }
+                            )
+                        ]
+                        .spacing(BETWEEN)
+                        .align_y(Center)
+                        .into(),
+                        false => named.into(),
+                    };
                     models = models.push(look::sunk(
                         column![
-                            container(name(cut(&model.name, look::fits(inside, look::BODY)), ON_VIEW)).clip(true),
+                            top,
                             fact(
                                 format!(
                                     "{} in memory, {} of it on a graphics card",
@@ -1783,21 +1962,19 @@ impl App {
                     Some(Seen::Cards(cards)) => {
                         let mut shown = Column::new().spacing(look::S8);
                         for (number, card) in cards.iter().enumerate() {
-                            shown = shown.push(look::sunk(
-                                column![
-                                    fact(format!("{} (card {number})", card.name), ON_VIEW),
-                                    fact(
-                                        format!(
-                                            "{} of {} in use, {}% busy",
-                                            look::memory(card.used_mib),
-                                            look::memory(card.total_mib),
-                                            card.busy_percent
-                                        ),
-                                        ON_VIEW_SOFT,
+                            let lines = column![
+                                fact(format!("{} (card {number})", card.name), ON_VIEW),
+                                fact(
+                                    format!(
+                                        "{} of {} in use, {}% busy",
+                                        look::memory(card.used_mib),
+                                        look::memory(card.total_mib),
+                                        card.busy_percent
                                     ),
-                                ],
-                                Square::Open,
-                            ));
+                                    ON_VIEW_SOFT,
+                                ),
+                            ];
+                            shown = shown.push(look::sunk(faring(lines, &card.health), Square::Open));
                         }
                         page = page.push(shown);
                     }
@@ -2730,32 +2907,62 @@ impl App {
         )
     }
 
-    /// The foot of the wall: the key to what each colour of a card says, and the switch
-    /// between the two modes.
-    fn key(&self) -> Element<'_, Message> {
+    /// The foot of the wall: the key to what each colour of a card says; the switches that turn
+    /// notifications and keeping the PC awake on and off, each filled while it is on; and the
+    /// switch between the two modes. Where the wall's `width` leaves no room for all of them in
+    /// one line, the switches go under the key, at the right.
+    fn key(&self, width: f32) -> Element<'_, Message> {
         let entries = Square::KEY.map(|(square, says)| {
             row![square.sample(), fact(says, Tone::Soft)]
                 .spacing(look::S8)
                 .align_y(Center)
                 .into()
         });
-        let switch = Mode::BOTH.map(|(mode, words)| {
-            button(look::label(words))
-                .padding([look::S4, look::S12])
-                .style(look::switch(mode == self.mode))
-                .on_press(Message::Look(mode))
-                .into()
-        });
-        let key = Row::with_children(entries).spacing(look::S20).width(Fill);
-        let foot = container(row![key, Row::with_children(switch).spacing(look::S4)].align_y(Center))
-            .padding([look::S8, MARGIN])
-            .style(look::foot);
+        let switches =
+            Switch::BOTH.map(|(switch, words)| toggle(words, self.switches.is_on(switch), Message::Switch(switch)));
+        let modes = Mode::BOTH.map(|(mode, words)| toggle(words, mode == self.mode, Message::Look(mode)));
+        let controls = row![
+            Row::with_children(switches).spacing(look::S8),
+            Row::with_children(modes).spacing(look::S4)
+        ]
+        .spacing(look::S20)
+        .align_y(Center);
+        // How wide each part is, about.
+        let key_width = Square::KEY
+            .iter()
+            .map(|(_, says)| look::S12 + look::S8 + look::takes(says.len(), look::SMALL) + look::S20)
+            .sum::<f32>();
+        let words = Switch::BOTH.iter().map(|(_, words)| words.len());
+        let words = words.chain(Mode::BOTH.iter().map(|(_, words)| words.len()));
+        let controls_width = words
+            .map(|letters| look::takes(letters, look::SMALL) + 2.0 * look::S12)
+            .sum::<f32>()
+            + look::S8
+            + look::S20
+            + look::S4;
+        let key = Row::with_children(entries).spacing(look::S20);
+        let line: Element<'_, Message> = match key_width + controls_width <= width - 2.0 * MARGIN {
+            true => row![key.width(Fill), controls].align_y(Center).into(),
+            false => column![key, row![space().width(Fill), controls]]
+                .spacing(look::S8)
+                .into(),
+        };
+        let foot = container(line).padding([look::S8, MARGIN]).style(look::foot);
         // A hairline above the foot, where the cards scroll away under it.
         container(foot)
             .padding(Padding::ZERO.top(1))
             .style(look::foot_rim)
             .into()
     }
+}
+
+/// One part of a switch at the foot of the wall, flat on it, filled while `is_on`.
+fn toggle(words: &'static str, is_on: bool, message: Message) -> Element<'static, Message> {
+    button(look::label(words))
+        .padding([look::S4, look::S12])
+        .style(look::switch(is_on))
+        .on_press(message)
+        .into()
 }
 
 /// The name of a part of a view. Space above it is what sets the part off.
@@ -2775,9 +2982,12 @@ fn part<'a>(label: &'a str, content: impl Into<Element<'a, Message>>) -> Element
 
 /// How full a memory is: a ring filled in `colour` with the gigabytes in use in its middle,
 /// and under it the memory's name, which one it is, and how much there is (not in a `short`
-/// window). Only the number and its unit stand inside the ring, so that they keep clear of it
-/// at any width. A click opens the card of what holds the memory.
-fn dial(meter: &Meter, colour: Color, short: bool) -> Element<'_, Message> {
+/// window); under a graphics card's, how warm it is and the power it draws (not in a `short`
+/// window either), or a warning when it is too hot or slows itself down, each in as many
+/// words as fit in `room`, the width under the ring. Only the number and its unit stand inside
+/// the ring, so that they keep clear of it at any width. A click opens the card of what holds
+/// the memory.
+fn dial(meter: &Meter, colour: Color, short: bool, room: f32) -> Element<'_, Message> {
     let size = if short { DIAL_SHORT } else { DIAL };
     let share = meter.used_mib as f32 / meter.total_mib.max(1) as f32;
     let ring = canvas(graph::Ring { share, colour }).width(size).height(size);
@@ -2795,6 +3005,19 @@ fn dial(meter: &Meter, colour: Color, short: bool) -> Element<'_, Message> {
     if !short {
         under = under.push(fact(format!("of {}", look::memory(meter.total_mib)), ON_VIEW_SOFT));
     }
+    if let Some(health) = meter.health {
+        let plate_room = room - 2.0 * look::PLATE_PAD[1];
+        match health.warning(look::fits(plate_room, look::SMALL)) {
+            Some(warning) => under = under.push(warned(warning)),
+            None if !short => {
+                let words = health.words(look::fits(room, look::SMALL));
+                if !words.is_empty() {
+                    under = under.push(fact(words, ON_VIEW_SOFT));
+                }
+            }
+            None => {}
+        }
+    }
     let face = column![stack![ring, middle], under]
         .spacing(look::S4)
         .align_x(Center)
@@ -2807,6 +3030,32 @@ fn dial(meter: &Meter, colour: Color, short: bool) -> Element<'_, Message> {
         .into()
 }
 
+/// A warning about a graphics card, on a yellow plate: yellow asks for your eye, as on the card
+/// of an agent that asks you something. Set a little below what it stands under; its words go
+/// on a second line rather than past its edge.
+fn warned<'a>(words: String) -> Element<'a, Message> {
+    let face = container(fact(words, Tone::Card(Square::Asks)).wrapping(Wrapping::Word))
+        .padding(look::PLATE_PAD)
+        .style(look::plate(Square::Asks));
+    let plate = container(face)
+        .padding(Padding::ZERO.top(1))
+        .style(look::plate_rim(Square::Asks));
+    container(plate).padding(Padding::ZERO.top(look::S4)).into()
+}
+
+/// What a graphics card tells of itself, for the view of a model runtime, in full: how warm it
+/// is, the power it draws and may draw, and its fan, then the warning when there is one.
+fn faring<'a>(mut lines: Column<'a, Message>, health: &Health) -> Column<'a, Message> {
+    let words = health.words(usize::MAX);
+    if !words.is_empty() {
+        lines = lines.push(fact(words, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
+    }
+    match health.warning(usize::MAX) {
+        Some(warning) => lines.push(warned(warning)),
+        None => lines,
+    }
+}
+
 /// Escape, pressed while a card stands open over the window, closes it.
 fn escape(event: keyboard::Event) -> Option<Message> {
     match event {
@@ -2814,6 +3063,15 @@ fn escape(event: keyboard::Event) -> Option<Message> {
             key: keyboard::Key::Named(keyboard::key::Named::Escape),
             ..
         } => Some(Message::Uninspect),
+        _ => None,
+    }
+}
+
+/// The window coming to the front or going behind another.
+fn focus(event: iced::Event, _: event::Status, _: window::Id) -> Option<Message> {
+    match event {
+        iced::Event::Window(window::Event::Focused) => Some(Message::Focus(true)),
+        iced::Event::Window(window::Event::Unfocused) => Some(Message::Focus(false)),
         _ => None,
     }
 }
@@ -4406,8 +4664,21 @@ mod tests {
         feed(&mut app, vec![Message::SnapshotName(" after-tests ".to_owned())]);
         let taking = app.update(Message::Snapshot(change::Snapshot::Take(" after-tests ".to_owned())));
         assert!(shows(&app, "Taking the snapshot…"));
+        // A second click or Enter while it is taken does nothing more.
+        let again = app.update(Message::Snapshot(change::Snapshot::Take("after-tests".to_owned())));
+        assert!(outputs(again).is_empty(), "a second take ran beside the first");
+        // Typing the next name meanwhile keeps the sign that the first is still being taken.
+        feed(&mut app, vec![Message::SnapshotName("next-one".to_owned())]);
+        assert!(shows(&app, "Taking the snapshot…"));
         feed(&mut app, outputs(taking));
         assert!(shows(&app, "Took the snapshot after-tests."));
+        assert_eq!(
+            app.snapshot_name, "next-one",
+            "the name typed since went with the one taken"
+        );
+        feed(&mut app, vec![Message::SnapshotName(" after-tests ".to_owned())]);
+        let taking = app.update(Message::Snapshot(change::Snapshot::Take(" after-tests ".to_owned())));
+        feed(&mut app, outputs(taking));
         assert!(
             app.snapshot_name.is_empty(),
             "the name of the snapshot taken stays in its field"
@@ -4451,9 +4722,197 @@ mod tests {
                 ),
                 (
                     "debian-13-abc123".to_owned(),
+                    change::Snapshot::Take("after-tests".to_owned())
+                ),
+                (
+                    "debian-13-abc123".to_owned(),
                     change::Snapshot::Delete("before-build".to_owned())
                 ),
             ]
         );
+    }
+
+    /// The agent Heron started of `asking_worker`, at work or waiting for you, with no question.
+    fn worker_that(works: bool) -> Item {
+        let mut item = asking_worker();
+        item.active = works;
+        item.now = if works { "working" } else { "waiting for you" }.to_owned();
+        if let Detail::Agent {
+            asks,
+            worker: Some(worker),
+            ..
+        } = &mut item.detail
+        {
+            asks.clear();
+            worker.said = (!works).then(|| "The colour is **blue**.".to_owned());
+        }
+        item
+    }
+
+    fn sight_of(items: Vec<Item>) -> Message {
+        Message::Watch(Update::Sight(Sight {
+            items,
+            ..Sight::default()
+        }))
+    }
+
+    #[test]
+    fn an_agent_that_starts_to_wait_is_told_of_only_while_the_window_is_behind() {
+        let mut app = App::new(None, Mode::LightGrey);
+        // A notification whose "Open" is clicked at once.
+        app.notifier = |_| Ok(true);
+        let first = app.update(sight_of(vec![worker_that(true)]));
+        assert_eq!(first.units(), 0, "what is so when the window opens is no news");
+        let opened = outputs(app.update(sight_of(vec![worker_that(false)])));
+        assert!(matches!(&opened[..], [Message::Raise(item)] if item == "worker:ab12"));
+        // Its "Open" opens the agent's view.
+        feed(&mut app, opened);
+        assert_eq!(app.open, Some(Open::Thing("worker:ab12".to_owned())));
+
+        // In front of you, the window tells nothing: you see it there.
+        let _ = app.update(Message::Focus(true));
+        let _ = app.update(sight_of(vec![worker_that(true)]));
+        assert_eq!(app.update(sight_of(vec![worker_that(false)])).units(), 0);
+        // Behind another one, with notifications switched off, nothing either. These switches
+        // were not loaded from the user's settings, so turning them writes nothing.
+        let _ = app.update(Message::Focus(false));
+        let _ = app.update(Message::Switch(Switch::Notify));
+        let _ = app.update(sight_of(vec![worker_that(true)]));
+        assert_eq!(app.update(sight_of(vec![worker_that(false)])).units(), 0);
+        let _ = app.update(Message::Switch(Switch::Notify));
+        let _ = app.update(sight_of(vec![worker_that(true)]));
+        assert!(app.update(sight_of(vec![worker_that(false)])).units() > 0);
+        // The same look again is no news.
+        assert_eq!(app.update(sight_of(vec![worker_that(false)])).units(), 0);
+    }
+
+    #[test]
+    fn the_switches_at_the_foot_turn_notifications_and_keeping_awake_off_and_on() {
+        let mut app = App::new(None, Mode::LightGrey);
+        for (switch, words) in Switch::BOTH {
+            let off = clicks(&app, words);
+            assert!(matches!(&off[..], [Message::Switch(clicked)] if *clicked == switch));
+            feed(&mut app, off);
+            assert!(!app.switches.is_on(switch));
+            let on = clicks(&app, words);
+            feed(&mut app, on);
+            assert!(app.switches.is_on(switch));
+        }
+    }
+
+    #[test]
+    fn the_pc_is_kept_awake_while_something_is_in_use_and_the_panel_says_so() {
+        let mut app = App::new(None, Mode::LightGrey);
+        assert!(!app.awake.is_held());
+        let _ = app.update(sight_of(vec![worker_that(true)]));
+        assert!(app.awake.is_held() && app.awake.is_for(["Pick a colour"].into_iter()));
+        assert!(shows(&app, AWAKE));
+        // Switched off, the lock goes at once.
+        let _ = app.update(Message::Switch(Switch::Awake));
+        assert!(!app.awake.is_held());
+        assert!(!shows(&app, AWAKE));
+        let _ = app.update(Message::Switch(Switch::Awake));
+        assert!(app.awake.is_held());
+        // The agent has finished: nothing is in use, and the lock goes.
+        let _ = app.update(sight_of(vec![worker_that(false)]));
+        assert!(!app.awake.is_held());
+        assert!(!shows(&app, AWAKE));
+    }
+
+    /// Ollama as a service of the system, holding one model.
+    fn ollama(runtime: &str) -> Item {
+        Item {
+            id: "process:1611".to_owned(),
+            source: Source::Process,
+            kind: Kind::Model,
+            isolation: Isolation::Process,
+            name: "Ollama".to_owned(),
+            running: true,
+            started_by: "systemd service ollama".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: "bge-m3-vault loaded".to_owned(),
+            active: false,
+            since: None,
+            detail: Detail::Model {
+                runtime: runtime.to_owned(),
+                pid: 1611,
+                loaded: vec![crate::model::Loaded {
+                    name: "bge-m3-vault".to_owned(),
+                    memory_mib: 657,
+                    gpu_mib: 657,
+                    context: 4096,
+                    unloads_at: None,
+                }],
+            },
+            ending: Some(Ending::SystemService {
+                unit: "ollama.service".to_owned(),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_model_ollama_holds_is_unloaded_from_its_view_without_a_question() {
+        let mut app = viewing(ollama("ollama"));
+        let unload = clicks(&app, UNLOAD);
+        assert!(
+            matches!(&unload[..], [Message::Unload { item, model }] if item == "process:1611" && model == "bge-m3-vault")
+        );
+        // Not run here: it would unload the model from the real Ollama.
+        let work = app.update(unload.into_iter().next().unwrap());
+        assert!(work.units() > 0);
+        assert!(shows(&app, "Unloading bge-m3-vault…"));
+        let refused = "bge-m3-vault could not be unloaded: Ollama answered: HTTP/1.1 404 Not Found";
+        let _ = app.update(Message::Done("process:1611".to_owned(), Err(refused.to_owned())));
+        assert!(shows(&app, refused));
+        // Only Ollama is known to let go of a model when asked.
+        assert!(!shows(&viewing(ollama("llama-server")), UNLOAD));
+    }
+
+    #[test]
+    fn a_card_tells_how_warm_it_is_and_one_too_hot_is_warned_of() {
+        let health = |celsius, slowed| Health {
+            celsius: Some(celsius),
+            watts: Some(73),
+            watts_limit: Some(250),
+            fan_percent: Some(52),
+            slowed,
+        };
+        let mut app = viewing(ollama("ollama"));
+        let card = |health| crate::sources::gpu::Card {
+            name: "RTX 2080 Ti".to_owned(),
+            used_mib: 3092,
+            total_mib: 11264,
+            busy_percent: 21,
+            health,
+        };
+        let cards = Seen::Cards(vec![card(health(44, false)), card(health(88, true))]);
+        let _ = app.update(Message::View((Want::Cards, cards)));
+        for words in [
+            "44 °C, 73 of 250 W, fan at 52%",
+            "73 of 250 W, fan at 52%",
+            "88 °C, too hot, slowed down to protect itself",
+        ] {
+            assert!(shows(&app, words), "the view does not show {words:?}");
+        }
+        // Under the dials, in fewer words.
+        let mut panel = App::new(None, Mode::LightGrey);
+        let _ = panel.update(Message::Watch(Update::Sight(Sight {
+            meters: vec![
+                Meter::new(Gauge::Ram, "RAM", 11_878, 30_983),
+                Meter {
+                    health: Some(health(44, false)),
+                    ..Meter::new(Gauge::Card(0), "RTX 2080 Ti", 3_092, 11_264)
+                },
+                Meter {
+                    health: Some(health(88, false)),
+                    ..Meter::new(Gauge::Card(1), "RTX 2080 Ti", 882, 11_264)
+                },
+            ],
+            ..Sight::default()
+        })));
+        assert!(shows(&panel, "44 °C, 73 W"));
+        // Under a dial as narrow as the simulator's window leaves, the warning in its fewest words.
+        assert!(shows(&panel, "88 °C"));
     }
 }

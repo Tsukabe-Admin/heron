@@ -1,4 +1,4 @@
-//! Ollama: which language models it holds in memory right now.
+//! Ollama: which language models it holds in memory right now, and letting go of one.
 //!
 //! Asked over its own local web address. `ollama ps` shows the same but only as a table,
 //! and LM Studio is deliberately never asked: its `lms ps` starts LM Studio when it is not
@@ -17,25 +17,58 @@ use crate::model::Loaded;
 
 const ADDRESS: ([u8; 4], u16) = ([127, 0, 0, 1], 11434);
 const PATIENCE: Duration = Duration::from_millis(800);
+/// How long Ollama may take to let go of a model: it first finishes what it is answering with it.
+const UNLOAD_PATIENCE: Duration = Duration::from_secs(30);
 
 pub fn loaded() -> Result<Vec<Loaded>> {
+    ask(b"GET /api/ps HTTP/1.0\r\nHost: localhost\r\n\r\n", PATIENCE, parse)
+}
+
+/// Has Ollama let go of `model` now, which frees the memory it holds, on the graphics card
+/// too. Nothing is lost: the next request for it loads it again.
+pub fn unload(model: &str) -> Result<()> {
+    ask(unloading(model).as_bytes(), UNLOAD_PATIENCE, |_| Ok(()))
+}
+
+/// The request that unloads `model`, Ollama's own way: a generation with nothing to say, after
+/// which the model is kept for no time at all.
+fn unloading(model: &str) -> String {
+    let body = serde_json::json!({ "model": model, "keep_alive": 0 }).to_string();
+    format!(
+        "POST /api/generate HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Sends `request` to Ollama, and `read`s the body of its answer, which must say it went well.
+fn ask<T>(request: &[u8], patience: Duration, read: impl FnOnce(&str) -> Result<T>) -> Result<T> {
     let mut stream = TcpStream::connect_timeout(&SocketAddr::from(ADDRESS), PATIENCE)
         .context("Ollama does not answer on port 11434")?;
-    stream.set_read_timeout(Some(PATIENCE))?;
+    stream.set_read_timeout(Some(patience))?;
     stream.set_write_timeout(Some(PATIENCE))?;
     // HTTP/1.0: the answer ends when Ollama closes the connection, so there is nothing to
     // piece together.
-    stream.write_all(b"GET /api/ps HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    stream.write_all(request)?;
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer).context("Ollama stopped answering")?;
     let answer = String::from_utf8_lossy(&answer);
     let (head, body) = answer.split_once("\r\n\r\n").context("Ollama's answer is not HTTP")?;
     ensure!(
         head.starts_with("HTTP/1.") && head.contains(" 200 "),
-        "Ollama answered: {}",
-        head.lines().next().unwrap_or("")
+        "Ollama answered: {}{}",
+        head.lines().next().unwrap_or(""),
+        refusal(body).map(|why| format!(" ({why})")).unwrap_or_default()
     );
-    parse(body)
+    read(body)
+}
+
+/// Why Ollama refused, as it says in the body of its answer: `{"error": "…"}`.
+fn refusal(body: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        error: String,
+    }
+    serde_json::from_str::<Refusal>(body).ok().map(|refusal| refusal.error)
 }
 
 fn parse(body: &str) -> Result<Vec<Loaded>> {
@@ -122,5 +155,36 @@ mod tests {
         );
         assert_eq!(loaded[0].unloads_at, Some(1_795_259_868));
         assert!(parse(r#"{"models":[]}"#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unloading_asks_ollama_to_keep_the_model_for_no_time() {
+        let request = unloading("qwen3:8b");
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        let mut lines = head.lines();
+        assert_eq!(lines.next(), Some("POST /api/generate HTTP/1.0"));
+        let headers: Vec<&str> = lines.collect();
+        assert!(headers.contains(&"Content-Type: application/json"));
+        assert!(headers.contains(&format!("Content-Length: {}", body.len()).as_str()));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            serde_json::json!({"model": "qwen3:8b", "keep_alive": 0})
+        );
+        // A name with quotes in it stays one name.
+        let odd = unloading(r#"say "hi""#);
+        let (_, body) = odd.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap()["model"],
+            r#"say "hi""#
+        );
+    }
+
+    #[test]
+    fn ollama_says_why_it_refused() {
+        assert_eq!(
+            refusal(r#"{"error":"model 'gone' not found"}"#).as_deref(),
+            Some("model 'gone' not found")
+        );
+        assert_eq!(refusal("404 page not found"), None);
     }
 }

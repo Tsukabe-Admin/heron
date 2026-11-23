@@ -241,6 +241,8 @@ pub struct Meter {
     pub name: String,
     pub used_mib: u64,
     pub total_mib: u64,
+    /// How a graphics card fares; `None` for the PC's memory.
+    pub health: Option<Health>,
 }
 
 impl Meter {
@@ -250,6 +252,7 @@ impl Meter {
             name: name.into(),
             used_mib: shown(used_mib),
             total_mib,
+            health: None,
         }
     }
 
@@ -268,6 +271,83 @@ impl Meter {
             Gauge::Card(_) => format!("{} ({})", self.name, self.which()),
         }
     }
+}
+
+/// How warm a graphics card may get before the window warns, in °C: past this. This PC's cards
+/// (RTX 2080 Ti) are made to stay under 84 °C while they work, their "target temperature" in
+/// `nvidia-smi -q`, and one held there reads 85 at times. A card past 85 can no longer keep
+/// itself that cool, and lowers its speed; 89 °C is the most it is made to run at, and at 91 °C
+/// it brakes hard.
+pub const HOT: u32 = 85;
+
+/// How a graphics card fares: how warm it is, the power it draws and may draw, how fast its
+/// fan turns, and whether it slows itself down to protect itself. What a card does not tell
+/// is `None`: a fan in the case cools some cards, and some cannot measure their power.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Health {
+    pub celsius: Option<u32>,
+    pub watts: Option<u32>,
+    pub watts_limit: Option<u32>,
+    pub fan_percent: Option<u32>,
+    /// It runs slower because it is too hot, or because its hardware brakes it.
+    pub slowed: bool,
+}
+
+impl Health {
+    /// What to warn of, while there is something, in as many words as fit in `letters`: "86
+    /// °C, too hot, slowed down to protect itself", "86 °C, too hot", or "86 °C"; "slowed
+    /// down to protect itself", "slowed down", or "slowed".
+    pub fn warning(&self, letters: usize) -> Option<String> {
+        let hot = self.celsius.filter(|celsius| *celsius > HOT);
+        let says = match (hot, self.slowed) {
+            (Some(celsius), true) => vec![
+                format!("{celsius} °C, too hot, slowed down to protect itself"),
+                format!("{celsius} °C, too hot"),
+                format!("{celsius} °C"),
+            ],
+            (Some(celsius), false) => vec![format!("{celsius} °C, too hot"), format!("{celsius} °C")],
+            (None, true) => ["slowed down to protect itself", "slowed down", "slowed"]
+                .map(str::to_owned)
+                .into(),
+            (None, false) => return None,
+        };
+        Some(longest(says, letters))
+    }
+
+    /// The rest of what is known, plainly, in as many words as fit in `letters`: "44 °C, 73 of
+    /// 250 W, fan at 52%", "44 °C, 73 W", or "44 °C". The temperature is left out while
+    /// `warning` names it. Empty when the card tells none of it.
+    pub fn words(&self, letters: usize) -> String {
+        let celsius = self
+            .celsius
+            .filter(|celsius| *celsius <= HOT)
+            .map(|celsius| format!("{celsius} °C"));
+        let watts = self.watts.map(|watts| format!("{watts} W"));
+        let of_limit = match (self.watts, self.watts_limit) {
+            (Some(watts), Some(limit)) => Some(format!("{watts} of {limit} W")),
+            _ => watts.clone(),
+        };
+        let fan = self.fan_percent.map(|fan| format!("fan at {fan}%"));
+        let join = |parts: &[&Option<String>]| {
+            let parts: Vec<&str> = parts.iter().filter_map(|part| part.as_deref()).collect();
+            parts.join(", ")
+        };
+        let says = vec![
+            join(&[&celsius, &of_limit, &fan]),
+            join(&[&celsius, &watts]),
+            join(&[&celsius]),
+        ];
+        longest(says, letters)
+    }
+}
+
+/// The first of `says`, longest first, that fits in `letters`; the last when none does.
+fn longest(says: Vec<String>, letters: usize) -> String {
+    let last = says.len() - 1;
+    let mut says = says.into_iter().enumerate();
+    says.find(|(at, words)| *at == last || words.chars().count() <= letters)
+        .map(|(_, words)| words)
+        .unwrap_or_default()
 }
 
 /// MiB kept in the steps the window shows memory in (a tenth of a gigabyte, ten megabytes

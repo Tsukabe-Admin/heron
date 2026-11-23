@@ -1,0 +1,473 @@
+//! Tells the desktop when an agent starts to wait for you: it asks you something, it has
+//! finished what it was doing, or an agent Heron started has ended by itself. Only of what
+//! happens while the window is open, once each time, and not while the window is in front
+//! (then you see it there). A notification's "Open" brings the window forward with that
+//! agent's view open.
+//!
+//! Shown with `notify-send`, which waits until the notification is clicked or closed.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::{BufRead, BufReader},
+    sync::Mutex,
+};
+
+use anyhow::{Context, Result, ensure};
+
+use crate::{
+    form::Form,
+    look,
+    model::{Ask, Detail, Item, Prompt},
+    prose,
+    sources::feed,
+};
+
+/// How many characters of what an agent asked, said or ended with a notification shows.
+const BODY: usize = 200;
+
+/// Something the desktop is told.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Notice {
+    /// The id of the agent it is about, whose view its "Open" opens.
+    pub item: String,
+    /// What happened, in one line: "Pick a colour asks you something".
+    pub title: String,
+    /// More about it: the question, what the agent said last, why it ended.
+    pub body: String,
+}
+
+/// How an agent was at a look.
+#[derive(Clone, Copy)]
+struct Was {
+    running: bool,
+    at_work: bool,
+}
+
+/// What the agents were doing at the last look, which the next look is held against.
+#[derive(Default)]
+pub struct Watch {
+    looked: bool,
+    /// When the first look was, in seconds since 1970: what was asked before it is old news.
+    since: u64,
+    /// Each agent at the last look, by its id.
+    was: HashMap<String, Was>,
+    /// When each question told of was asked, by the agent's id. Kept while the window is open,
+    /// so that an agent that drops off the wall for a look and comes back asks nothing anew.
+    told: HashMap<String, Vec<u64>>,
+}
+
+impl Watch {
+    /// What has happened since the last look at the wall, which now holds `items`, at `now` in
+    /// seconds since 1970. The first look only learns how things are.
+    pub fn news(&mut self, items: &[Item], now: u64) -> Vec<Notice> {
+        let first = !self.looked;
+        if first {
+            self.looked = true;
+            self.since = now;
+        }
+        let mut news = Vec::new();
+        for item in items {
+            let Detail::Agent { asks, worker, pane, .. } = &item.detail else {
+                continue;
+            };
+            let mut fresh = None;
+            for ask in asks {
+                let known = self.told.get(&item.id).is_some_and(|at| at.contains(&ask.at));
+                if known || ask.at < self.since {
+                    continue;
+                }
+                self.told.entry(item.id.clone()).or_default().push(ask.at);
+                fresh = fresh.or(Some(ask));
+            }
+            let now = Was {
+                running: item.running,
+                at_work: item.running && item.active,
+            };
+            let then = match self.was.get_mut(&item.id) {
+                Some(then) => Some(std::mem::replace(then, now)),
+                None => {
+                    self.was.insert(item.id.clone(), now);
+                    None
+                }
+            };
+            let notice = match (fresh, then, worker) {
+                _ if first => None,
+                (Some(ask), ..) => Some(asked(item, ask)),
+                (None, Some(then), Some(worker)) if then.running && !item.running => {
+                    worker.ended.as_deref().map(|why| Notice {
+                        item: item.id.clone(),
+                        title: format!("{} ended by itself", item.name),
+                        body: why.to_owned(),
+                    })
+                }
+                // Only an agent in a terminal tab or one Heron started is known to wait for you
+                // when it is not at work: of another, that only means its processor is quiet.
+                (None, Some(then), _)
+                    if then.at_work
+                        && !now.at_work
+                        && item.running
+                        && asks.is_empty()
+                        && (worker.is_some() || pane.is_some()) =>
+                {
+                    let said = worker
+                        .as_ref()
+                        .and_then(|worker| worker.said.as_deref())
+                        .and_then(|said| said.lines().map(prose::plain).find(|line| !line.is_empty()));
+                    Some(Notice {
+                        item: item.id.clone(),
+                        title: match worker {
+                            Some(_) => format!("{} has finished", item.name),
+                            None => format!("{} waits for you", item.name),
+                        },
+                        body: said.unwrap_or_else(|| "It waits for what you tell it next.".to_owned()),
+                    })
+                }
+                _ => None,
+            };
+            news.extend(notice);
+        }
+        self.was.retain(|id, _| items.iter().any(|item| item.id == *id));
+        news
+    }
+}
+
+/// The notice of a new question.
+fn asked(item: &Item, ask: &Ask) -> Notice {
+    let words = match &ask.prompt {
+        Prompt::Form { html } => Form::parse(html).headline(),
+        Prompt::Pick { title, .. } | Prompt::Confirm { title, .. } | Prompt::Write { title, .. } => {
+            title.lines().next().unwrap_or_default().to_owned()
+        }
+    };
+    Notice {
+        item: item.id.clone(),
+        title: format!("{} asks you something", item.name),
+        body: words,
+    }
+}
+
+/// The notification shown last about each agent, by the agent's id: the next one about it takes
+/// its place, so that an agent has one notification at a time.
+static SHOWN: Mutex<BTreeMap<String, Shown>> = Mutex::new(BTreeMap::new());
+
+/// A notification shown, and the `notify-send` still waiting on its click, if one is.
+#[derive(Clone, Copy)]
+struct Shown {
+    number: u32,
+    waiting: Option<u32>,
+}
+
+/// Shows `notice` and waits until it is clicked or closed, or another about the same agent takes
+/// its place. Says whether its "Open" was clicked.
+pub fn show(notice: &Notice) -> Result<bool> {
+    // The desktop keeps a notification until it is cleared away, and `notify-send` waits as long:
+    // the one waiting on the notification this one replaces stops, and this one takes its clicks.
+    // It is marked as replaced first, so that its own thread knows it did not fail.
+    let before = SHOWN.lock().ok().and_then(|mut shown| {
+        shown.get_mut(&notice.item).map(|shown| {
+            let was = *shown;
+            shown.waiting = None;
+            was
+        })
+    });
+    if let Some(pid) = before.and_then(|shown| shown.waiting) {
+        // SAFETY: kill takes two numbers and touches no memory. A waiting process's number is
+        // cleared as soon as it has been waited for, so it is still its own, short of a process
+        // that ended in the same instant and a number the system gave out again since.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
+    let args = command(notice, before.map(|shown| shown.number));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // Ends with the window, like a feed, so that none is left waiting.
+    let mut child = feed::start("notify-send", &args).context("could not run notify-send")?;
+    let pid = child.id();
+    let printed = child.stdout.take().context("notify-send printed nothing")?;
+    // First the notification's number, then the action clicked, if one is.
+    let mut lines = BufReader::new(printed).lines().map_while(Result::ok);
+    let number = lines.next().and_then(|line| line.trim().parse().ok());
+    if let (Some(number), Ok(mut shown)) = (number, SHOWN.lock()) {
+        shown.insert(
+            notice.item.clone(),
+            Shown {
+                number,
+                waiting: Some(pid),
+            },
+        );
+    }
+    let opened = lines.any(|line| matches!(line.trim(), "default" | "open"));
+    let status = child.wait()?;
+    // Stopped because another took its place: not a failure; clicked only if it was before.
+    let replaced = number.is_some()
+        && match SHOWN.lock() {
+            Ok(mut shown) => match shown.get_mut(&notice.item) {
+                Some(shown) if shown.waiting == Some(pid) => {
+                    shown.waiting = None;
+                    false
+                }
+                _ => true,
+            },
+            Err(_) => false,
+        };
+    if replaced {
+        return Ok(opened);
+    }
+    ensure!(number.is_some() && status.success(), "notify-send ended with {status}");
+    Ok(opened)
+}
+
+/// What `notify-send` is given to show `notice`. `replaces`: the number of the notification
+/// about the same agent shown before, which this one takes the place of.
+fn command(notice: &Notice, replaces: Option<u32>) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--app-name=Heron",
+        // The installed `heron` icon, as the notification's picture and as its program's.
+        "--icon=heron",
+        "--app-icon=heron",
+        "--hint=string:desktop-entry:heron",
+        // A click on the notification itself is its "default"; "open" is its button.
+        "--action=default=Open",
+        "--action=open=Open",
+        "--print-id",
+    ]
+    .map(str::to_owned)
+    .into();
+    args.extend(replaces.map(|number| format!("--replace-id={number}")));
+    args.push("--".to_owned());
+    args.push(notice.title.clone());
+    args.push(markup(&look::cut(&notice.body, BODY)));
+    args
+}
+
+/// `text` as it shows in a notification's body, which the desktop may read as markup: `<`,
+/// `>` and `&` would be taken as tags.
+fn markup(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Ending, Isolation, Kind, Source, Uses, Worker};
+
+    /// An agent, at work or not, in a Tern tab (`pane`) or started by Heron (`worker`).
+    fn agent(id: &str, active: bool, pane: Option<u64>, worker: Option<Worker>) -> Item {
+        Item {
+            id: id.to_owned(),
+            source: Source::Process,
+            kind: Kind::Agent,
+            isolation: Isolation::Process,
+            name: format!("{id} agent"),
+            running: true,
+            started_by: "Tern, tab 2".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: if active { "working" } else { "waiting for you" }.to_owned(),
+            active,
+            since: None,
+            detail: Detail::Agent {
+                harness: "omp".to_owned(),
+                pid: 4242,
+                folder: None,
+                pane,
+                session_file: None,
+                last_deed: None,
+                helpers: Vec::new(),
+                asks: Vec::new(),
+                worker,
+            },
+            ending: Some(Ending::Process { pid: 4242, started: 1 }),
+        }
+    }
+
+    fn worker(said: Option<&str>, ended: Option<&str>) -> Worker {
+        Worker {
+            id: "ab12".to_owned(),
+            model: None,
+            task: "Tidy the notes".to_owned(),
+            said: said.map(str::to_owned),
+            ended: ended.map(str::to_owned),
+        }
+    }
+
+    /// `item`, asking `title` at `at`.
+    fn asking(mut item: Item, at: u64, title: &str) -> Item {
+        if let Detail::Agent { asks, .. } = &mut item.detail {
+            asks.push(Ask {
+                id: None,
+                at,
+                prompt: Prompt::Confirm {
+                    title: title.to_owned(),
+                    message: String::new(),
+                },
+            });
+        }
+        item.active = false;
+        item
+    }
+
+    #[test]
+    fn what_was_so_when_the_window_opened_is_not_news() {
+        let mut watch = Watch::default();
+        let wall = [
+            asking(agent("tern", false, Some(3), None), 900, "Delete the cache?"),
+            agent("busy", true, Some(4), None),
+            agent("idle", false, Some(5), None),
+        ];
+        assert!(watch.news(&wall, 1000).is_empty());
+        // The same again: still nothing.
+        assert!(watch.news(&wall, 1002).is_empty());
+    }
+
+    #[test]
+    fn an_agent_that_stops_working_or_asks_is_told_of_once() {
+        let mut watch = Watch::default();
+        let at_work = [agent("tern", true, Some(3), None), agent("loose", true, None, None)];
+        assert!(watch.news(&at_work, 1000).is_empty());
+
+        // The one in a tab waits for you; the one with no tab only went quiet.
+        let quiet = [agent("tern", false, Some(3), None), agent("loose", false, None, None)];
+        let news = watch.news(&quiet, 1002);
+        assert_eq!(
+            news,
+            [Notice {
+                item: "tern".to_owned(),
+                title: "tern agent waits for you".to_owned(),
+                body: "It waits for what you tell it next.".to_owned(),
+            }]
+        );
+        assert!(watch.news(&quiet, 1004).is_empty(), "no repeat on the next look");
+
+        // It asks something: told once, however many looks see the question.
+        let asks = [asking(
+            agent("tern", true, Some(3), None),
+            1005,
+            "Delete the cache?\nIt holds 2 GB.",
+        )];
+        let news = watch.news(&asks, 1006);
+        assert_eq!(news.len(), 1);
+        assert_eq!(news[0].title, "tern agent asks you something");
+        assert_eq!(news[0].body, "Delete the cache?");
+        assert!(watch.news(&asks, 1008).is_empty());
+        // It drops off the wall for a look and comes back with the same question.
+        assert!(watch.news(&[], 1010).is_empty());
+        assert!(watch.news(&asks, 1012).is_empty());
+    }
+
+    #[test]
+    fn an_agent_heron_started_says_it_has_finished_or_ended_by_itself() {
+        let mut watch = Watch::default();
+        let started = agent("worker:ab12", true, None, Some(worker(None, None)));
+        assert!(watch.news(std::slice::from_ref(&started), 1000).is_empty());
+
+        let finished = agent(
+            "worker:ab12",
+            false,
+            None,
+            Some(worker(Some("\n**Done:** the notes are tidy.\nTwo were merged."), None)),
+        );
+        let news = watch.news(&[finished], 1002);
+        assert_eq!(news.len(), 1);
+        assert_eq!(news[0].title, "worker:ab12 agent has finished");
+        assert_eq!(news[0].body, "Done: the notes are tidy.");
+
+        // Told to go on; then OMP fails.
+        assert!(watch.news(std::slice::from_ref(&started), 1004).is_empty());
+        let mut failed = agent(
+            "worker:ab12",
+            false,
+            None,
+            Some(worker(None, Some("OMP ended by itself (exit status: 1)"))),
+        );
+        failed.running = false;
+        let news = watch.news(&[failed], 1006);
+        assert_eq!(news.len(), 1);
+        assert_eq!(news[0].title, "worker:ab12 agent ended by itself");
+        assert_eq!(news[0].body, "OMP ended by itself (exit status: 1)");
+    }
+
+    #[test]
+    fn notify_send_is_asked_for_a_notification_with_an_open_button() {
+        let notice = Notice {
+            item: "worker:ab12".to_owned(),
+            title: "-x asks you something".to_owned(),
+            body: "Use <b> & keep it?".to_owned(),
+        };
+        let args = command(&notice, None);
+        assert_eq!(
+            args,
+            [
+                "--app-name=Heron",
+                "--icon=heron",
+                "--app-icon=heron",
+                "--hint=string:desktop-entry:heron",
+                "--action=default=Open",
+                "--action=open=Open",
+                "--print-id",
+                "--",
+                "-x asks you something",
+                "Use &lt;b&gt; &amp; keep it?",
+            ]
+        );
+        // The next one about the same agent takes the place of the one before.
+        assert!(command(&notice, Some(77)).contains(&"--replace-id=77".to_owned()));
+        let long = Notice {
+            body: "word ".repeat(100),
+            ..notice
+        };
+        assert_eq!(command(&long, None).last().unwrap().chars().count(), BODY);
+    }
+
+    /// A notification that takes the place of another about the same agent stops the
+    /// `notify-send` still waiting on the old one: none piles up while notifications stay in the
+    /// desktop's list. Run alone, with a stand-in `notify-send` that prints a number and waits.
+    #[test]
+    fn a_notification_replaced_leaves_nothing_waiting() {
+        const ALONE: &str = "HERON_TEST_STAND_IN_NOTIFY_SEND";
+        if std::env::var_os(ALONE).is_some() {
+            let notice = |title: &str| Notice {
+                item: "worker:ab12".to_owned(),
+                title: title.to_owned(),
+                body: String::new(),
+            };
+            let (told, first) = std::sync::mpsc::channel();
+            std::thread::spawn(move || told.send(show(&notice("first"))));
+            // The first is shown and waits.
+            while SHOWN.lock().unwrap().get("worker:ab12").is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let second = std::thread::spawn(move || show(&notice("second")));
+            let first = first.recv_timeout(std::time::Duration::from_secs(5));
+            assert!(matches!(first, Ok(Ok(false))), "the first was left waiting");
+            // The second waits in its turn; end it as the desktop would on a dismissal.
+            let waiting = loop {
+                let shown = SHOWN.lock().unwrap().get("worker:ab12").copied();
+                if let Some(pid) = shown.and_then(|shown| shown.waiting) {
+                    break pid;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            // SAFETY: kill takes two numbers and touches no memory; the stand-in is not yet waited for.
+            unsafe { libc::kill(waiting as libc::pid_t, libc::SIGTERM) };
+            assert!(second.join().unwrap().is_err());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("heron-notify-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stand_in = dir.join("notify-send");
+        std::fs::write(&stand_in, "#!/bin/sh\necho 7\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&stand_in, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "notify::tests::a_notification_replaced_leaves_nothing_waiting",
+            ])
+            .env(ALONE, "1")
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    }
+}

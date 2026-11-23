@@ -854,8 +854,9 @@ pub fn press(kind: Press) -> impl Fn(&Theme, button::Status) -> button::Style {
     }
 }
 
-/// One half of the switch between the modes, flat on the wall. The mode the window is in is
-/// filled with the wall's ink; the other lies in a groove under the pointer.
+/// A switch at the foot of the wall, flat on it: one half of the switch between the modes, or
+/// one that turns something on and off. The mode the window is in, and a switch that is on,
+/// is filled with the wall's ink; the other lies in a groove under the pointer.
 pub fn switch(is_on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
         let palette = palette(theme);

@@ -21,7 +21,7 @@ in both.
    | Colour | Says |
    | --- | --- |
    | green `#23603f` | at work right now |
-   | yellow `#f5b61a` | asks you something. In a view: the one thing to do next |
+   | yellow `#f5b61a` | asks you something, or warns you (a plate: a graphics card too hot). In a view: the one thing to do next |
    | pink `#f3a0b6` | an agent has finished and waits for what you tell it next |
    | mint `#58bfae` | runs, with nothing to do |
    | white `#fafbf8`, in dark `#262b28` | not running |
@@ -73,7 +73,8 @@ in both.
     thing to do next ("Answer", "Start"). The others lie flat in the view. Words that only
     lead to another view are yellow words. Whatever ends or deletes something, or changes what
     it may use, asks first, in words that say what is lost and what follows, and waits for
-    "Yes, end it", "Yes, delete it" or "Yes, change it"; "No" leaves everything as it was.
+    "Yes, end it", "Yes, delete it", "Yes, restore it" or "Yes, change it"; "No" leaves
+    everything as it was.
 12. **A field is a hollow, and so are a card's facts.** A field lies a step darker than its
     view, with round corners and no frame; the text cursor says which field is being typed
     into. Under a card's name its facts lie in a hollow pressed into the card: the card's
@@ -107,8 +108,12 @@ in both.
     Ti", "card 0", "of 11.0 GB". The legend names a card in full, "RTX 2080 Ti (card 0)",
     where the waves leave room for it, and "Card 0" where they do not. A wave and a dial in
     the same colour are of the same thing: pink the processor and the PC's memory, mint card
-    0, yellow card 1. In a window under 700 pixels tall the panel is lower: the waves lose
-    their time labels and the dials their totals, so that the cards still show under it.
+    0, yellow card 1. Under a card's dial a line says how warm it is and what it draws, "45 °C,
+    76 W"; past 85 °C, or when the card slows itself down to protect itself, that line is a
+    yellow plate instead ("87 °C"). At the right of "Memory in use", "Keeping the PC awake"
+    while Heron holds the PC from sleeping (rule 10's "in use"). In a window under 700 pixels
+    tall the panel is lower: the waves lose their time labels and the dials their totals, so
+    that the cards still show under it.
 14. **Corners are rounder the larger a thing is**: 16 for the view, 12 for a card, 8 for a
     button, a field or a card's hollow, 6 for a plate in a hollow. What lies inside another
     thing is never rounder than it.
@@ -118,9 +123,10 @@ in both.
     `#eeefec` as ink, cards for what is not running a step lighter than the wall
     (`#262b28`). The colours of rule 2 and the navy view are the same in both. On the dark
     wall raised things are lighter than the wall, shadows are black and stronger, and the
-    light along a card's top shows more than its shadow. The switch is at the foot of the
-    wall, at the right. The window opens in the mode picked last (kept in
-    `~/.config/heron/look`); before anything is picked, in the one the desktop prefers.
+    light along a card's top shows more than its shadow. The switches are at the foot of the
+    wall, at the right: "Notify me" and "Keep awake", then the mode; pressed in when on. The
+    window opens in the mode picked last (kept in `~/.config/heron/look`; switches turned off
+    in `~/.config/heron/switched-off`); before anything is picked, in the one the desktop prefers.
 17. **Every distance is a step of four pixels**: 4, 8, 12, 16, 20, 24, 28 or 32, named once
     in `src/look.rs` (`S4` … `S32`) and used everywhere by name. Small lines of text are 20
     tall, so stacked lines keep the rhythm with no gap between them; a button is 32 tall.
@@ -212,7 +218,10 @@ uses": the views of rule 12 and the Markdown of rule 20.
   the foot, the key. The view of a clicked thing is a navy sheet at the right, standing
   higher than the cards; in a window narrower than 1150 pixels it takes the place of the wall.
   The view of a sandbox or a Docker container lists what it may use as fields, with "Save
-  changes" under them, and "Delete it" beside its other buttons.
+  changes" under them, and "Delete it" beside its other buttons ("Open a shell" for a running
+  Incus machine). A sandbox's view has a Snapshots part: each snapshot in its own hollow with
+  how long ago it was taken, "Restore" and "Delete"; under them a field for a name and "Take a
+  snapshot".
 - **Colours:** those of rule 2 and rule 16, and the tones made from them: `#434b46` and
   `#b1b8b3`, the softer ink on the light grey and on the dark wall; `#b9c3dc`, the softer one
   in a view and on the panel; `#1a2d58`, what a field lies in and the empty part of a dial;
