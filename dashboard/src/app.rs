@@ -2009,7 +2009,7 @@ impl App {
         for happening in happenings {
             page = page
                 .push(self.happening(happening, room, false))
-                .push(space().height(look::S12));
+                .push(space().height(look::S8));
         }
         page
     }
@@ -2029,15 +2029,17 @@ impl App {
         for happening in happenings {
             page = page
                 .push(self.happening(happening, room, true))
-                .push(space().height(look::S12));
+                .push(space().height(look::S8));
         }
         page.into()
     }
 
-    /// One thing that happened in a sandbox. In the log of everything: when and where, and a
-    /// click opens that sandbox. In a sandbox's own view: when and how it ended, then the
-    /// whole command. Why a call was refused follows it.
+    /// One thing that happened in a sandbox, in a hollow of its own pressed into the view. In
+    /// the log of everything: when and where, and a click opens that sandbox. In a sandbox's
+    /// own view: when and how it ended, then the whole command. Why a call was refused follows
+    /// it.
     fn happening<'a>(&'a self, happening: &'a Happening, room: f32, in_log: bool) -> Element<'a, Message> {
+        let room = room - 2.0 * look::HOLLOW_PAD[1];
         let (at, sandbox) = match happening {
             Happening::Action(action) => (action.at, action.env_id.as_deref()),
             Happening::Reaped { at, env_id } => (*at, Some(env_id.as_str())),
@@ -2077,13 +2079,15 @@ impl App {
             }
         };
         match sandbox {
-            Some(sandbox) if in_log => button(entry)
-                .padding(0)
-                .width(Fill)
-                .style(look::entry)
-                .on_press(Message::Open(Open::Thing(sandbox.to_owned())))
-                .into(),
-            _ => entry.into(),
+            Some(sandbox) if in_log => {
+                let floor = button(entry.clip(true))
+                    .padding(look::HOLLOW_PAD)
+                    .width(Fill)
+                    .style(look::hollow_entry(Square::Open))
+                    .on_press(Message::Open(Open::Thing(sandbox.to_owned())));
+                pressed_in(floor.into(), Square::Open)
+            }
+            _ => hollow(entry, Square::Open),
         }
     }
 
@@ -2259,6 +2263,12 @@ fn hollow<'a>(facts: Column<'a, Message>, of: Square) -> Element<'a, Message> {
         .padding(look::HOLLOW_PAD)
         .width(Fill)
         .style(look::hollow(of));
+    pressed_in(floor.into(), of)
+}
+
+/// `floor` laid in a hollow of a thing of `of`'s colour: under the shade of its upper lip,
+/// with light along its lower lip.
+fn pressed_in<'a>(floor: Element<'a, Message>, of: Square) -> Element<'a, Message> {
     let shade = container(floor)
         .padding(Padding::ZERO.top(look::HOLLOW_SHADE_HEIGHT))
         .style(look::hollow_shade(of));

@@ -658,6 +658,27 @@ pub fn hollow(of: Square) -> impl Fn(&Theme) -> container::Style {
     move |theme| flat(of.hollow(palette(theme)), ROUND_BUTTON)
 }
 
+/// The floor of a hollow that can be clicked, as a happening in the log can: a little lighter
+/// under the pointer and a little darker while it is pressed, like everything that is clicked.
+pub fn hollow_entry(of: Square) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let palette = palette(theme);
+        let floor = of.hollow(palette);
+        let floor = match status {
+            button::Status::Hovered => lit(floor),
+            button::Status::Pressed => pressed(floor),
+            _ => floor,
+        };
+        button::Style {
+            background: Some(floor.into()),
+            text_color: of.ink(palette),
+            border: border::rounded(ROUND_BUTTON),
+            snap: true,
+            ..Default::default()
+        }
+    }
+}
+
 /// What stands behind a plate with a number on it, raised off the floor of a card's hollow:
 /// the light along its top and a small shadow.
 pub fn plate_rim(of: Square) -> impl Fn(&Theme) -> container::Style {
@@ -822,17 +843,6 @@ pub fn link(_: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background: None,
         text_color: if is_lit { ON_VIEW } else { YELLOW },
-        ..Default::default()
-    }
-}
-
-/// An entry in a view that can be clicked: under the pointer it lies on a button's tone.
-pub fn entry(_: &Theme, status: button::Status) -> button::Style {
-    let is_lit = matches!(status, button::Status::Hovered | button::Status::Pressed);
-    button::Style {
-        background: is_lit.then(|| GHOST.into()),
-        text_color: ON_VIEW,
-        border: border::rounded(ROUND_BUTTON),
         ..Default::default()
     }
 }
@@ -1132,6 +1142,11 @@ mod tests {
                 pressable.flat_map(|(ink, ground)| [ground, lit(ground), pressed(ground)].map(|ground| (ink, ground)));
             // The facts of a card lie in its hollow, which does not change under the pointer.
             let in_hollows = Square::KEY.map(|(square, _)| (square.ink(palette), square.hollow(palette)));
+            // The view's happenings each lie in a hollow, which can be clicked in the log.
+            let view_hollow = Square::Open.hollow(palette);
+            let in_view_hollows = [view_hollow, lit(view_hollow), pressed(view_hollow)]
+                .into_iter()
+                .flat_map(|floor| [(ON_VIEW, floor), (ON_VIEW_SOFT, floor)]);
             let elsewhere = [
                 (palette.ink, palette.wall),
                 (palette.soft, palette.wall),
@@ -1149,7 +1164,7 @@ mod tests {
                 (ON_VIEW, dial_pressed()),
                 (ON_VIEW_SOFT, dial_pressed()),
             ];
-            for (ink, ground) in pressable.chain(in_hollows).chain(elsewhere) {
+            for (ink, ground) in pressable.chain(in_hollows).chain(in_view_hollows).chain(elsewhere) {
                 assert!(
                     contrast(ink, ground) >= 5.5,
                     "{words}: {ink:?} on {ground:?} is {}",

@@ -64,13 +64,14 @@ HOLLOW_FLOOR = 0.11
 for card in ("green", "yellow", "pink", "mint", "navy", "white", "dark card"):
     PALETTE[f"{card} hollow"] = tuple(round(c * (1 - HOLLOW_FLOOR)) for c in PALETTE[card])
 # How many inks a ground may carry. A wall has two strengths; a view (navy) has two and the
-# yellow of words that lead somewhere; the card of what is not running is soft when the thing
-# is stopped and full when it ended by itself, and so is its hollow; a field has what is typed
-# and its hint.
+# yellow of words that lead somewhere, and a happening in its hollow the two strengths; the
+# card of what is not running is soft when the thing is stopped and full when it ended by
+# itself, and so is its hollow; a field has what is typed and its hint.
 MOST_INKS = {
     "light grey": 2,
     "night": 2,
     "navy": 3,
+    "navy hollow": 2,
     "white": 2,
     "dark card": 2,
     "white hollow": 2,

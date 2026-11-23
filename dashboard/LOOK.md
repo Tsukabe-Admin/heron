@@ -80,7 +80,10 @@ in both.
     colour a step darker, a shade under its upper lip and light along its lower lip. In it,
     first what the thing is doing, in the heavier weight; then the last thing it did, typed;
     then who started it; then what it uses, each number on a small plate of the card's own
-    colour that stands up off the floor of the hollow.
+    colour that stands up off the floor of the hollow. In a view, each thing done in a
+    sandbox lies in a hollow of its own pressed into the navy, like a block of code: when and
+    where and how it ended, the command typed, and why it was refused. In the log a click on
+    it opens that sandbox, and its floor lightens under the pointer.
 13. **The panel at the top is the PC's own instruments**, in the manner of GlassWire: a navy
     card like a view, in two groups, each under its heading. "How busy", with its legend at
     the right of the heading (each colour with its newest value): how busy the processor and
@@ -178,7 +181,8 @@ over one on the panel's heading, and the slow fade over a hard on and off.
 
 Then the user asked for the dials to open what takes up their memory, like dgop or GPU
 Taskman, as a card over the window, and for the cards' model names, "RTX 2080 Ti (card 0)",
-instead of "Card 0" alone: rule 19, and the names in rule 13.
+instead of "Card 0" alone: rule 19, and the names in rule 13. Then they wanted each entry
+of the log "in its own little separated code block": the hollows of rule 12.
 
 - **Layout:** at the top of the wall the app's picture and name (with the light of rule 10
   beside it while something is in use), one line that says what is going on, and the two
