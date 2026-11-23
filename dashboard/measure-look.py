@@ -89,6 +89,11 @@ GAP = 20  # grey levels further apart than this are different strengths of ink
 NEXT_SIZE = 8 / 7  # a line this much taller than the last one is in the next text size
 MIN_CONTRAST = 4.5
 MAX_SIZES = 3
+# Colours that are only ever drawn on a ground, never written on it: on the navy panel, mint
+# and pink are the dials' rings and the waves (yellow is not here: it is also the words of a
+# link in a view). A thin ring can fall apart into small groups that look like letters.
+DRAWN = {"navy": ("mint", "pink")}
+DRAWN_NEAR = 40  # an ink this close to a drawn colour is that colour, blended into its ground
 
 
 def luminance(colour):
@@ -298,6 +303,9 @@ def measure(path, screen):
         # ground or a sample of another colour standing in the same line.
         patch = picture[top : bottom + 1, left : right + 1][np.isin(labels[top : bottom + 1, left : right + 1], members)]
         strongest = patch[np.abs(patch - ground).sum(axis=-1).argmax()]
+        drawn_here = (PALETTE[colour] for colour in DRAWN.get(known(ground), ()))
+        if any(max(abs(int(a) - b) for a, b in zip(strongest, colour)) <= DRAWN_NEAR for colour in drawn_here):
+            continue
         texts.setdefault(on, []).append((tuple(int(c) for c in strongest), tuple(int(c) for c in ground)))
         if len(members) < LETTERS:
             continue

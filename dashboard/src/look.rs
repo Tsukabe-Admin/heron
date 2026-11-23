@@ -250,15 +250,28 @@ impl Tone {
 pub const SMALL: f32 = 13.0;
 pub const BODY: f32 = 17.0;
 pub const LARGE: f32 = 24.0;
-/// How tall a line of the small size is.
-const SMALL_LINE: f32 = 18.0;
+/// How tall a line of the small size is, typed or not: on the spacing scale below, so that lines
+/// stacked with no gap between them keep the rhythm.
+const SMALL_LINE: f32 = 20.0;
+
+/// Every distance in the window is one of these steps, four pixels apart, so that things line
+/// up and the same kind of gap is the same everywhere (LOOK.md rule 17). Each is named by its
+/// size in pixels.
+pub const S4: f32 = 4.0;
+pub const S8: f32 = 8.0;
+pub const S12: f32 = 12.0;
+pub const S16: f32 = 16.0;
+pub const S20: f32 = 20.0;
+pub const S24: f32 = 24.0;
+pub const S28: f32 = 28.0;
+pub const S32: f32 = 32.0;
 
 /// How round corners are. What lies inside something is less round than what holds it.
 pub const ROUND_VIEW: f32 = 16.0;
 pub const ROUND_CARD: f32 = 12.0;
 pub const ROUND_BUTTON: f32 = 8.0;
 /// Room around what is typed into a field.
-pub const FIELD_PAD: [f32; 2] = [7.0, 10.0];
+pub const FIELD_PAD: [f32; 2] = [S8, S12];
 
 /// Facts, and words that can be clicked: Nunito, rounded and heavy enough to read when small.
 const TEXT: Font = Font {
@@ -435,15 +448,15 @@ pub fn typed<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Te
 
 /// A path or a command that can be clicked. Takes its colour from `link`, like `linked`.
 pub fn typed_linked<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
-    words(text, SMALL, 17.0, MONO)
+    words(text, SMALL, SMALL_LINE, MONO)
 }
 
 /// The dash of the logo's name, before the name of a thing: filled for what runs, an
 /// outline for what does not.
 fn dash<'a, Message: 'a>(tone: Tone, filled: bool) -> Element<'a, Message> {
     container(space())
-        .width(Length::Fixed(14.0))
-        .height(Length::Fixed(5.0))
+        .width(Length::Fixed(S12))
+        .height(Length::Fixed(S4))
         .style(move |theme: &Theme| {
             let ink = tone.of(palette(theme));
             container::Style {
@@ -459,21 +472,17 @@ fn dash<'a, Message: 'a>(tone: Tone, filled: bool) -> Element<'a, Message> {
         .into()
 }
 
-/// A small square of a wave's colour, beside its name.
+/// A small square of a wave's colour, beside its name: the same size and shape as the samples
+/// in the key at the foot of the wall.
 pub fn chip<'a, Message: 'a>(colour: Color) -> Element<'a, Message> {
     container(space())
-        .width(Length::Fixed(10.0))
-        .height(Length::Fixed(10.0))
-        .style(move |_: &Theme| container::Style {
-            background: Some(colour.into()),
-            border: border::rounded(3),
-            snap: true,
-            ..Default::default()
-        })
+        .width(Length::Fixed(S12))
+        .height(Length::Fixed(S12))
+        .style(move |_: &Theme| flat(colour, 0.0))
         .into()
 }
 
-/// The bright line on top of a wave: its colour, lighter.
+/// The bright rim along the top of a wave of glass: its colour, lighter.
 pub fn lighter(colour: Color) -> Color {
     mixed(colour, Color::WHITE, 0.25)
 }
@@ -555,10 +564,11 @@ const HOLLOW_SHADE: f32 = 0.38;
 pub const HOLLOW_SHADE_HEIGHT: f32 = 2.0;
 const HOLLOW_LIGHT: f32 = 0.3;
 /// Room around the facts in a card's hollow.
-pub const HOLLOW_PAD: [f32; 2] = [6.0, 10.0];
-/// A plate in a hollow is less round than the hollow, and its number has a little room.
+pub const HOLLOW_PAD: [f32; 2] = [S8, S12];
+/// A plate in a hollow is less round than the hollow, and its number has a little room: two
+/// pixels above and below, a nudge inside a small thing, keep the plates low in the hollow.
 const ROUND_PLATE: f32 = 6.0;
-pub const PLATE_PAD: [f32; 2] = [1.0, 7.0];
+pub const PLATE_PAD: [f32; 2] = [2.0, S8];
 
 impl Square {
     /// The floor of the hollow its facts lie in: its card's colour, a step darker.
@@ -739,6 +749,16 @@ pub fn switch(is_on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
             snap: true,
         }
     }
+}
+
+/// The foot of the wall, where the key is: the wall itself, under a hairline in the colour of
+/// a groove, which sets it apart from the cards that scroll away under it.
+pub fn foot_rim(theme: &Theme) -> container::Style {
+    flat(palette(theme).groove, 0.0)
+}
+
+pub fn foot(theme: &Theme) -> container::Style {
+    flat(palette(theme).wall, 0.0)
 }
 
 /// Words in a view that lead somewhere: yellow, and the view's own ink under the pointer.

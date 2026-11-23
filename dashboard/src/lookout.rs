@@ -432,7 +432,7 @@ impl Lookout {
     /// One sample: how busy the processor and the cards are now, and how much memory is in
     /// use. The processor is told by its time since the sample before.
     fn sample(&mut self) {
-        self.memory = procs::memory().map(|(used, all)| Meter::new("Memory (RAM)", used, all));
+        self.memory = procs::memory().map(|(used, all)| Meter::new("RAM", used, all));
         if let Some(feed) = &self.cards_feed {
             for card in feed.try_iter() {
                 self.cards.insert(card.index, card);
@@ -593,7 +593,7 @@ impl Lookout {
                 .chain(
                     self.cards
                         .values()
-                        .map(|card| Meter::new(format!("Card {} memory", card.index), card.used_mib, card.total_mib)),
+                        .map(|card| Meter::new(format!("Card {}", card.index), card.used_mib, card.total_mib)),
                 )
                 .collect(),
             busy: std::iter::once(Trace {

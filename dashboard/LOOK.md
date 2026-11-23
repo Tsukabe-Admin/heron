@@ -12,7 +12,8 @@ in both.
 
 1. **A thing is a card, and a card stands off the wall.** It has round corners, two shadows
    under it (a wide soft one and a tight one) and a line of light along its top. Space
-   separates cards; there are no frames and no lines between things.
+   separates cards; there are no frames and no lines between things, but one: a hairline in
+   the colour of a groove above the key at the foot, where the cards scroll away under it.
 2. **A colour says one thing, everywhere on the wall.** The key at the foot of the wall says it
    in words, always, so that nobody has to remember it. The one place where colours name
    something else is the panel at the top (rule 13), which names its colours itself.
@@ -32,7 +33,8 @@ in both.
    ones (yellow, pink, mint). The card of what is not running is written in the wall's
    softer ink when its thing is stopped, in its full ink when it ended by itself. The wall
    and a view each have two strengths: one for what is read first, a softer one for facts.
-   On a card, what is read first is set apart by weight, typeface and place instead.
+   On a card, and at the top of a view, what is read first is set apart by weight, typeface
+   and place instead.
 4. **Every text can be read.** Each ink has a contrast of at least 4.5 to 1 against what it
    stands on, as it is drawn, also under the pointer. That is why red carries no words:
    neither ink reaches that on it.
@@ -67,13 +69,20 @@ in both.
     then who started it; then what it uses, each number on a small plate of the card's own
     colour that stands up off the floor of the hollow.
 13. **The panel at the top is the PC's own instruments**, in the manner of GlassWire: a navy
-    card like a view. On it, how busy the processor and each graphics card were over the
-    last five minutes, as waves that overlap: a smooth line that glows, over an area that
-    fades towards its foot; a dot on the newest value; faint lines at a quarter, a half and
-    three quarters. Beside them a dial for each memory: a ring three quarters round, filled
-    as far as the memory is in use, the gigabytes in its middle. A wave and a dial in the
-    same colour are of the same thing: pink the processor and the PC's memory, mint card 0,
-    yellow card 1. The legend above the waves names each colour with its newest value.
+    card like a view, in two groups, each under its heading. "How busy", with its legend at
+    the right of the heading (each colour with its newest value): how busy the processor and
+    each graphics card were over the last five minutes, as waves of tinted glass that
+    overlap. Each wave is a smooth line through its samples evened out over ten seconds (a
+    monotone curve, which never swings past a sample); under it a body in its colour, 40 % at
+    the line fading to 4 % at the floor, clear enough to see the other waves through; a
+    white sheen just under the line; the line itself as the glass's bright rim; a bead on
+    the newest value. Faint lines at no work, a quarter, a half and three quarters, and the
+    time under them. "Memory in use": a dial for each memory, a ring three quarters round,
+    filled as far as the memory is in use, with only the gigabytes and "GB" inside it and its
+    name and total under it. A wave and a dial in the same colour are of the same thing: pink
+    the processor and the PC's memory, mint card 0, yellow card 1. In a window under 700
+    pixels tall the panel is lower: the waves lose their time labels and the dials their
+    totals, so that the cards still show under it.
 14. **Corners are rounder the larger a thing is**: 16 for the view, 12 for a card, 8 for a
     button, a field or a card's hollow, 6 for a plate in a hollow. What lies inside another
     thing is never rounder than it.
@@ -86,15 +95,21 @@ in both.
     light along a card's top shows more than its shadow. The switch is at the foot of the
     wall, at the right. The window opens in the mode picked last (kept in
     `~/.config/heron/look`); before anything is picked, in the one the desktop prefers.
+17. **Every distance is a step of four pixels**: 4, 8, 12, 16, 20, 24, 28 or 32, named once
+    in `src/look.rs` (`S4` … `S32`) and used everywhere by name. Small lines of text are 20
+    tall, so stacked lines keep the rhythm with no gap between them; a button is 32 tall.
+    Space shows what belongs together: a heading is 16 from its cards, two cards 12 apart,
+    two sections of the wall 32; in a view the name of a part has 24 above it and 8 below.
+    Text never touches a drawn shape: what stands inside a ring keeps clear of it at any width.
 
 ## Not allowed
 
 - A colour that is not in rule 2 or one of the tones named in `src/look.rs`, or one of them
   used for anything but what rule 2 says. No colour for decoration or for emphasis.
 - Words on red.
-- A coloured shadow; a glow but on a wave of the panel; a shadow under something that cannot
-  be clicked, other than the view, the panel and the plates in a card's hollow; a gradient
-  but in a wave's area; a frame around a card.
+- A coloured shadow; a glow anywhere; a shadow under something that cannot be clicked, other
+  than the view, the panel and the plates in a card's hollow; a gradient but in a wave's
+  body; a frame around a card.
 - The logo's lettering in the window.
 - Kanji or kana as decoration; sun, wave or blossom motifs; brush typefaces.
 - ASCII boxes, brackets as buttons, meters drawn with characters.
@@ -114,6 +129,14 @@ Goji (a paid one, which cannot be shipped in the app). Of three free ones they p
 Fredoka for names and Nunito for facts (`pictures/studies/type-*.png`), and wanted a card's
 small text set apart from its name and its facts from one another: the hollow, the heavier
 first fact and the plates of rule 12 (`pictures/studies/hollow-*.png`).
+
+Then the user asked for a designer's pass over every element, with a skill made after
+[unslop](https://github.com/heydamir/unslop) (the `redline` skill, kept with the agent's own
+skills), and for smoother, glassy waves instead of glowing ones. The audit found the totals
+of the dials crossing their rings, the legend standing over the dials it does not name, 39
+distances off a four-pixel grid, headings at different distances from their cards, cards cut
+off hard at the key and "GiB" beside "GB". Rule 17 and the two groups of rule 13 came from
+it; of three glass finishes they picked the clear one (`pictures/studies/glass-*.png`).
 
 - **Layout:** at the top of the wall the app's picture and name, one line that says what is
   going on, and the two ways to something new; under them the panel, the waves taking about
@@ -156,11 +179,13 @@ own: such a picture is measured with `--screen`. The pictures are taken of the r
 with init-native's `tools/shot.py`, in the light grey mode, and the dark ones as
 `*-dark.png`. The ones it last passed on are in `pictures/`.
 
-Four tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
+Five tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
 ink on every ground it is used on, in both modes, at rest, under the pointer, pressed and in
-a card's hollow; in
-`src/app.rs`, one says which colour a thing gets for what it does, one that the switch puts
-the window in the other mode, and one that the panel names each wave and each dial.
+a card's hollow; in `src/app.rs`, one says which colour a thing gets for what it does, one
+that the switch puts the window in the other mode, and one that the panel names each wave
+and each dial; in `src/graph.rs`, one that no piece of a wave swings past its two samples.
+On the navy panel, mint and pink are only ever drawn, never written, and the measurer leaves
+them out; a window too short to show whole lines at its foot is measured without them.
 
 ## The logo
 

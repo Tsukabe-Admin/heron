@@ -42,28 +42,33 @@ use crate::{
 };
 
 /// Paper left bare around the wall.
-const MARGIN: f32 = 20.0;
+const MARGIN: f32 = look::S20;
 /// Paper between two columns of the wall, and between two cards in a column.
-const GUTTER: f32 = 12.0;
-const GAP: f32 = 10.0;
+const GUTTER: f32 = look::S12;
+/// Between two sections of the wall, and between the top and the wall.
+const SECTION: f32 = look::S32;
 /// Room around the words of a card.
-const PAD: f32 = 14.0;
+const PAD: f32 = look::S16;
 /// From the left edge of a card's words to its name: its dash sits in this.
-const INDENT: f32 = 18.0;
+const INDENT: f32 = look::S20;
 /// How large the app's picture is at the top of the wall.
 const ICON: f32 = 32.0;
-/// How tall the waves of the panel at the top of the wall are, and how wide a dial is.
+/// How tall the waves of the panel at the top of the wall are, and how wide a dial is; and
+/// both in a window shorter than `SHORT`, where the panel is drawn smaller.
 const WAVES: f32 = 132.0;
 const DIAL: f32 = 88.0;
+const WAVES_SHORT: f32 = 96.0;
+const DIAL_SHORT: f32 = 72.0;
+const SHORT: f32 = 700.0;
 const VIEW_WIDTH: f32 = 420.0;
 /// Paper around the view, and room around its words.
-const VIEW_GAP: f32 = 12.0;
-const VIEW_PAD: f32 = 28.0;
+const VIEW_GAP: f32 = look::S12;
+const VIEW_PAD: f32 = look::S28;
 /// How far the view's words stay from its edge while they scroll, clear of its round corners.
-const VIEW_EDGE: f32 = 6.0;
+const VIEW_EDGE: f32 = look::S8;
 /// Room between two buttons, and to the left and right of a button's words.
-const BETWEEN: f32 = 10.0;
-const BUTTON_PAD: f32 = 14.0;
+const BETWEEN: f32 = look::S12;
+const BUTTON_PAD: f32 = look::S16;
 /// In a window narrower than this, an open view takes the place of the wall.
 const WIDE: f32 = 1150.0;
 /// The time a sandbox has left is counted in seconds only for the last two minutes.
@@ -625,7 +630,14 @@ impl App {
     }
 
     fn page(&self, size: Size) -> Element<'_, Message> {
-        let wall = |width| column![self.head(width), container(self.wall(width)).height(Fill), self.key()];
+        let short = size.height < SHORT;
+        let wall = |width| {
+            column![
+                self.head(width, short),
+                container(self.wall(width)).height(Fill),
+                self.key()
+            ]
+        };
         match &self.open {
             None => wall(size.width).into(),
             // The view stands beside the wall, as tall as the window.
@@ -641,8 +653,8 @@ impl App {
     // ---- the wall --------------------------------------------------------------------------
 
     /// The top of the wall: the app, what is going on in one line, the two ways to something
-    /// new, and under them how much of the PC's memory is in use.
-    fn head(&self, width: f32) -> Element<'_, Message> {
+    /// new, and under them the panel, smaller in a `short` window.
+    fn head(&self, width: f32, short: bool) -> Element<'_, Message> {
         let buttons = look::takes(NEW_TASK.len() + LOG.len(), look::SMALL) + 4.0 * BUTTON_PAD;
         let room = width - 2.0 * MARGIN - ICON - buttons - 3.0 * BETWEEN;
         let top = row![
@@ -657,17 +669,22 @@ impl App {
         ]
         .spacing(BETWEEN)
         .align_y(Center);
-        let mut head = column![top].spacing(14);
+        let mut head = column![top].spacing(look::S16);
         if let Some(sight) = &self.sight {
-            head = head.push(self.panel(sight));
+            head = head.push(self.panel(sight, short));
         }
-        container(head).padding([14.0, MARGIN]).into()
+        container(head)
+            .padding(Padding::new(MARGIN).top(look::S16).bottom(0))
+            .into()
     }
 
-    /// The panel under the top line: how busy the processor and each graphics card were over
-    /// the last five minutes, as waves, and how full the PC's memory and each card's are, as
-    /// dials. A wave and a dial of the same colour are of the same thing.
-    fn panel<'a>(&'a self, sight: &'a Sight) -> Element<'a, Message> {
+    /// The panel under the top line, in two groups, each with its heading: how busy the
+    /// processor and each graphics card were over the last five minutes, as waves with their
+    /// legend, and how full the PC's memory and each card's are, as dials. A wave and a dial of
+    /// the same colour are of the same thing. In a `short` window the waves are lower and lose
+    /// their time labels, and the dials are smaller and lose their totals, so that the cards
+    /// still show under the panel.
+    fn panel<'a>(&'a self, sight: &'a Sight, short: bool) -> Element<'a, Message> {
         let legend = sight
             .busy
             .iter()
@@ -678,44 +695,54 @@ impl App {
                     .last()
                     .map_or_else(|| "…".to_owned(), |busy| format!("{busy}%"));
                 row![look::chip(colour), fact(format!("{} {now}", trace.name), ON_VIEW)]
-                    .spacing(6)
+                    .spacing(look::S8)
                     .align_y(Center)
                     .into()
             });
-        let head = row![
-            name("How busy, last 5 minutes", ON_VIEW),
-            space().width(Fill),
-            Row::with_children(legend).spacing(16).align_y(Center),
-        ]
-        .align_y(Center);
-        let ticks = ["5 min ago", "4 min", "3 min", "2 min", "1 min", "now"]
-            .into_iter()
-            .enumerate()
-            .flat_map(|(at, words)| {
-                let gap = (at > 0).then(|| space().width(Fill).into());
-                gap.into_iter().chain([fact(words, ON_VIEW_SOFT).into()])
-            });
+        let plot = canvas(graph::Waves {
+            traces: &sight.busy,
+            cache: &self.waves,
+        })
+        .width(Fill)
+        .height(if short { WAVES_SHORT } else { WAVES });
+        let plot: Element<'a, Message> = match short {
+            true => plot.into(),
+            false => {
+                let ticks = ["5 min ago", "4 min", "3 min", "2 min", "1 min", "now"]
+                    .into_iter()
+                    .enumerate()
+                    .flat_map(|(at, words)| {
+                        let gap = (at > 0).then(|| space().width(Fill).into());
+                        gap.into_iter().chain([fact(words, ON_VIEW_SOFT).into()])
+                    });
+                column![plot, Row::with_children(ticks)].spacing(look::S8).into()
+            }
+        };
+        let gap = if short { look::S8 } else { look::S12 };
         let waves = column![
-            canvas(graph::Waves {
-                traces: &sight.busy,
-                cache: &self.waves,
-            })
-            .width(Fill)
-            .height(WAVES),
-            Row::with_children(ticks),
+            row![
+                name(if short { "How busy, 5 min" } else { "How busy" }, ON_VIEW),
+                space().width(Fill),
+                Row::with_children(legend).spacing(look::S16).align_y(Center),
+            ]
+            .align_y(Center),
+            plot,
         ]
-        .spacing(4)
+        .spacing(gap)
         .width(Length::FillPortion(62));
         let dials = sight
             .meters
             .iter()
             .zip(look::TRACES.iter().cycle())
-            .map(|(meter, &colour)| dial(meter, colour));
-        let body = row![waves, Row::with_children(dials).width(Length::FillPortion(38))]
-            .spacing(24)
-            .align_y(Center);
-        let face = container(column![head, body].spacing(14))
-            .padding([16.0, 20.0])
+            .map(|(meter, &colour)| dial(meter, colour, short));
+        let memory = column![
+            name("Memory in use", ON_VIEW),
+            Row::with_children(dials).spacing(look::S8)
+        ]
+        .spacing(gap)
+        .width(Length::FillPortion(38));
+        let face = container(row![waves, memory].spacing(look::S32))
+            .padding([look::S16, look::S20])
             .width(Fill)
             .style(look::panel);
         container(face)
@@ -764,7 +791,7 @@ impl App {
         match used.sandboxes {
             0 => agents,
             sandboxes => format!(
-                "{agents}. Sandboxes use {sandboxes} of {max_sandboxes} places, {} of {max_cpus} CPUs, {} of {} GiB memory, {} of {max_disk_gib} GiB disk",
+                "{agents}. Sandboxes use {sandboxes} of {max_sandboxes} places, {} of {max_cpus} CPUs, {} of {} GB memory, {} of {max_disk_gib} GB disk",
                 used.cpus,
                 used.memory_mib >> 10,
                 max_memory_mib >> 10,
@@ -784,7 +811,7 @@ impl App {
             .into()
         });
         let depths = DEPTHS.map(|(isolation, ..)| {
-            let mut depth = Column::new().spacing(GAP).width(Fill);
+            let mut depth = Column::new().spacing(GUTTER).width(Fill);
             let mut any = false;
             for item in self.things().iter().filter(|item| item.isolation == isolation) {
                 any = true;
@@ -797,14 +824,14 @@ impl App {
         });
         let mut page = Column::new();
         if let Some(asking) = self.asking(column_width) {
-            page = page.push(asking).push(space().height(28));
+            page = page.push(asking).push(space().height(SECTION));
         }
         page = page
             .push(Row::with_children(heads).spacing(GUTTER))
-            .push(space().height(14))
+            .push(space().height(look::S16))
             .push(Row::with_children(depths).spacing(GUTTER));
         // Room under the last card for the shadow it throws.
-        scrollable(page.padding(Padding::new(MARGIN).top(8).bottom(28)))
+        scrollable(page.padding(Padding::new(MARGIN).top(SECTION).bottom(SECTION)))
             .direction(look::scrollbar_over())
             .width(Fill)
             .height(Fill)
@@ -817,15 +844,16 @@ impl App {
     fn asking(&self, column_width: f32) -> Option<Element<'_, Message>> {
         let mut questions = self.questions().peekable();
         questions.peek()?;
-        let mut page = column![title("Asks you", Tone::Ink), space().height(4)].spacing(GAP);
+        let mut rows = Column::new().spacing(GUTTER);
         while questions.peek().is_some() {
             let three = questions
                 .by_ref()
                 .take(3)
                 .map(|(item, ask)| self.question_entry(item, ask, column_width));
-            page = page.push(Row::with_children(three).spacing(GUTTER));
+            rows = rows.push(Row::with_children(three).spacing(GUTTER));
         }
-        Some(page.into())
+        // As far from its cards as the headings of the columns are from theirs.
+        Some(column![title("Asks you", Tone::Ink), rows].spacing(look::S16).into())
     }
 
     /// One question above the wall: who asks, what, since when, and where it is answered.
@@ -986,7 +1014,7 @@ impl App {
             press("Close", Press::Plain, Message::Close),
         ]
         .spacing(BETWEEN);
-        let page = column![head, space().height(10), body].padding(VIEW_PAD - VIEW_EDGE);
+        let page = column![head, space().height(look::S12), body].padding(VIEW_PAD - VIEW_EDGE);
         let sheet = container(
             scrollable(page)
                 .direction(look::scrollbar())
@@ -1008,10 +1036,11 @@ impl App {
         let mut page = Column::new();
         if let (Isolation::Vm, Some(screen)) = (item.isolation, &self.screen) {
             let screen = image(screen.clone()).width(Fill).border_radius(look::ROUND_BUTTON);
-            page = page.push(screen).push(space().height(16));
+            page = page.push(screen).push(space().height(look::S20));
         }
+        // Read first, so in the heavier weight, as on the card.
         page = page.push(
-            fact(
+            look::status(
                 format!("{}, {}", what(item), doing.words),
                 if doing.at_work { ON_VIEW } else { ON_VIEW_SOFT },
             )
@@ -1079,7 +1108,7 @@ impl App {
                                 .style(look::field),
                         );
                         page = page
-                            .push(space().height(6))
+                            .push(space().height(look::S8))
                             .push(press("Send", Press::Plain, Message::Say(id)));
                         if item.active {
                             page = page.push(fact("It takes it in at its next step.", ON_VIEW_SOFT));
@@ -1103,9 +1132,9 @@ impl App {
                             };
                             let what = look::short_path(&deed.what);
                             page = page.push(row![
-                                container(fact(ago, ON_VIEW_SOFT)).width(54),
-                                container(fact(deed.tool.clone(), ON_VIEW_SOFT)).width(46),
-                                container(typed(cut(&what, look::fits_typed(room - 100.0)), ON_VIEW)).clip(true)
+                                container(fact(ago, ON_VIEW_SOFT)).width(56),
+                                container(fact(deed.tool.clone(), ON_VIEW_SOFT)).width(48),
+                                container(typed(cut(&what, look::fits_typed(room - 104.0)), ON_VIEW)).clip(true)
                             ]);
                         }
                     }
@@ -1225,7 +1254,7 @@ impl App {
                 page = self.printed(page, "What it printed last", self.seen.get(&log), room);
             }
         }
-        page.spacing(2).into()
+        page.into()
     }
 
     /// What can be done to a thing from its view, as words to click, and how the last of it
@@ -1266,12 +1295,12 @@ impl App {
         }
         if !links.is_empty() {
             page = page
-                .push(space().height(12))
+                .push(space().height(look::S16))
                 .push(Row::with_children(links).spacing(BETWEEN));
         }
         if let Some(Ending::SystemService { unit }) = &item.ending {
             page = page
-                .push(space().height(12))
+                .push(space().height(look::S16))
                 .push(fact(
                     "The system keeps it running; only root can stop it:",
                     ON_VIEW_SOFT,
@@ -1287,7 +1316,7 @@ impl App {
             .filter(|(of, words)| *of == item.id && !words.is_empty())
         {
             page = page
-                .push(space().height(6))
+                .push(space().height(look::S8))
                 .push(fact(words.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph));
         }
         page
@@ -1310,7 +1339,7 @@ impl App {
         };
         Some(
             column![
-                space().height(6),
+                space().height(look::S8),
                 fact(question, ON_VIEW).wrapping(Wrapping::WordOrGlyph),
                 row![
                     press("Yes, end it", Press::Plain, Message::EndNow),
@@ -1318,7 +1347,7 @@ impl App {
                 ]
                 .spacing(BETWEEN),
             ]
-            .spacing(4)
+            .spacing(look::S4)
             .into(),
         )
     }
@@ -1347,7 +1376,7 @@ impl App {
                         page.push(container(wrapped(line, tone)).padding(Padding::ZERO.left(12.0 * f32::from(depth))));
                 }
             }
-            page = page.push(space().height(8));
+            page = page.push(space().height(look::S12));
             return page.push(match pane {
                 Some(pane) => press(
                     "Answer it in Tern",
@@ -1384,13 +1413,15 @@ impl App {
                             form::view(form, answers, room)
                                 .map(move |change| Message::Answering(changes.clone(), change)),
                         )
-                        .push(space().height(12))
+                        .push(space().height(look::S16))
                         .push(answer_or_not(&key));
                 }
             }
             Prompt::Pick { title, options } => {
-                page = page.push(wrapped(title.clone(), ON_VIEW)).push(space().height(6));
-                let mut picks = Column::new().spacing(6);
+                page = page
+                    .push(wrapped(title.clone(), ON_VIEW))
+                    .push(space().height(look::S8));
+                let mut picks = Column::new().spacing(look::S8);
                 for option in options {
                     let pick = Message::Answer {
                         key: key.clone(),
@@ -1398,7 +1429,7 @@ impl App {
                     };
                     picks = picks.push(press(option.as_str(), Press::Plain, pick));
                 }
-                page = page.push(picks).push(space().height(12)).push(press(
+                page = page.push(picks).push(space().height(look::S16)).push(press(
                     "Do not answer",
                     Press::Plain,
                     Message::Decline(key),
@@ -1412,7 +1443,7 @@ impl App {
                 page = page
                     .push(wrapped(title.clone(), ON_VIEW))
                     .push(wrapped(message.clone(), ON_VIEW_SOFT))
-                    .push(space().height(8))
+                    .push(space().height(look::S12))
                     .push(
                         row![
                             press("Yes", Press::Plain, yes_or_no(true)),
@@ -1429,16 +1460,19 @@ impl App {
             } => {
                 if let Some(content) = self.writings.get(&key) {
                     let typing = key.clone();
-                    page = page.push(wrapped(title.clone(), ON_VIEW)).push(space().height(4)).push(
-                        text_editor(content)
-                            .placeholder(placeholder.clone().unwrap_or_default())
-                            .on_action(move |change| Message::Writing(typing.clone(), change))
-                            .height(if *lines { 96 } else { 32 })
-                            .padding(FIELD_PAD)
-                            .size(look::SMALL)
-                            .style(look::area),
-                    );
-                    page = page.push(space().height(12)).push(answer_or_not(&key));
+                    page = page
+                        .push(wrapped(title.clone(), ON_VIEW))
+                        .push(space().height(look::S8))
+                        .push(
+                            text_editor(content)
+                                .placeholder(placeholder.clone().unwrap_or_default())
+                                .on_action(move |change| Message::Writing(typing.clone(), change))
+                                .height(if *lines { 96 } else { 32 })
+                                .padding(FIELD_PAD)
+                                .size(look::SMALL)
+                                .style(look::area),
+                        );
+                    page = page.push(space().height(look::S16)).push(answer_or_not(&key));
                 }
             }
         }
@@ -1465,7 +1499,7 @@ impl App {
                 .style(look::field),
         ];
         if !draft.folders.is_empty() {
-            page = page.push(space().height(6));
+            page = page.push(space().height(look::S8));
             for folder in &draft.folders {
                 page = page.push(
                     button(look::typed_linked(folder.as_str()))
@@ -1484,22 +1518,22 @@ impl App {
                 .size(look::SMALL)
                 .style(look::area),
         );
-        page = page.push(space().height(14)).push(match draft.sending {
+        page = page.push(space().height(look::S16)).push(match draft.sending {
             true => Element::from(fact("Starting…", ON_VIEW_SOFT)),
             false => press("Start", Press::Go, Message::Start),
         });
         if let Some(problem) = &draft.problem {
             page = page
-                .push(space().height(6))
+                .push(space().height(look::S8))
                 .push(fact(problem.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph));
         }
-        page.spacing(2).into()
+        page.into()
     }
 
     /// The view of a sandbox that no longer exists: what was done in it is still known.
     fn gone<'a>(&'a self, name: &'a str, room: f32) -> Element<'a, Message> {
         let page = column![fact("It no longer exists.", ON_VIEW_SOFT)];
-        self.story(page, name, room).spacing(2).into()
+        self.story(page, name, room).into()
     }
 
     /// What was done in one sandbox, newest first, each command whole.
@@ -1512,14 +1546,14 @@ impl App {
         for happening in happenings {
             page = page
                 .push(self.happening(happening, room, false))
-                .push(space().height(8));
+                .push(space().height(look::S12));
         }
         page
     }
 
     /// Everything agents did in sandboxes, newest first. A click opens that sandbox.
     fn log(&self, room: f32) -> Element<'_, Message> {
-        let mut page = Column::new().spacing(2);
+        let mut page = Column::new();
         let mut happenings = self.history.newest_first().take(200).peekable();
         if happenings.peek().is_none() {
             return fact(
@@ -1530,7 +1564,9 @@ impl App {
             .into();
         }
         for happening in happenings {
-            page = page.push(self.happening(happening, room, true)).push(space().height(8));
+            page = page
+                .push(self.happening(happening, room, true))
+                .push(space().height(look::S12));
         }
         page.into()
     }
@@ -1628,20 +1664,25 @@ impl App {
     fn key(&self) -> Element<'_, Message> {
         let entries = Square::KEY.map(|(square, says)| {
             row![square.sample(), fact(says, Tone::Soft)]
-                .spacing(6)
+                .spacing(look::S8)
                 .align_y(Center)
                 .into()
         });
         let switch = Mode::BOTH.map(|(mode, words)| {
             button(look::label(words))
-                .padding([3.0, 10.0])
+                .padding([look::S4, look::S12])
                 .style(look::switch(mode == self.mode))
                 .on_press(Message::Look(mode))
                 .into()
         });
-        let key = Row::with_children(entries).spacing(18).width(Fill);
-        container(row![key, Row::with_children(switch).spacing(2)].align_y(Center))
-            .padding([7.0, MARGIN])
+        let key = Row::with_children(entries).spacing(look::S20).width(Fill);
+        let foot = container(row![key, Row::with_children(switch).spacing(look::S4)].align_y(Center))
+            .padding([look::S8, MARGIN])
+            .style(look::foot);
+        // A hairline above the foot, where the cards scroll away under it.
+        container(foot)
+            .padding(Padding::ZERO.top(1))
+            .style(look::foot_rim)
             .into()
     }
 }
@@ -1649,29 +1690,36 @@ impl App {
 /// The name of a part of a view. Space above it is what sets the part off.
 fn heading<'a>(label: &'a str) -> Element<'a, Message> {
     column![
-        space().height(22),
+        space().height(look::S24),
         look::label(label).color(ON_VIEW_SOFT),
-        space().height(8)
+        space().height(look::S8)
     ]
     .into()
 }
 
-/// How full a memory is: a ring filled in `colour`, the gigabytes in use in its middle, and
-/// its name under it.
-fn dial(meter: &Meter, colour: Color) -> Element<'_, Message> {
+/// How full a memory is: a ring filled in `colour` with the gigabytes in use in its middle,
+/// and under it the memory's name and how much there is (not in a `short` window). Only the
+/// number and its unit stand inside the ring, so that they keep clear of it at any width.
+fn dial(meter: &Meter, colour: Color, short: bool) -> Element<'_, Message> {
+    let size = if short { DIAL_SHORT } else { DIAL };
     let share = meter.used_mib as f32 / meter.total_mib.max(1) as f32;
-    let ring = canvas(graph::Ring { share, colour }).width(DIAL).height(DIAL);
+    let ring = canvas(graph::Ring { share, colour }).width(size).height(size);
     let middle = column![
         name(format!("{:.1}", meter.used_mib as f64 / 1024.0), ON_VIEW),
-        fact(format!("of {}", look::memory(meter.total_mib)), ON_VIEW_SOFT),
+        fact("GB", ON_VIEW_SOFT),
     ]
     .align_x(Center);
     let middle = container(middle)
-        .width(DIAL)
-        .height(DIAL)
+        .width(size)
+        .height(size)
         .align_x(Center)
         .align_y(Center);
-    column![stack![ring, middle], fact(meter.name.as_str(), ON_VIEW_SOFT)]
+    let mut under = column![fact(meter.name.as_str(), ON_VIEW)].align_x(Center);
+    if !short {
+        under = under.push(fact(format!("of {}", look::memory(meter.total_mib)), ON_VIEW_SOFT));
+    }
+    column![stack![ring, middle], under]
+        .spacing(look::S4)
         .align_x(Center)
         .width(Fill)
         .into()
@@ -1681,10 +1729,7 @@ fn dial(meter: &Meter, colour: Color) -> Element<'_, Message> {
 fn card_name<'a>(name_of: &str, of: Square, column_width: f32) -> Element<'a, Message> {
     let room = column_width - 2.0 * PAD - INDENT;
     row![
-        container(of.dash())
-            .width(INDENT)
-            .height(24)
-            .padding(Padding::ZERO.top(10)),
+        container(of.dash()).width(INDENT).height(24).align_y(Center),
         container(name(cut(name_of, look::fits(room, look::BODY)), Tone::Card(of))).clip(true),
     ]
     .into()
@@ -1692,7 +1737,7 @@ fn card_name<'a>(name_of: &str, of: Square, column_width: f32) -> Element<'a, Me
 
 /// The facts of a card, in a hollow pressed into it, so that they stand apart from its name.
 fn hollow<'a>(facts: Column<'a, Message>, of: Square) -> Element<'a, Message> {
-    let floor = container(facts.spacing(1).clip(true))
+    let floor = container(facts.clip(true))
         .padding(look::HOLLOW_PAD)
         .width(Fill)
         .style(look::hollow(of));
@@ -1716,15 +1761,15 @@ fn plates<'a>(numbers: Vec<String>, of: Square) -> Element<'a, Message> {
             .style(look::plate_rim(of))
             .into()
     });
-    container(Row::with_children(plates).spacing(6))
-        .padding(Padding::ZERO.top(4))
+    container(Row::with_children(plates).spacing(look::S8))
+        .padding(Padding::ZERO.top(look::S4))
         .into()
 }
 
 /// A card on the wall. Its face is a button that opens the view of `opens`; its rim stands
 /// one pixel above the face.
 fn card<'a>(lines: Column<'a, Message>, of: Square, opens: String) -> Element<'a, Message> {
-    let face = button(lines.spacing(8))
+    let face = button(lines.spacing(look::S8))
         .padding(PAD)
         .width(Fill)
         .style(look::card(of))
@@ -1739,6 +1784,7 @@ fn card<'a>(lines: Column<'a, Message>, of: Square, opens: String) -> Element<'a
 /// its ground, that pixel is the light along its top.
 fn press<'a>(words: impl iced::widget::text::IntoFragment<'a>, kind: Press, message: Message) -> Element<'a, Message> {
     let face = button(look::label(words))
+        // 6 above and below a 20 pixel line: 32 tall, a step of the scale.
         .padding([6.0, BUTTON_PAD])
         .style(look::press(kind))
         .on_press(message);
@@ -2157,10 +2203,7 @@ mod tests {
                 trace("Card 0", &[90, 6]),
                 trace("Card 1", &[]),
             ],
-            meters: vec![
-                Meter::new("Memory (RAM)", 11_878, 30_983),
-                Meter::new("Card 0 memory", 3_092, 11_264),
-            ],
+            meters: vec![Meter::new("RAM", 11_878, 30_983), Meter::new("Card 0", 3_092, 11_264)],
             ..Sight::default()
         })));
         for words in [
@@ -2169,7 +2212,8 @@ mod tests {
             "Card 1 …",
             "11.6",
             "of 30.3 GB",
-            "Card 0 memory",
+            "RAM",
+            "Card 0",
             "3.0",
         ] {
             assert!(shows(&app, words), "the panel does not show {words:?}");

@@ -18,13 +18,13 @@ use serde_json::{Map, Value};
 use crate::look::{self, ON_VIEW, ON_VIEW_SOFT};
 
 /// Space between the parts of a question: its texts and its fields.
-const GAP: f32 = 16.0;
+const GAP: f32 = look::S16;
 /// Space inside one field: between its label, its answers and what is wrong with it.
-const NEAR: f32 = 6.0;
+const NEAR: f32 = look::S8;
 /// How far the items of a list stand in.
-const INDENT: f32 = 12.0;
+const INDENT: f32 = look::S12;
 /// Space between the cells of a table row.
-const CELL_GAP: f32 = 12.0;
+const CELL_GAP: f32 = look::S12;
 /// The height of a field that takes several lines.
 const AREA_HEIGHT: f32 = 96.0;
 
