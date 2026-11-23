@@ -100,6 +100,9 @@ const FADE: [f32; 8] = [1.0, 0.8, 0.5, 0.3, 0.2, 0.3, 0.5, 0.8];
 const BLINK_MILLIS: u64 = 200;
 /// MiB in a GB, as the window counts memory everywhere.
 const GB: u64 = 1024;
+/// What a snapshot may be called, as the sandbox server takes it, said to a person.
+const SNAPSHOT_NAMES: &str =
+    "Name it with 1 to 40 lowercase letters, digits or hyphens, not starting with a hyphen, like before-update.";
 
 /// The three ways of being kept apart, least first: the heading of each column.
 const DEPTHS: [(Isolation, &str, &str); 3] = [
@@ -216,6 +219,16 @@ pub enum Message {
     ChangeNow,
     /// How a change made from an item's view went, in words.
     Changed(String, Result<String, String>),
+    /// Opens a shell in a running machine, by its item, in Tern.
+    Shell(String),
+    /// What is typed as the name of the next snapshot of the sandbox in the open view.
+    SnapshotName(String),
+    /// Something to do to a snapshot of the sandbox in the open view: a snapshot is taken at
+    /// once; a restore or a delete is asked about first, and `SnapshotNow` does it.
+    Snapshot(change::Snapshot),
+    SnapshotNow,
+    /// How something done to a snapshot went, in words: the item, and what was done.
+    Snapshotted(String, change::Snapshot, Result<String, String>),
     /// Opens the card over the window that shows what holds the memory of a dial; and
     /// closes it again.
     Inspect(Gauge),
@@ -257,6 +270,17 @@ pub struct App {
     /// How the last change to what a thing may use went, under its fields: the item and the
     /// words.
     changed: Option<(String, String)>,
+    /// What is typed as the name of the next snapshot of the sandbox in the open view.
+    snapshot_name: String,
+    /// What waits on a yes before it is done to a snapshot: the item whose view asks, and what.
+    snapshotting: Option<(String, change::Snapshot)>,
+    /// How the last thing done to a snapshot went, under the snapshots: the item and the words.
+    snapshotted: Option<(String, String)>,
+    /// How a snapshot is taken, restored or deleted, and how a shell is opened:
+    /// `change::snapshot` and `change::open_shell`. Tests put their own here, so that nothing
+    /// is done.
+    snapshotter: fn(&str, &change::Snapshot) -> anyhow::Result<String>,
+    shell_opener: fn(&str, &str) -> anyhow::Result<String>,
     /// Light grey or dark.
     mode: Mode,
     /// How many steps the blink of what is in use has taken.
@@ -339,6 +363,11 @@ impl App {
             ending: None,
             outcome: None,
             changed: None,
+            snapshot_name: String::new(),
+            snapshotting: None,
+            snapshotted: None,
+            snapshotter: change::snapshot,
+            shell_opener: change::open_shell,
             mode,
             blink: 0,
             folds: Folds::default(),
@@ -464,6 +493,60 @@ impl App {
                     self.typed_limits.remove(&Limit::Minutes);
                 }
                 self.changed = Some((item, result.unwrap_or_else(|problem| problem)));
+                lookout::look_again();
+                Task::none()
+            }
+            Message::Shell(item) => {
+                let machine = self.find(&item).and_then(|thing| match &thing.detail {
+                    Detail::Incus { project, .. } => Some((project.clone(), thing.name.clone())),
+                    _ => None,
+                });
+                match machine {
+                    Some((project, name)) => {
+                        let opener = self.shell_opener;
+                        Task::perform(
+                            background(move || opener(&project, &name).map_err(|error| format!("{error:#}"))),
+                            move |result| Message::Done(item, result),
+                        )
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::SnapshotName(name) => {
+                self.snapshot_name = name;
+                self.snapshotted = None;
+                Task::none()
+            }
+            // Taking a snapshot loses nothing, so it is not asked about.
+            Message::Snapshot(change::Snapshot::Take(name)) => {
+                let name = name.trim().to_owned();
+                let item = self.open_thing().map(|item| item.id.clone());
+                match (item, heron_core::incus::check_snapshot_name(&name)) {
+                    (Some(item), Ok(())) => self.snapshot_now(item, change::Snapshot::Take(name)),
+                    (Some(item), Err(_)) => {
+                        self.snapshotted = Some((item, SNAPSHOT_NAMES.to_owned()));
+                        Task::none()
+                    }
+                    (None, _) => Task::none(),
+                }
+            }
+            Message::Snapshot(deed) => {
+                self.snapshotting = self.open_thing().map(|item| (item.id.clone(), deed));
+                Task::none()
+            }
+            Message::SnapshotNow => match self.snapshotting.take() {
+                Some((item, deed)) => self.snapshot_now(item, deed),
+                None => Task::none(),
+            },
+            Message::Snapshotted(item, deed, result) => {
+                // Once it is taken, the name typed in goes: the next snapshot needs another.
+                if result.is_ok()
+                    && matches!(deed, change::Snapshot::Take(_))
+                    && self.open_thing().is_some_and(|open| open.id == item)
+                {
+                    self.snapshot_name.clear();
+                }
+                self.snapshotted = Some((item, result.unwrap_or_else(|problem| problem)));
                 lookout::look_again();
                 Task::none()
             }
@@ -620,6 +703,7 @@ impl App {
             Message::KeepIt => {
                 self.ending = None;
                 self.changing = None;
+                self.snapshotting = None;
                 Task::none()
             }
             Message::Done(item, result) => {
@@ -757,9 +841,28 @@ impl App {
         )
     }
 
+    /// Does `deed` to a snapshot of the sandbox `item`, and says meanwhile that it is being done:
+    /// a restore of a Windows sandbox takes about 20 seconds.
+    fn snapshot_now(&mut self, item: String, deed: change::Snapshot) -> Task<Message> {
+        let Some(Ending::Sandbox { name }) = self.find(&item).and_then(|thing| thing.ending.clone()) else {
+            return Task::none();
+        };
+        let doing = match &deed {
+            change::Snapshot::Take(_) => "Taking the snapshot…",
+            change::Snapshot::Restore(_) => "Restoring…",
+            change::Snapshot::Delete(_) => "Deleting the snapshot…",
+        };
+        self.snapshotted = Some((item.clone(), doing.to_owned()));
+        let (done, snapshotter) = (deed.clone(), self.snapshotter);
+        Task::perform(
+            background(move || snapshotter(&name, &deed).map_err(|error| format!("{error:#}"))),
+            move |result| Message::Snapshotted(item, done, result),
+        )
+    }
+
     /// Forgets what belonged to the open view: what its sources said, a question it asked, how
-    /// the last thing done from it went, what was typed into its limits, and the thing itself
-    /// once it is gone.
+    /// the last thing done from it went, what was typed into its limits and as a snapshot's
+    /// name, and the thing itself once it is gone.
     fn leave_view(&mut self) {
         self.seen.clear();
         self.screen = None;
@@ -768,6 +871,9 @@ impl App {
         self.outcome = None;
         self.changed = None;
         self.typed_limits.clear();
+        self.snapshot_name.clear();
+        self.snapshotting = None;
+        self.snapshotted = None;
         self.vanished = None;
     }
 
@@ -1704,6 +1810,7 @@ impl App {
             Detail::Incus { project, .. } => {
                 page = self.limits_part(page, item);
                 page = self.actions(page, item);
+                page = self.snapshots_part(page, item, room);
                 page = self.story(page, &item.name, room);
                 let console = Want::Console {
                     project: project.clone(),
@@ -1786,7 +1893,8 @@ impl App {
                     Some(template) => ("Made from", plain(template.clone())),
                     None => ("Incus project", plain(project.clone())),
                 });
-                if !snapshots.is_empty() {
+                // A sandbox of Heron's shows them in a part of their own, with when each was taken.
+                if !snapshots.is_empty() && !matches!(item.ending, Some(Ending::Sandbox { .. })) {
                     facts.push(("Snapshots", plain(snapshots.join(", "))));
                 }
             }
@@ -1882,6 +1990,11 @@ impl App {
                 Message::Stop(worker.id.clone()),
             ));
         }
+        if let Detail::Incus { .. } = item.detail
+            && item.running
+        {
+            links.push(press("Open a shell", Press::Plain, Message::Shell(item.id.clone())));
+        }
         match &item.ending {
             Some(Ending::SystemService { .. }) | None => {}
             Some(ending) => links.push(press(
@@ -1939,14 +2052,10 @@ impl App {
                     1 => ", and its snapshot".to_owned(),
                     count => format!(", and its {count} snapshots"),
                 };
-                let user = item
-                    .owner
-                    .as_deref()
-                    .and_then(|owner| self.find(owner))
-                    .filter(|agent| agent.running)
-                    .map(|_| format!(" It was made by {}, which may still be using it.", item.started_by))
-                    .unwrap_or_default();
-                format!("Delete this sandbox? Everything in it is lost{lost}.{user}")
+                format!(
+                    "Delete this sandbox? Everything in it is lost{lost}.{}",
+                    self.may_be_in_use(item)
+                )
             }
             (Ending::Container { id, compose, .. }, _) => {
                 // Stopped the usual way, one made with --rm would take its unnamed volumes with
@@ -1985,6 +2094,162 @@ impl App {
                 fact(question, ON_VIEW).wrapping(Wrapping::WordOrGlyph),
                 row![
                     press(yes, Press::Plain, Message::EndNow),
+                    press("No", Press::Plain, Message::KeepIt)
+                ]
+                .spacing(BETWEEN),
+            ]
+            .spacing(look::S4)
+            .into(),
+        )
+    }
+
+    /// " It was made by …, which may still be using it.", while the agent that made `item` runs.
+    fn may_be_in_use(&self, item: &Item) -> String {
+        item.owner
+            .as_deref()
+            .and_then(|owner| self.find(owner))
+            .filter(|agent| agent.running)
+            .map(|_| format!(" It was made by {}, which may still be using it.", item.started_by))
+            .unwrap_or_default()
+    }
+
+    /// A sandbox's snapshots, newest first, each with when it was taken and buttons to restore
+    /// or delete it; under them a field for a new one's name and the button that takes it; the
+    /// yes or no before a snapshot is restored or deleted, and how the last of it went. Only
+    /// Heron's sandboxes: those are the window's to change. `room`: how wide the view's words are.
+    fn snapshots_part<'a>(&'a self, mut page: Column<'a, Message>, item: &'a Item, room: f32) -> Column<'a, Message> {
+        let Some(Ending::Sandbox { name }) = &item.ending else {
+            return page;
+        };
+        page = page.push(heading("Snapshots"));
+        let mut kept = Column::new().spacing(look::S8);
+        match self.seen.get(&Want::Snapshots { name: name.clone() }) {
+            Some(Seen::Snapshots(snapshots)) if !snapshots.is_empty() => {
+                for snapshot in snapshots {
+                    kept = kept.push(self.snapshot_row(snapshot, room));
+                }
+            }
+            Some(Seen::Snapshots(_)) => {
+                kept = kept.push(
+                    fact(
+                        "None yet. A snapshot keeps the sandbox as it is now, so that it can go back to it.",
+                        ON_VIEW_SOFT,
+                    )
+                    .wrapping(Wrapping::WordOrGlyph),
+                );
+            }
+            Some(Seen::Nothing(why)) => {
+                kept = kept.push(fact(why.as_str(), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
+            }
+            _ => {}
+        }
+        let take = Message::Snapshot(change::Snapshot::Take(self.snapshot_name.clone()));
+        let field = text_input("Its name, like before-update", &self.snapshot_name)
+            .on_input(Message::SnapshotName)
+            .on_submit(take.clone())
+            .padding(FIELD_PAD)
+            .size(look::SMALL)
+            .style(look::field);
+        page = page.push(kept).push(space().height(look::S12)).push(
+            row![field, press("Take a snapshot", Press::Plain, take)]
+                .spacing(BETWEEN)
+                .align_y(Center),
+        );
+        if let Some(asking) = self.asks_about_snapshot(item) {
+            page = page.push(asking);
+        }
+        if let Some(words) = said(&self.snapshotted, &item.id) {
+            page = page
+                .push(space().height(look::S8))
+                .push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
+        }
+        page
+    }
+
+    /// One snapshot in a hollow of its own: its name, when it was taken, and what can be done
+    /// with it.
+    fn snapshot_row<'a>(&self, snapshot: &'a heron_core::incus::Snapshot, room: f32) -> Element<'a, Message> {
+        // Room for the two buttons beside the name: their words, their padding, the gaps.
+        let words_room = room - 2.0 * look::HOLLOW_PAD[1] - 192.0;
+        let named = name(cut(&snapshot.name, look::fits(words_room, look::BODY)), ON_VIEW);
+        let deeds = row![
+            press(
+                "Restore",
+                Press::Plain,
+                Message::Snapshot(change::Snapshot::Restore(snapshot.name.clone()))
+            ),
+            press(
+                "Delete",
+                Press::Plain,
+                Message::Snapshot(change::Snapshot::Delete(snapshot.name.clone()))
+            ),
+        ]
+        .spacing(BETWEEN);
+        look::sunk(
+            row![
+                column![
+                    container(named).clip(true),
+                    fact(format!("taken {}", self.taken(snapshot)), ON_VIEW_SOFT)
+                ]
+                .width(Fill),
+                deeds
+            ]
+            .spacing(look::S12)
+            .align_y(Center),
+            Square::Open,
+        )
+    }
+
+    /// When `snapshot` was taken, in words: "12 min ago".
+    fn taken(&self, snapshot: &heron_core::incus::Snapshot) -> String {
+        match snapshot.taken() {
+            Some(at) => ago(self.now_secs().saturating_sub(at)),
+            None => "at a time Incus does not say".to_owned(),
+        }
+    }
+
+    /// The yes or no before a snapshot of `item` is restored or deleted, when it waits on one.
+    fn asks_about_snapshot<'a>(&'a self, item: &Item) -> Option<Element<'a, Message>> {
+        let (of, deed) = self.snapshotting.as_ref()?;
+        let Some(Ending::Sandbox { name: sandbox }) = &item.ending else {
+            return None;
+        };
+        if *of != item.id {
+            return None;
+        }
+        // When it was taken, once the view has read it: "12 min ago".
+        let taken = |name: &str| match self.seen.get(&Want::Snapshots { name: sandbox.clone() }) {
+            Some(Seen::Snapshots(snapshots)) => snapshots
+                .iter()
+                .find(|snapshot| snapshot.name == name)
+                .map(|snapshot| self.taken(snapshot)),
+            _ => None,
+        };
+        let user = self.may_be_in_use(item);
+        let (question, yes) = match deed {
+            change::Snapshot::Restore(name) => (
+                format!(
+                    "Restore {name}? Everything done in it since it was taken{} is lost, and what runs in it is \
+                     stopped. What it may use goes back to what it was then; its time limit stays as it is.{user}",
+                    taken(name).map(|ago| format!(", {ago},")).unwrap_or_default()
+                ),
+                "Yes, restore it",
+            ),
+            change::Snapshot::Delete(name) => (
+                format!(
+                    "Delete the snapshot {name}{}? The sandbox can no longer go back to it.{user}",
+                    taken(name).map(|ago| format!(", taken {ago}")).unwrap_or_default()
+                ),
+                "Yes, delete it",
+            ),
+            change::Snapshot::Take(_) => return None,
+        };
+        Some(
+            column![
+                space().height(look::S8),
+                fact(question, ON_VIEW).wrapping(Wrapping::WordOrGlyph),
+                row![
+                    press(yes, Press::Plain, Message::SnapshotNow),
                     press("No", Press::Plain, Message::KeepIt)
                 ]
                 .spacing(BETWEEN),
@@ -2391,12 +2656,7 @@ impl App {
             Happening::Action(action) => (action.at, action.env_id.as_deref()),
             Happening::Reaped { at, env_id } => (*at, Some(env_id.as_str())),
         };
-        let ago = look::span(self.now.duration_since(at).unwrap_or_default().as_secs());
-        let mut when = if ago.starts_with("under") {
-            "just now".to_owned()
-        } else {
-            format!("{ago} ago")
-        };
+        let mut when = ago(self.now.duration_since(at).unwrap_or_default().as_secs());
         if let (true, Some(sandbox)) = (in_log, sandbox) {
             when = format!("{when}, in {}", place(sandbox));
         }
@@ -2564,6 +2824,14 @@ fn said<'a>(outcome: &'a Option<(String, String)>, id: &str) -> Option<&'a str> 
         .as_ref()
         .filter(|(of, words)| of == id && !words.is_empty())
         .map(|(_, words)| words.as_str())
+}
+
+/// How long ago something was, `seconds` ago, in words: "12 min ago", "just now".
+fn ago(seconds: u64) -> String {
+    match look::span(seconds) {
+        span if span.starts_with("under") => "just now".to_owned(),
+        span => format!("{span} ago"),
+    }
 }
 
 /// The first line of a card: the dash of what the thing is doing, its name, and the control
@@ -4041,5 +4309,151 @@ mod tests {
             keys.extend(app.forms.keys().cloned());
         }
         assert!(keys[0] != keys[1] && keys[1] == keys[2]);
+    }
+
+    /// "Open a shell" is offered in the view of a running machine of any project, and how it
+    /// went shows under the buttons. The shell is opened by the machine's project and name.
+    #[test]
+    fn a_running_machine_opens_a_shell_from_its_view() {
+        static OPENED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+        fn opened(project: &str, name: &str) -> anyhow::Result<String> {
+            OPENED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((project.to_owned(), name.to_owned()));
+            match project {
+                "lab" => anyhow::bail!("Tern could not open a tab: there is no session"),
+                _ => Ok("Opened a shell in a new Tern tab.".to_owned()),
+            }
+        }
+        let mut app = viewing(sandbox("debian-13-abc123"));
+        app.shell_opener = opened;
+        let open = clicks(&app, "Open a shell");
+        assert!(matches!(&open[..], [Message::Shell(item)] if item == "incus:ai-sandbox/debian-13-abc123"));
+        let opening = app.update(Message::Shell("incus:ai-sandbox/debian-13-abc123".to_owned()));
+        feed(&mut app, outputs(opening));
+        assert!(shows(&app, "Opened a shell in a new Tern tab."));
+
+        // A machine of another project has a shell too, but no snapshots: the window changes
+        // nothing outside Heron's own project.
+        let mut own = sandbox("box");
+        own.id = "incus:lab/box".to_owned();
+        own.ending = None;
+        if let Detail::Incus { project, template, .. } = &mut own.detail {
+            *project = "lab".to_owned();
+            *template = None;
+        }
+        let mut app = viewing(own.clone());
+        app.shell_opener = opened;
+        assert!(!shows(&app, "Take a snapshot"));
+        let open = clicks(&app, "Open a shell");
+        assert!(matches!(&open[..], [Message::Shell(item)] if item == "incus:lab/box"));
+        let opening = app.update(Message::Shell("incus:lab/box".to_owned()));
+        feed(&mut app, outputs(opening));
+        assert!(shows(&app, "Tern could not open a tab: there is no session"));
+        let opened = OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        assert_eq!(
+            opened,
+            [
+                ("ai-sandbox".to_owned(), "debian-13-abc123".to_owned()),
+                ("lab".to_owned(), "box".to_owned())
+            ]
+        );
+
+        // A machine that does not run has no shell to open.
+        own.running = false;
+        assert!(!shows(&viewing(own), "Open a shell"));
+    }
+
+    /// A sandbox's view lists its snapshots, newest first, with when each was taken. One is
+    /// taken by the name typed, checked as the sandbox server checks it; restoring or deleting
+    /// one asks first, and "No" does nothing.
+    #[test]
+    fn a_snapshot_is_taken_by_its_name_and_restoring_or_deleting_one_asks_first() {
+        static DONE: std::sync::Mutex<Vec<(String, change::Snapshot)>> = std::sync::Mutex::new(Vec::new());
+        fn done(sandbox: &str, deed: &change::Snapshot) -> anyhow::Result<String> {
+            DONE.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((sandbox.to_owned(), deed.clone()));
+            Ok(match deed {
+                change::Snapshot::Take(name) => format!("Took the snapshot {name}."),
+                change::Snapshot::Restore(name) => format!("Restored {name}."),
+                change::Snapshot::Delete(name) => format!("Deleted the snapshot {name}."),
+            })
+        }
+        let mut app = viewing(sandbox("debian-13-abc123"));
+        app.snapshotter = done;
+        let read = Seen::Snapshots(vec![heron_core::incus::Snapshot {
+            name: "before-build".to_owned(),
+            created_at: "2026-11-23T21:45:17Z".to_owned(),
+        }]);
+        let want = Want::Snapshots {
+            name: "debian-13-abc123".to_owned(),
+        };
+        let _ = app.update(Message::View((want, read)));
+        // The view is looked at twelve minutes after the snapshot was taken.
+        let later = |app: &mut App| app.now = UNIX_EPOCH + Duration::from_secs(1_795_470_317 + 12 * 60);
+        later(&mut app);
+        assert!(shows(&app, "before-build") && shows(&app, "taken 12 min ago"));
+
+        // A name the server would refuse is said to be wrong at once, and nothing is done.
+        feed(&mut app, vec![Message::SnapshotName("Before Build".to_owned())]);
+        let take = clicks(&app, "Take a snapshot");
+        assert!(matches!(&take[..], [Message::Snapshot(change::Snapshot::Take(name))] if name == "Before Build"));
+        feed(&mut app, take);
+        assert!(shows(&app, SNAPSHOT_NAMES));
+
+        feed(&mut app, vec![Message::SnapshotName(" after-tests ".to_owned())]);
+        let taking = app.update(Message::Snapshot(change::Snapshot::Take(" after-tests ".to_owned())));
+        assert!(shows(&app, "Taking the snapshot…"));
+        feed(&mut app, outputs(taking));
+        assert!(shows(&app, "Took the snapshot after-tests."));
+        assert!(
+            app.snapshot_name.is_empty(),
+            "the name of the snapshot taken stays in its field"
+        );
+
+        later(&mut app);
+        let restore = clicks(&app, "Restore");
+        assert!(matches!(&restore[..], [Message::Snapshot(change::Snapshot::Restore(name))] if name == "before-build"));
+        feed(&mut app, restore);
+        later(&mut app);
+        assert!(shows(
+            &app,
+            "Restore before-build? Everything done in it since it was taken, 12 min ago, is lost, and what runs \
+             in it is stopped. What it may use goes back to what it was then; its time limit stays as it is."
+        ));
+        says_no(&mut app);
+        assert!(app.snapshotting.is_none());
+
+        later(&mut app);
+        let delete = clicks(&app, "Delete");
+        assert!(matches!(&delete[..], [Message::Snapshot(change::Snapshot::Delete(name))] if name == "before-build"));
+        feed(&mut app, delete);
+        later(&mut app);
+        assert!(shows(
+            &app,
+            "Delete the snapshot before-build, taken 12 min ago? The sandbox can no longer go back to it."
+        ));
+        let yes = clicks(&app, "Yes, delete it");
+        assert!(matches!(&yes[..], [Message::SnapshotNow]));
+        let deleting = app.update(Message::SnapshotNow);
+        assert!(shows(&app, "Deleting the snapshot…"));
+        feed(&mut app, outputs(deleting));
+        assert!(shows(&app, "Deleted the snapshot before-build."));
+        let done = DONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        assert_eq!(
+            done,
+            [
+                (
+                    "debian-13-abc123".to_owned(),
+                    change::Snapshot::Take("after-tests".to_owned())
+                ),
+                (
+                    "debian-13-abc123".to_owned(),
+                    change::Snapshot::Delete("before-build".to_owned())
+                ),
+            ]
+        );
     }
 }

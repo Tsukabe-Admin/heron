@@ -1,8 +1,9 @@
 //! Thin wrapper around the `incus` command line client.
 //!
 //! Everything that makes or changes something is confined to one Incus project, so this
-//! program can never touch instances outside it. Only `list_everything` looks further, to
-//! read. Arguments are always passed as a list, never through a shell.
+//! program can never touch instances outside it. Only `list_everything` and `guest_os` look
+//! further, to read, and `shell_line` opens a shell for a person in any machine. Arguments are
+//! always passed as a list, never through a shell.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -67,6 +68,15 @@ const PROFILES: [(&str, &str); 3] = [
 const SHORT: Duration = Duration::from_secs(60);
 /// The first launch of a template downloads its image.
 const LAUNCH: Duration = Duration::from_secs(600);
+/// How long past a command's own time limit the client keeps waiting for the sandbox to kill it.
+pub const EXEC_GRACE: Duration = Duration::from_secs(15);
+/// How long a sandbox has to write out what it holds before a snapshot is taken.
+const FLUSH_SECS: u32 = 60;
+/// What a Windows guest runs first in a shell opened for a person: the Incus agent, which
+/// starts it, is kept on one processor (`windows/agent-on-one-cpu.ps1` says why) and a
+/// program inherits that, so the shell takes every processor back, as `run.ps1` does for an
+/// agent's commands; and it starts at the top of drive C:, not in the system's own folder.
+const WINDOWS_SHELL_START: &str = r"[Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity = [IntPtr]((1L -shl [Environment]::ProcessorCount) - 1); Set-Location C:\";
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -556,6 +566,52 @@ pub fn delete_line(id: &str) -> Vec<String> {
     scoped(["delete", "--force", id].map(String::from))
 }
 
+/// The whole `incus` command line that deletes the snapshot `name` of the sandbox `id`.
+pub fn snapshot_delete_line(id: &str, name: &str) -> Vec<String> {
+    scoped(["snapshot", "delete", id, name].map(String::from))
+}
+
+/// Whether `os`, what an image says it runs (`image.os`), is Windows: "Windows 11".
+fn is_windows(os: &str) -> bool {
+    os.to_lowercase().contains("windows")
+}
+
+/// The whole `incus` command line that opens a shell for a person in the machine `name` of
+/// `project`, which runs `os` (what its image says, `image.os`). Windows gets PowerShell, the
+/// shell an agent's commands run in there, as the SYSTEM account and with every processor;
+/// any other a login shell. The shell takes a terminal, which `incus exec` hands it when it is
+/// run in one.
+pub fn shell_line(project: &str, name: &str, os: &str) -> Vec<String> {
+    let shell: &[&str] = match is_windows(os) {
+        true => &[
+            "powershell.exe",
+            "-NoLogo",
+            "-NoExit",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            WINDOWS_SHELL_START,
+        ],
+        false => &["bash", "-l"],
+    };
+    ["exec", name, "--project", project, "--"]
+        .iter()
+        .chain(shell)
+        .map(|word| (*word).to_owned())
+        .collect()
+}
+
+/// What the machine `name` of `project` runs, as its image says (`image.os`): "Debian",
+/// "Windows 11"; empty when the image does not say. Read only, in any project.
+pub async fn guest_os(project: &str, name: &str) -> Result<String> {
+    let get = ["config", "get", name, "image.os"];
+    let out = run_in(&["--project", project], &get, None, SHORT, ADMIN).await?;
+    if out.code != Some(0) || out.deadline_hit {
+        return Err(failure(out, "could not read what the machine runs"));
+    }
+    Ok(out.stdout.into_text().trim().to_owned())
+}
+
 fn scoped(args: impl IntoIterator<Item = String>) -> Vec<String> {
     ["--project", PROJECT]
         .map(String::from)
@@ -685,6 +741,20 @@ fn check_env_id(id: &str) -> Result<()> {
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
     ensure!(valid, "{id:?} is not a valid env_id");
+    Ok(())
+}
+
+/// What a snapshot may be called, whoever names it: it is a command line argument too.
+pub fn check_snapshot_name(name: &str) -> Result<()> {
+    let valid = (1..=40).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    ensure!(
+        valid,
+        "snapshot name must be 1 to 40 lowercase letters, digits or hyphens, and not start with a hyphen"
+    );
     Ok(())
 }
 
@@ -839,8 +909,37 @@ pub async fn file_push(id: &str, path: &str, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub async fn snapshot_create(id: &str, name: &str) -> Result<()> {
+/// One snapshot of a sandbox, as Incus describes it.
+#[derive(Deserialize, serde::Serialize, Clone, PartialEq, Debug)]
+pub struct Snapshot {
+    pub name: String,
+    /// When it was taken, as Incus writes it: RFC 3339, in UTC.
+    pub created_at: String,
+}
+
+impl Snapshot {
+    /// When it was taken, in seconds since 1970.
+    pub fn taken(&self) -> Option<u64> {
+        let at = humantime::parse_rfc3339(&self.created_at).ok()?;
+        Some(at.duration_since(UNIX_EPOCH).ok()?.as_secs())
+    }
+}
+
+/// Takes the snapshot `name` of `sandbox`, made from `template`. A running one first writes
+/// out what it has not yet (the template's `before_snapshot`): a virtual machine's snapshot
+/// copies its disk as it is at that moment.
+pub async fn snapshot_save(sandbox: &Instance, template: &Template, name: &str) -> Result<()> {
+    check_snapshot_name(name)?;
+    let id = &sandbox.name;
     check_env_id(id)?;
+    if let Some(flush) = template.before_snapshot.as_ref().filter(|_| sandbox.is_running()) {
+        let line = template.command_line(flush.clone(), FLUSH_SECS);
+        let out = exec(id, &line, None, Duration::from_secs(FLUSH_SECS.into()) + EXEC_GRACE).await?;
+        ensure!(
+            out.code == Some(0),
+            "could not get the sandbox ready for a snapshot: `{flush}` failed in it"
+        );
+    }
     admin(
         &["snapshot", "create", id, name],
         None,
@@ -856,6 +955,7 @@ pub async fn snapshot_create(id: &str, name: &str) -> Result<()> {
 /// give it more or less of it.
 pub async fn snapshot_restore(id: &str, name: &str) -> Result<()> {
     check_env_id(id)?;
+    check_snapshot_name(name)?;
     let before = instance(id).await?;
     let run = async |line: &[String], what: &str| admin_line(line, what).await;
     restore_with(id, name, &before, run).await
@@ -883,6 +983,13 @@ async fn restore_with(
 pub async fn delete(id: &str) -> Result<()> {
     check_env_id(id)?;
     admin_line(&delete_line(id), "could not delete the sandbox").await
+}
+
+/// Deletes the snapshot `name` of the sandbox `id`.
+pub async fn snapshot_delete(id: &str, name: &str) -> Result<()> {
+    check_env_id(id)?;
+    check_snapshot_name(name)?;
+    admin_line(&snapshot_delete_line(id, name), "could not delete the snapshot").await
 }
 
 #[cfg(test)]
@@ -1060,5 +1167,70 @@ mod tests {
                 .unwrap_err()
                 .starts_with("restored, but could not put its time limit back")
         );
+    }
+
+    #[test]
+    fn a_snapshot_name_is_what_an_agent_may_type_and_never_an_option() {
+        for good in ["before-build", "0", "snap1", &"x".repeat(40)] {
+            assert!(check_snapshot_name(good).is_ok(), "{good:?} was refused");
+        }
+        for bad in ["", "-x", "--force", "Before", "before build", "a/b", &"x".repeat(41)] {
+            let refused = check_snapshot_name(bad).expect_err(bad).to_string();
+            assert_eq!(
+                refused,
+                "snapshot name must be 1 to 40 lowercase letters, digits or hyphens, and not start with a hyphen"
+            );
+        }
+        assert_eq!(
+            snapshot_delete_line("debian-13-ab12cd", "before-build").join(" "),
+            "--project ai-sandbox snapshot delete debian-13-ab12cd before-build"
+        );
+    }
+
+    #[test]
+    fn a_shell_is_powershell_with_every_processor_in_windows_and_a_login_shell_elsewhere() {
+        assert_eq!(
+            shell_line("ai-sandbox", "debian-13-ab12cd", "Debian").join(" "),
+            "exec debian-13-ab12cd --project ai-sandbox -- bash -l"
+        );
+        // A machine whose image does not say what it runs is taken for Linux, as every container is.
+        assert_eq!(
+            shell_line("lab", "box", "").join(" "),
+            "exec box --project lab -- bash -l"
+        );
+        assert_eq!(
+            shell_line("ai-sandbox", "windows-11-ab12cd", "Windows 11"),
+            [
+                "exec",
+                "windows-11-ab12cd",
+                "--project",
+                "ai-sandbox",
+                "--",
+                "powershell.exe",
+                "-NoLogo",
+                "-NoExit",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                WINDOWS_SHELL_START
+            ]
+        );
+        assert!(WINDOWS_SHELL_START.contains("ProcessorAffinity"));
+    }
+
+    #[test]
+    fn a_snapshot_is_dated_from_what_incus_says() {
+        let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
+            "name": "before-build",
+            "created_at": "2026-11-23T21:45:17.668115171Z",
+            "stateful": false
+        }))
+        .unwrap();
+        assert_eq!(snapshot.taken(), Some(1_795_470_317));
+        let odd = Snapshot {
+            created_at: "yesterday".to_owned(),
+            ..snapshot
+        };
+        assert_eq!(odd.taken(), None);
     }
 }

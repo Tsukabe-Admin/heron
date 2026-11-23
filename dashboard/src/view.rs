@@ -1,5 +1,5 @@
 //! What the view of one item shows beyond the item itself: a virtual machine's screen, a
-//! container's console or log, the graphics cards, an agent's latest deeds.
+//! container's console or log, a sandbox's snapshots, the graphics cards, an agent's latest deeds.
 //!
 //! Each is read only while its view is open: the thread that reads it starts when the view
 //! opens and ends when it closes.
@@ -15,11 +15,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use heron_core::incus;
 use iced::futures::channel::mpsc;
 
 use crate::{
     change,
-    model::{Detail, Gauge, Holder, Isolation, Item},
+    model::{Detail, Ending, Gauge, Holder, Isolation, Item},
     sources::{gpu, holders, omp},
 };
 
@@ -53,6 +54,11 @@ pub enum Want {
         id: String,
     },
     Cards,
+    /// The snapshots of a sandbox of Heron's own project, by its name: each with when it was
+    /// taken.
+    Snapshots {
+        name: String,
+    },
     /// What an agent's session says: what it did last, its model, what it said last.
     Session {
         session_file: String,
@@ -69,6 +75,8 @@ pub enum Seen {
     Screen(Vec<u8>),
     Lines(Vec<String>),
     Cards(Vec<gpu::Card>),
+    /// A sandbox's snapshots, newest first.
+    Snapshots(Vec<incus::Snapshot>),
     /// What an agent did last, oldest first, and its model and last words.
     Session {
         deeds: Vec<omp::Deed>,
@@ -89,20 +97,25 @@ impl Want {
     /// What the view of `item` watches.
     pub fn of(item: &Item) -> Vec<Self> {
         match &item.detail {
-            Detail::Incus { project, .. } if item.running => {
+            Detail::Incus { project, .. } => {
                 let (project, name) = (project.clone(), item.name.clone());
-                match item.isolation {
-                    Isolation::Vm => vec![
+                let mut wants = match (item.running, item.isolation) {
+                    (false, _) => Vec::new(),
+                    (true, Isolation::Vm) => vec![
                         Self::Screen {
                             project: project.clone(),
                             name: name.clone(),
                         },
                         Self::Console { project, name },
                     ],
-                    _ => vec![Self::Console { project, name }],
+                    (true, _) => vec![Self::Console { project, name }],
+                };
+                // Only the sandboxes of Heron's own project are the window's to change.
+                if let Some(Ending::Sandbox { name }) = &item.ending {
+                    wants.push(Self::Snapshots { name: name.clone() });
                 }
+                wants
             }
-            Detail::Incus { .. } => Vec::new(),
             Detail::Docker { container_id, .. } => vec![
                 Self::DockerLog {
                     name: item.name.clone(),
@@ -125,7 +138,9 @@ impl Want {
     fn period(&self) -> Duration {
         match self {
             Self::Screen { .. } | Self::Session { .. } => Duration::from_secs(1),
-            Self::Console { .. } | Self::DockerLog { .. } | Self::Cards | Self::Holders(_) => Duration::from_secs(2),
+            Self::Console { .. } | Self::DockerLog { .. } | Self::Cards | Self::Holders(_) | Self::Snapshots { .. } => {
+                Duration::from_secs(2)
+            }
             // It changes only when it is changed, from here or by hand.
             Self::DockerLimits { .. } => Duration::from_secs(5),
         }
@@ -144,6 +159,12 @@ impl Want {
             }
             Self::DockerLimits { id } => change::docker_limits(id).map(Seen::Limits),
             Self::Cards => gpu::cards().map(Seen::Cards),
+            Self::Snapshots { name } => incus_get(&format!(
+                "/1.0/instances/{name}/snapshots?recursion=1&project={}",
+                incus::PROJECT
+            ))
+            .and_then(|answer| snapshots(&answer))
+            .map(Seen::Snapshots),
             Self::Session { session_file } => Ok(Seen::Session {
                 deeds: omp::latest(session_file, DEEDS),
                 words: omp::last_words(session_file),
@@ -216,6 +237,19 @@ fn incus_get(path: &str) -> Result<Vec<u8>> {
         head.lines().next().unwrap_or("")
     );
     Ok(answer.split_off(end + 4))
+}
+
+/// The snapshots in what Incus answers when asked for an instance's snapshots in full, newest
+/// first.
+fn snapshots(answer: &[u8]) -> Result<Vec<incus::Snapshot>> {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        metadata: Vec<incus::Snapshot>,
+    }
+    let answer: Answer = serde_json::from_slice(answer).context("Incus's answer is not its list of snapshots")?;
+    let mut snapshots = answer.metadata;
+    snapshots.sort_by_key(|snapshot| std::cmp::Reverse(snapshot.taken()));
+    Ok(snapshots)
 }
 
 /// The last lines a command prints, on either of its outputs, as plain text.
@@ -310,8 +344,35 @@ mod tests {
             name: "win".to_owned(),
         };
         assert_eq!(Want::of(&item(Isolation::Vm, true, incus())), [screen, console.clone()]);
-        assert_eq!(Want::of(&item(Isolation::Container, true, incus())), [console]);
+        assert_eq!(
+            Want::of(&item(Isolation::Container, true, incus())),
+            std::slice::from_ref(&console)
+        );
         // A machine that is off has no screen and no console to show.
         assert!(Want::of(&item(Isolation::Vm, false, incus())).is_empty());
+        // A sandbox of Heron's has its snapshots, also while it is off.
+        let sandbox = |running| Item {
+            ending: Some(Ending::Sandbox { name: "win".to_owned() }),
+            ..item(Isolation::Container, running, incus())
+        };
+        let snapshots = Want::Snapshots { name: "win".to_owned() };
+        assert_eq!(Want::of(&sandbox(true)), [console, snapshots.clone()]);
+        assert_eq!(Want::of(&sandbox(false)), [snapshots]);
+    }
+
+    #[test]
+    fn snapshots_are_read_from_incus_newest_first() {
+        let answer = br#"{"type": "sync", "status": "Success", "metadata": [
+            {"name": "first", "created_at": "2026-11-23T21:45:17.668115171Z", "stateful": false, "size": -1},
+            {"name": "second", "created_at": "2026-11-23T22:01:02Z", "stateful": false, "size": -1}
+        ]}"#;
+        let names: Vec<String> = snapshots(answer)
+            .unwrap()
+            .into_iter()
+            .map(|snapshot| snapshot.name)
+            .collect();
+        assert_eq!(names, ["second", "first"]);
+        assert!(snapshots(br#"{"type": "sync", "metadata": []}"#).unwrap().is_empty());
+        assert!(snapshots(b"not json").is_err());
     }
 }

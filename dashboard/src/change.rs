@@ -1,14 +1,22 @@
-//! Changing what a sandbox or a Docker container may use, and deleting one, from the window.
-//! The window asks first; this only does it, and writes each into the action log, so that
-//! "What agents did in sandboxes" also says what was done from the window.
+//! Changing what a sandbox or a Docker container may use, and deleting one, from the window;
+//! taking, restoring and deleting a sandbox's snapshots; opening a shell in a machine. The
+//! window asks first where something is lost; this only does it, and writes each into the
+//! action log, so that "What agents did in sandboxes" also says what was done from the window.
 
-use std::{process::Command, time::Instant};
+use std::{
+    process::{Command, Stdio},
+    thread,
+    time::Instant,
+};
 
 use anyhow::{Context, Result, bail};
-use heron_core::{audit, incus};
+use heron_core::{audit, config::Config, incus};
 use serde_json::{Map, Value, json};
 
-use crate::sight;
+use crate::{sight, sources::workers};
+
+/// What the window's own entries in the action log go by, where an agent's go by its program.
+pub const CLIENT: &str = "heron window";
 
 /// A change made from the window, to one thing.
 #[derive(Clone, PartialEq, Debug)]
@@ -207,6 +215,103 @@ fn remove(id: &str, docker: &mut impl FnMut(&[String]) -> Result<Vec<u8>>) -> Re
     Ok("Deleted. Its volumes are still there.".to_owned())
 }
 
+/// Something done to one snapshot of a sandbox from the window, by the snapshot's name.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Snapshot {
+    Take(String),
+    Restore(String),
+    Delete(String),
+}
+
+/// Does `deed` to a snapshot of the sandbox `sandbox` and says in a few words what was done.
+/// A snapshot is taken the way the sandbox server takes one, and a restore keeps the time limit
+/// the sandbox has now.
+pub fn snapshot(sandbox: &str, deed: &Snapshot) -> Result<String> {
+    match deed {
+        Snapshot::Take(name) => logged("snapshot", sandbox, &format!("take the snapshot {name}"), || {
+            let config = Config::load()?;
+            runtime()?.block_on(async {
+                let instance = incus::instance(sandbox).await?;
+                let template = instance
+                    .template()
+                    .and_then(|template| config.template(template))
+                    .context("Heron no longer knows the template it was made from")?;
+                incus::snapshot_save(&instance, template, name).await
+            })?;
+            Ok(format!("Took the snapshot {name}."))
+        }),
+        Snapshot::Restore(name) => logged("restore", sandbox, &format!("restore the snapshot {name}"), || {
+            runtime()?.block_on(incus::snapshot_restore(sandbox, name))?;
+            Ok(format!("Restored {name}."))
+        }),
+        Snapshot::Delete(name) => logged(
+            "delete_snapshot",
+            sandbox,
+            &format!("delete the snapshot {name}"),
+            || {
+                runtime()?.block_on(incus::snapshot_delete(sandbox, name))?;
+                Ok(format!("Deleted the snapshot {name}."))
+            },
+        ),
+    }
+}
+
+/// Opens a shell in the machine `name` of the Incus project `project`, in Tern, and says where.
+pub fn open_shell(project: &str, name: &str) -> Result<String> {
+    logged("shell", name, "open a shell", || {
+        let os = runtime()?.block_on(incus::guest_os(project, name))?;
+        let line = incus::shell_line(project, name, &os);
+        let window_runs = Command::new("tern")
+            .args(["inspect", "--json"])
+            .output()
+            .is_ok_and(|out| out.status.success() && shows_a_window(&out.stdout));
+        let mut tern = Command::new("tern");
+        tern.args(tern_line(&line, window_runs)).stdin(Stdio::null());
+        if window_runs {
+            let out = tern.output().context("could not run `tern`")?;
+            if !out.status.success() {
+                bail!(
+                    "Tern could not open a tab: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            return Ok("Opened a shell in a new Tern tab.".to_owned());
+        }
+        tern.stdout(Stdio::null()).stderr(Stdio::null());
+        workers::on_its_own(&mut tern);
+        let mut window = tern.spawn().context("could not start Tern")?;
+        // Waited for here, so that it does not linger as a zombie when it is closed while this
+        // window is open.
+        thread::spawn(move || window.wait());
+        Ok("Opened a shell in a new Tern window.".to_owned())
+    })
+}
+
+/// The whole `tern` command line that runs `incus` with `line`: in a new tab of the Tern window
+/// that runs, when one does; else in a Tern window of its own. Either outlives this window: Tern's
+/// session daemon runs the tab, and the new window is started in a session of its own.
+fn tern_line(line: &[String], window_runs: bool) -> Vec<String> {
+    let start: &[&str] = match window_runs {
+        true => &["new", "tab", "--", "incus"],
+        // `-e` must come first.
+        false => &["-e", "incus"],
+    };
+    start
+        .iter()
+        .map(|word| (*word).to_owned())
+        .chain(line.iter().cloned())
+        .collect()
+}
+
+/// Whether what `tern inspect --json` says names a Tern window. Tern's session daemon also
+/// runs with none, and then keeps a new tab where nobody sees it.
+fn shows_a_window(inspect: &[u8]) -> bool {
+    let inspect: Value = serde_json::from_slice(inspect).unwrap_or_default();
+    inspect["clients"]
+        .as_array()
+        .is_some_and(|clients| clients.iter().any(|client| client["kind"] == "window"))
+}
+
 /// What `edit` changes, in words: "2 processors, 4 GB of memory".
 pub fn words(edit: &Edit) -> String {
     let parts: Vec<String> = match edit {
@@ -259,7 +364,7 @@ fn logged(tool: &str, env_id: &str, what: &str, work: impl FnOnce() -> Result<St
     let arguments = json!({"env_id": env_id, "what": what});
     let arguments: Map<String, Value> = arguments.as_object().cloned().unwrap_or_default();
     let session = format!("window-{}", std::process::id());
-    let call_id = audit::call(&session, Some("heron window"), tool, Some(&arguments))
+    let call_id = audit::call(&session, Some(CLIENT), tool, Some(&arguments))
         .context("nothing was done: the action log could not be written")?;
     let started = Instant::now();
     let done = work();
@@ -497,5 +602,25 @@ mod tests {
         };
         // Said as it was typed: 0.25, not 0.2 or 0.3.
         assert_eq!(words(&container), "0.25 GB of memory, restart: no");
+    }
+
+    #[test]
+    fn a_shell_opens_in_a_tab_of_the_tern_window_that_runs_or_in_a_window_of_its_own() {
+        let shell = incus::shell_line("ai-sandbox", "debian-13-ab12cd", "Debian");
+        assert_eq!(
+            tern_line(&shell, true),
+            line("new tab -- incus exec debian-13-ab12cd --project ai-sandbox -- bash -l")
+        );
+        assert_eq!(
+            tern_line(&shell, false),
+            line("-e incus exec debian-13-ab12cd --project ai-sandbox -- bash -l")
+        );
+        // As `tern inspect --json` says it: a window, and the command that asked.
+        let open = br#"{"clients": [{"conn": 1, "kind": "window", "window": ""}, {"conn": 7, "kind": "cli"}], "sessions": []}"#;
+        assert!(shows_a_window(open));
+        // Only the session daemon, keeping sessions that no window shows.
+        let none = br#"{"clients": [{"conn": 7, "kind": "script"}], "sessions": [{"name": "test"}]}"#;
+        assert!(!shows_a_window(none));
+        assert!(!shows_a_window(b"tern inspect: no Tern is running"));
     }
 }

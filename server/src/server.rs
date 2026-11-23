@@ -25,8 +25,6 @@ use heron_core::{
 
 const DEFAULT_EXEC_TIMEOUT_SECS: u32 = 120;
 const MAX_EXEC_TIMEOUT_SECS: u32 = 3600;
-/// How long past the command's own limit the server keeps waiting for the sandbox to kill it.
-const EXEC_GRACE: Duration = Duration::from_secs(15);
 const MAX_READ_BYTES: usize = 256 * 1024;
 const MAX_WRITE_BYTES: usize = 1024 * 1024;
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
@@ -114,19 +112,6 @@ fn check_path(path: &str) -> Result<()> {
         "path must be absolute, like /root/notes.txt or C:\\notes.txt"
     );
     ensure!(path.len() <= 4096 && !path.contains('\0'), "path is not valid");
-    Ok(())
-}
-
-fn check_snapshot_name(name: &str) -> Result<()> {
-    let valid = (1..=40).contains(&name.len())
-        && !name.starts_with('-')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    ensure!(
-        valid,
-        "snapshot name must be 1 to 40 lowercase letters, digits or hyphens, and not start with a hyphen"
-    );
     Ok(())
 }
 
@@ -431,7 +416,7 @@ impl Sandbox {
             &env_id,
             &template.command_line(command, secs),
             cwd.as_deref(),
-            limit + EXEC_GRACE,
+            limit + incus::EXEC_GRACE,
         )
         .await?;
         // `timeout` exits with 124, or 137 when it had to use SIGKILL.
@@ -453,28 +438,15 @@ impl Sandbox {
     }
 
     async fn save(&self, env_id: &str, name: &str) -> Result<String> {
-        check_snapshot_name(name)?;
+        incus::check_snapshot_name(name)?;
         let instance = incus::instance(env_id).await?;
         let template = self.template_of(&instance)?;
-        if let Some(flush) = template.before_snapshot.as_ref().filter(|_| instance.is_running()) {
-            let out = incus::exec(
-                env_id,
-                &template.command_line(flush.clone(), 60),
-                None,
-                Duration::from_secs(60) + EXEC_GRACE,
-            )
-            .await?;
-            ensure!(
-                out.code == Some(0),
-                "could not get the sandbox ready for a snapshot: `{flush}` failed in it"
-            );
-        }
-        incus::snapshot_create(env_id, name).await?;
+        incus::snapshot_save(&instance, template, name).await?;
         Ok(format!("created snapshot {name} of {env_id}"))
     }
 
     async fn rollback(&self, env_id: &str, name: &str) -> Result<String> {
-        check_snapshot_name(name)?;
+        incus::check_snapshot_name(name)?;
         let instance = incus::instance(env_id).await?;
         let template = self.template_of(&instance)?;
         incus::snapshot_restore(env_id, name).await?;

@@ -139,8 +139,8 @@ fn keeper_args(id: &str, folder: &str, harness: Harness, model: Option<&str>) ->
 
 /// Makes `command` start its program in a session of its own, so that closing the window does
 /// not end it, and with none of this program's files but its standard input and outputs: the
-/// window's own, such as its graphics card's, are not the agent's to hold.
-fn on_its_own(command: &mut Command) {
+/// window's own, such as its graphics card's, are not the program's to hold.
+pub fn on_its_own(command: &mut Command) {
     // SAFETY: the closures run in the new process before the program starts, and each makes
     // one system call that touches no memory of this program.
     unsafe {

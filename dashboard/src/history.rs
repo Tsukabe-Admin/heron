@@ -5,6 +5,8 @@ use std::time::{Duration, SystemTime};
 use heron_core::audit::{Entry, Event};
 use serde_json::Value;
 
+use crate::change;
+
 /// How many past events are kept in memory.
 const KEPT: usize = 2000;
 /// A command may run for an hour. A call still unanswered well after that never will be:
@@ -27,6 +29,8 @@ pub struct Action {
     pub what: String,
     /// The whole command, when it is longer than the one line `what` shows.
     pub whole: Option<String>,
+    /// Done by a person from Heron's window, not by an agent.
+    by_window: bool,
     result: Option<Outcome>,
     /// How long after `at` the call may still be answered; after that, no answer will come.
     answered_within: Duration,
@@ -111,12 +115,15 @@ impl History {
             match event {
                 Event::Call {
                     call_id,
+                    client,
                     tool,
                     arguments,
                     ..
                 } => {
                     let env_id = arguments.get("env_id").and_then(Value::as_str).map(str::to_owned);
-                    let (what, whole) = (describe(&tool, &arguments), whole_command(&tool, &arguments));
+                    let by_window = client.as_deref() == Some(change::CLIENT);
+                    let what = describe(&tool, &arguments, by_window);
+                    let whole = whole_command(&tool, &arguments);
                     let answered_within = answered_within(&tool, &arguments);
                     self.items.push(Item::Action(Action {
                         call_id,
@@ -125,6 +132,7 @@ impl History {
                         env_id,
                         what,
                         whole,
+                        by_window,
                         result: None,
                         answered_within,
                     }));
@@ -166,10 +174,11 @@ impl History {
         self.newest_first().filter(move |item| item.env_id() == Some(env_id))
     }
 
-    /// The call an AI is waiting on in this sandbox right now, if any.
+    /// The call an AI is waiting on in this sandbox right now, if any. What is done from the
+    /// window is not: the person who does it watches it in the window.
     pub fn running_in<'a>(&'a self, env_id: &'a str, now: SystemTime) -> Option<&'a Action> {
         self.of(env_id).find_map(|item| match item {
-            Item::Action(action) if action.is_running(now) => Some(action),
+            Item::Action(action) if !action.by_window && action.is_running(now) => Some(action),
             _ => None,
         })
     }
@@ -204,8 +213,16 @@ fn whole_command(tool: &str, arguments: &Value) -> Option<String> {
     (tool == "exec" && command.contains('\n')).then(|| format!("$ {command}"))
 }
 
-fn describe(tool: &str, arguments: &Value) -> String {
+/// What a call asked, in a few words. The window says itself what a person did from it, in
+/// `what`: "delete the snapshot before-build".
+fn describe(tool: &str, arguments: &Value, by_window: bool) -> String {
     let word = |key: &str| arguments.get(key).and_then(Value::as_str).unwrap_or("?");
+    if by_window {
+        return match tool {
+            "edit" => format!("from the window: set {}", word("what")),
+            _ => format!("from the window: {}", word("what")),
+        };
+    }
     match tool {
         "exec" => {
             let command = word("command").trim();
@@ -226,9 +243,6 @@ fn describe(tool: &str, arguments: &Value) -> String {
         "read_file" => format!("read {}", word("path")),
         "snapshot" => format!("save snapshot {}", word("name")),
         "restore" => format!("go back to snapshot {}", word("name")),
-        // Done by a person from Heron's window, not by an agent.
-        "edit" => format!("from the window: set {}", word("what")),
-        "delete" => format!("from the window: {}", word("what")),
         other => other.replace('_', " "),
     }
 }
@@ -328,5 +342,43 @@ mod tests {
         assert_eq!(running("f", 1700), Some("b"));
         assert_eq!(running("f", 1800 + 62), None);
         assert!(!history.anything_running(at(1) + Duration::from_secs(1800 + 62)));
+    }
+
+    #[test]
+    fn what_the_window_does_says_so_and_is_never_a_command_running_in_the_sandbox() {
+        let mut history = History::default();
+        let window = |call_id: &str, tool: &str, what: &str| json!({"event": "call", "call_id": call_id, "session": "window-1", "client": change::CLIENT, "tool": tool, "arguments": {"env_id": "e", "what": what}});
+        history.absorb(vec![
+            entry(1, window("a", "shell", "open a shell")),
+            entry(2, window("b", "snapshot", "take the snapshot before-build")),
+            entry(3, window("c", "restore", "restore the snapshot before-build")),
+            entry(4, window("d", "delete_snapshot", "delete the snapshot before-build")),
+            entry(5, window("e", "edit", "2 processors")),
+            // An agent's call goes by what the server is asked, whatever else it was sent.
+            entry(6, json!({"event": "call", "call_id": "f", "session": "s", "client": "omp 1", "tool": "snapshot", "arguments": {"env_id": "e", "name": "mine", "what": "not this"}})),
+        ]);
+        let said: Vec<&str> = history
+            .of("e")
+            .map(|item| match item {
+                Item::Action(action) => action.what.as_str(),
+                Item::Reaped { .. } => "",
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "save snapshot mine",
+                "from the window: set 2 processors",
+                "from the window: delete the snapshot before-build",
+                "from the window: restore the snapshot before-build",
+                "from the window: take the snapshot before-build",
+                "from the window: open a shell",
+            ]
+        );
+        // None of the window's has its result yet; only the agent's call runs in the sandbox.
+        let running = history.running_in("e", at(7)).map(|action| action.call_id.as_str());
+        assert_eq!(running, Some("f"));
+        history.absorb(vec![entry(8, json!({"event": "result", "call_id": "f", "tool": "snapshot", "env_id": "e", "ok": true, "ms": 900, "summary": "created snapshot mine of e"}))]);
+        assert!(history.running_in("e", at(9)).is_none());
     }
 }
