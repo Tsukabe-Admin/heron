@@ -51,9 +51,9 @@ pub fn latest(session_file: &str, count: usize) -> Vec<Deed> {
 }
 
 /// The question the agent of a session waits on an answer to, if any. That is so when the
-/// last message in the session is the agent's own and calls the `ask` tool: while the
-/// question is open nothing else is written, and an answer, or the question being dropped,
-/// writes the tool's result after it.
+/// agent's last message calls the `ask` tool and that call has no result yet. While the
+/// question is open, only the results of tools it called before `ask` in the same message are
+/// written after it; an answer, or the question being dropped, writes the result of `ask`.
 pub fn open_question(session_file: &str) -> Option<Ask> {
     #[derive(Deserialize)]
     struct Entry {
@@ -68,26 +68,119 @@ pub fn open_question(session_file: &str) -> Option<Ask> {
         content: Value,
         /// Milliseconds since 1970.
         timestamp: Option<u64>,
+        /// For the result of a tool: the call it is the result of.
+        #[serde(rename = "toolCallId")]
+        tool_call_id: Option<String>,
     }
     let tail = tail(Path::new(session_file), QUESTION_TAIL_BYTES);
-    let last = tail
+    let mut messages = tail
         .lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<Entry>(line).ok())
-        .find(|entry| entry.kind == "message")?
-        .message?;
+        .filter(|entry| entry.kind == "message")
+        .filter_map(|entry| entry.message);
+    // The calls of the last message that have a result: those written after it.
+    let mut done = Vec::new();
+    let last = loop {
+        let message = messages.next()?;
+        if message.role != "toolResult" {
+            break message;
+        }
+        done.extend(message.tool_call_id);
+    };
     if last.role != "assistant" {
         return None;
     }
     let html = last.content.as_array()?.iter().find_map(|block| {
         let is_ask = block["type"] == "toolCall" && block["name"] == "ask";
-        is_ask.then(|| block["arguments"]["html"].as_str()).flatten()
+        let open = is_ask && !done.iter().any(|id| block["id"] == *id);
+        open.then(|| form_of(&block["arguments"])).flatten()
     })?;
     Some(Ask {
         id: None,
         at: last.timestamp.unwrap_or(0) / 1000,
-        prompt: Prompt::Form { html: html.to_owned() },
+        prompt: Prompt::Form { html },
     })
+}
+
+/// The form an `ask` call shows, from its arguments as OMP reads them: the HTML itself, as
+/// `html` or as the whole of the arguments, or the older list of `questions`, which OMP turns
+/// into a form the way this does. `None` when OMP finds no form in them.
+fn form_of(arguments: &Value) -> Option<String> {
+    if let Some(html) = arguments.as_str() {
+        return Some(html.to_owned());
+    }
+    let arguments = arguments.as_object()?;
+    if let Some(html) = arguments.get("html").and_then(Value::as_str) {
+        return Some(html.to_owned());
+    }
+    let questions = arguments.get("questions")?.as_array()?;
+    if questions.is_empty() {
+        return None;
+    }
+    let mut form = String::from("<form>");
+    for (at, question) in questions.iter().enumerate() {
+        let question = question.as_object()?;
+        let asked = question.get("question")?.as_str()?;
+        let name = match question.get("id").and_then(Value::as_str) {
+            Some(id) if !id.is_empty() => escape(id),
+            _ => format!("q{}", at + 1),
+        };
+        // Several answers can be ticked, or one picked.
+        let kind = match question.get("multi") {
+            Some(Value::Bool(true)) => "checkbox",
+            _ => "radio",
+        };
+        let recommended = question.get("recommended").and_then(Value::as_f64);
+        let options = question.get("options").and_then(Value::as_array);
+        let mut answers = String::new();
+        for (place, option) in options.into_iter().flatten().enumerate() {
+            let (label, about) = match option {
+                Value::Object(option) => (option.get("label")?, option.get("description")),
+                other => (other, None),
+            };
+            let label = escape(label.as_str()?);
+            let about = about
+                .and_then(Value::as_str)
+                .map(|about| format!(" — {}", escape(about)));
+            let checked = if recommended == Some(place as f64) {
+                " checked"
+            } else {
+                ""
+            };
+            answers.push_str(&format!(
+                r#"<label><input type="{kind}" name="{name}" value="{label}"{checked}> {label}{}</label>"#,
+                about.unwrap_or_default()
+            ));
+        }
+        // A question without answers to pick from takes words.
+        if answers.is_empty() {
+            answers = format!(r#"<textarea name="{name}"></textarea>"#);
+        }
+        form.push_str(&format!(
+            "<fieldset><legend>{}</legend>{answers}</fieldset>",
+            escape(asked)
+        ));
+    }
+    form.push_str("</form>");
+    Some(form)
+}
+
+/// `text` with the characters that mean something in HTML written as entities, as OMP's
+/// runtime (Bun) writes them.
+fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#x27;"),
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 /// Which model the agent of a session runs on, and what it said last.
@@ -106,10 +199,8 @@ pub fn last_words(session_file: &str) -> Words {
     let words = words_in(&tail(path, QUESTION_TAIL_BYTES));
     let size = path.metadata().map_or(0, |about| about.len());
     match words.said {
-        None if size > QUESTION_TAIL_BYTES => Words {
-            model: words.model,
-            said: words_in(&tail(path, WORDS_TAIL_BYTES)).said,
-        },
+        // The longer read holds the shorter one, so its model is as new or newer.
+        None if size > QUESTION_TAIL_BYTES => words_in(&tail(path, WORDS_TAIL_BYTES)),
         _ => words,
     }
 }
@@ -275,6 +366,81 @@ mod tests {
     }
 
     #[test]
+    fn a_question_asked_after_another_tool_is_open_while_only_that_tools_result_is_written() {
+        let dir = std::env::temp_dir().join(format!("heron-question-after-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = dir.join("session.jsonl");
+        let user = r#"{"type":"message","message":{"role":"user","content":"plan it, then ask me"}}"#;
+        // One message calls `todo`, then `ask`: OMP runs them in turn and writes `todo`'s result first.
+        let both = r#"{"type":"message","message":{"role":"assistant","timestamp":1795306134632,"content":[{"type":"toolCall","id":"toolu_2","name":"todo","arguments":{"ops":[]}},{"type":"toolCall","id":"toolu_3","name":"ask","arguments":{"html":"<form><legend>Ship it?</legend></form>"}}]}}"#;
+        let notice = r#"{"type":"custom","customType":"todo","data":{}}"#;
+        let planned = r#"{"type":"message","message":{"role":"toolResult","toolName":"todo","toolCallId":"toolu_2","content":[{"type":"text","text":"1 task"}]}}"#;
+        let answer = r#"{"type":"message","message":{"role":"toolResult","toolName":"ask","toolCallId":"toolu_3","content":[{"type":"text","text":"User answers: yes"}]}}"#;
+        let again = r#"{"type":"message","message":{"role":"user","content":"never mind"}}"#;
+        let session_file = session.to_str().unwrap();
+
+        std::fs::write(&session, format!("{user}\n{both}\n{notice}\n{planned}\n{notice}\n")).unwrap();
+        let question = open_question(session_file).unwrap();
+        assert_eq!(question.at, 1_795_306_134);
+        assert_eq!(
+            question.prompt,
+            Prompt::Form {
+                html: "<form><legend>Ship it?</legend></form>".to_owned()
+            }
+        );
+        std::fs::write(&session, format!("{user}\n{both}\n{planned}\n{answer}\n")).unwrap();
+        assert!(open_question(session_file).is_none());
+        // The user spoke after it: the question was dropped without a result.
+        std::fs::write(&session, format!("{user}\n{both}\n{planned}\n{again}\n")).unwrap();
+        assert!(open_question(session_file).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_question_in_the_older_shape_is_the_form_omp_makes_of_it() {
+        let arguments = serde_json::json!({ "questions": [
+            {
+                "id": "colour",
+                "question": "Red or blue?",
+                "options": [{ "label": "Red" }, { "label": "Blue", "description": "like the <sea>" }],
+                "recommended": 1,
+            },
+            { "question": "Which sizes?", "options": ["S", "L"], "multi": true },
+            { "question": "Anything else?" },
+        ]});
+        let html = form_of(&arguments).unwrap();
+        assert_eq!(
+            html,
+            concat!(
+                r#"<form><fieldset><legend>Red or blue?</legend>"#,
+                r#"<label><input type="radio" name="colour" value="Red"> Red</label>"#,
+                r#"<label><input type="radio" name="colour" value="Blue" checked> Blue — like the &lt;sea&gt;</label>"#,
+                r#"</fieldset><fieldset><legend>Which sizes?</legend>"#,
+                r#"<label><input type="checkbox" name="q2" value="S"> S</label>"#,
+                r#"<label><input type="checkbox" name="q2" value="L"> L</label>"#,
+                r#"</fieldset><fieldset><legend>Anything else?</legend><textarea name="q3"></textarea></fieldset></form>"#,
+            )
+        );
+        // The window reads it as any other form.
+        let form = crate::form::Form::parse(&html);
+        assert_eq!(form.headline(), "Red or blue?");
+        let mut answers = crate::form::Answers::new(&form);
+        let sent = answers.submit(&form).map(Value::Object);
+        assert_eq!(sent, Some(serde_json::json!({ "colour": "Blue", "q2": [], "q3": "" })));
+
+        assert_eq!(form_of(&Value::from("<form></form>")).as_deref(), Some("<form></form>"));
+        // What OMP finds no form in: no question is waiting.
+        for arguments in [
+            serde_json::json!({}),
+            serde_json::json!({ "questions": [] }),
+            serde_json::json!({ "questions": [{ "options": ["S"] }] }),
+            serde_json::json!({ "questions": [{ "question": "Size?", "options": [{ "description": "no label" }] }] }),
+        ] {
+            assert_eq!(form_of(&arguments), None, "{arguments}");
+        }
+    }
+
+    #[test]
     fn the_model_is_the_last_messages_and_the_words_the_last_ones_with_words() {
         let said = r#"{"type":"message","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-5-5","content":[{"type":"text","text":"Done: **the picker**.\n\n```sh\ncargo test\n```"}]}}"#;
         let user = r#"{"type":"message","message":{"role":"user","content":"and \"role\":\"assistant\" in words"}}"#;
@@ -287,5 +453,23 @@ mod tests {
             Some("Done: **the picker**.\n\n```sh\ncargo test\n```")
         );
         assert_eq!(words_in(&format!("{user}\n")), Words::default());
+    }
+
+    #[test]
+    fn the_model_is_found_as_far_back_as_the_words() {
+        let dir = std::env::temp_dir().join(format!("heron-words-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = dir.join("session.jsonl");
+        let said = r#"{"type":"message","message":{"role":"assistant","provider":"anthropic","model":"claude-opus-5-5","content":[{"type":"text","text":"Reading the log."},{"type":"toolCall","id":"t1","name":"bash","arguments":{}}]}}"#;
+        // What the command printed fills more than the last megabyte on its own.
+        let printed = format!(
+            r#"{{"type":"message","message":{{"role":"toolResult","toolCallId":"t1","content":[{{"type":"text","text":"{}"}}]}}}}"#,
+            "x".repeat(1536 * 1024)
+        );
+        std::fs::write(&session, format!("{said}\n{printed}\n")).unwrap();
+        let words = last_words(session.to_str().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(words.model.as_deref(), Some("anthropic/claude-opus-5-5"));
+        assert_eq!(words.said.as_deref(), Some("Reading the log."));
     }
 }

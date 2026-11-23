@@ -5,7 +5,10 @@
 //! fails the agent's whole question, with no second try, so the form is read the way OMP reads
 //! it, and every check OMP makes on a reply is made here first, the same way.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::LazyLock,
+};
 
 use iced::{
     Element, Fill,
@@ -63,6 +66,10 @@ const CONTROLS: &[&str] = &["input", "select", "textarea"];
 /// Said under a field when the one value sent under its name is not one it can take: another
 /// field, or a hidden value, has the same name.
 const SHARED: &str = "Another part of this form has the same name, so this answer cannot be sent as it is.";
+
+/// The spaces of the agent's JavaScript, `\s` in its patterns, as a set of the regex crate.
+const JS_SPACES: &str =
+    r"\t\n\x0B\x0C\r\x20\xA0\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}";
 
 /// A question an agent asks, as the HTML form OMP's `ask` tool sends.
 #[derive(Clone, Debug)]
@@ -168,7 +175,7 @@ impl Field {
 impl Form {
     /// Reads a form the way OMP reads it. It never fails: what it does not know shows as its text.
     pub fn parse(html: &str) -> Form {
-        let document = Html::parse_fragment(html);
+        let document = Html::parse_fragment(&omp_references(html));
         let top = document.root_element();
         let root = top
             .descendent_elements()
@@ -635,11 +642,12 @@ impl<'a> Reader<'a> {
                         max: control.attr("max").and_then(number),
                         shortest: control.attr("minlength").and_then(number),
                         longest: control.attr("maxlength").and_then(number),
-                        // A pattern the regex crate cannot read is left out, as the agent
-                        // leaves out one it cannot read.
+                        // A pattern the agent or the regex crate cannot read is left out, as the
+                        // agent leaves out one it cannot read.
                         pattern: control
                             .attr("pattern")
                             .filter(|pattern| !pattern.is_empty())
+                            .and_then(js_pattern)
                             .and_then(|pattern| Regex::new(&format!("^(?:{pattern})$")).ok()),
                         hint: control.attr("title").map(one_line).filter(|hint| !hint.is_empty()),
                     },
@@ -1466,12 +1474,16 @@ fn is_url(text: &str) -> bool {
     if !scheme_fine || rest.is_empty() || text.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    // These schemes need a host after `//`; others may have one.
-    let special = ["http", "https", "ws", "wss", "ftp"]
-        .iter()
-        .any(|name| scheme.eq_ignore_ascii_case(name));
-    let Some(rest) = rest.strip_prefix("//") else {
-        return !special;
+    // These schemes need a host after `//`; others may have one. A `file:` address may have
+    // none, never has a user or a port, and its `//` can be written with `\`.
+    let file = scheme.eq_ignore_ascii_case("file");
+    let special = file
+        || ["http", "https", "ws", "wss", "ftp"]
+            .iter()
+            .any(|name| scheme.eq_ignore_ascii_case(name));
+    let slashes: &[char] = if file { &['/', '\\'] } else { &['/'] };
+    let Some(rest) = rest.strip_prefix(slashes).and_then(|rest| rest.strip_prefix(slashes)) else {
+        return !special || file;
     };
     let ends: &[char] = if special {
         &['/', '?', '#', '\\']
@@ -1493,6 +1505,11 @@ fn is_url(text: &str) -> bool {
             (is_host(host, special), after)
         }
     };
+    // A file address may name a host or a Windows drive (`file://C:/x`), never a user or a port.
+    if file {
+        let drive = matches!(authority.as_bytes(), [letter, b':' | b'|'] if letter.is_ascii_alphabetic());
+        return authority.is_empty() || drive || (host_fine && after.is_empty() && place == authority);
+    }
     let port = after.strip_prefix(':').unwrap_or(after);
     host_fine
         && (after.is_empty() || after.starts_with(':'))
@@ -1533,6 +1550,533 @@ fn is_ipv4(host: &str) -> bool {
                 && part.chars().all(|c| c.is_ascii_digit())
                 && part.parse::<u16>().is_ok_and(|n| n <= 255)
         })
+}
+
+/// `html` with its character references made the ones OMP's own reader decodes: a number, or a
+/// name in its short table, each ended by `;`. Every other `&` is written `&amp;`, so that the
+/// browser's reader used here keeps it as it stands, as OMP does: `&le;` stays `&le;`, where a
+/// browser reads `≤`. An answer's value is then the one OMP offered.
+fn omp_references(html: &str) -> String {
+    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new("&(?:#([xX][0-9a-fA-F]+|[0-9]+);|([A-Za-z][A-Za-z0-9]+);)?").expect("the pattern is valid")
+    });
+    REFERENCE
+        .replace_all(html, |reference: &regex::Captures<'_>| {
+            let decoded = match (reference.get(1), reference.get(2)) {
+                (Some(number), _) => Some(omp_number(number.as_str())),
+                // By its case, else in small letters.
+                (None, Some(name)) => {
+                    omp_entity(name.as_str()).or_else(|| omp_entity(&name.as_str().to_ascii_lowercase()))
+                }
+                (None, None) => None,
+            };
+            match decoded {
+                // The browser's reader takes these numbers for other characters.
+                Some(c @ '\u{80}'..='\u{9f}') => c.to_string(),
+                Some(c) => format!("&#x{:x};", u32::from(c)),
+                None => format!("&amp;{}", &reference[0][1..]),
+            }
+        })
+        .into_owned()
+}
+
+/// The character OMP reads for the number in a reference: `x41` and `65` are `A`. A number that
+/// is no character is `�`.
+fn omp_number(number: &str) -> char {
+    let code = match number.strip_prefix(['x', 'X']) {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => number.parse(),
+    };
+    code.ok()
+        .filter(|code| *code > 0)
+        .and_then(char::from_u32)
+        .unwrap_or('\u{fffd}')
+}
+
+/// The character of a named reference in OMP's table, the only names it decodes.
+fn omp_entity(name: &str) -> Option<char> {
+    let c = match name {
+        "AElig" => 'Æ',
+        "Aacute" => 'Á',
+        "Acirc" => 'Â',
+        "Agrave" => 'À',
+        "Aring" => 'Å',
+        "Atilde" => 'Ã',
+        "Auml" => 'Ä',
+        "Ccedil" => 'Ç',
+        "ETH" => 'Ð',
+        "Eacute" => 'É',
+        "Ecirc" => 'Ê',
+        "Egrave" => 'È',
+        "Euml" => 'Ë',
+        "Iacute" => 'Í',
+        "Icirc" => 'Î',
+        "Igrave" => 'Ì',
+        "Iuml" => 'Ï',
+        "Ntilde" => 'Ñ',
+        "Oacute" => 'Ó',
+        "Ocirc" => 'Ô',
+        "Ograve" => 'Ò',
+        "Oslash" => 'Ø',
+        "Otilde" => 'Õ',
+        "Ouml" => 'Ö',
+        "THORN" => 'Þ',
+        "Uacute" => 'Ú',
+        "Ucirc" => 'Û',
+        "Ugrave" => 'Ù',
+        "Uuml" => 'Ü',
+        "Yacute" => 'Ý',
+        "aacute" => 'á',
+        "acirc" => 'â',
+        "aelig" => 'æ',
+        "agrave" => 'à',
+        "aring" => 'å',
+        "atilde" => 'ã',
+        "auml" => 'ä',
+        "amp" => '&',
+        "apos" => '\'',
+        "bull" => '•',
+        "brvbar" => '¦',
+        "ccedil" => 'ç',
+        "cedil" => '¸',
+        "cent" => '¢',
+        "copy" => '©',
+        "deg" => '°',
+        "curren" => '¤',
+        "divide" => '÷',
+        "emsp" => '\u{2003}',
+        "ensp" => '\u{2002}',
+        "euro" => '€',
+        "eacute" => 'é',
+        "ecirc" => 'ê',
+        "egrave" => 'è',
+        "eth" => 'ð',
+        "euml" => 'ë',
+        "frac12" => '½',
+        "frac14" => '¼',
+        "frac34" => '¾',
+        "gt" => '>',
+        "iacute" => 'í',
+        "icirc" => 'î',
+        "iexcl" => '¡',
+        "igrave" => 'ì',
+        "iquest" => '¿',
+        "iuml" => 'ï',
+        "hellip" => '…',
+        "laquo" => '«',
+        "ldquo" => '“',
+        "lsquo" => '‘',
+        "lt" => '<',
+        "mdash" => '—',
+        "macr" => '¯',
+        "micro" => 'µ',
+        "middot" => '·',
+        "nbsp" => '\u{a0}',
+        "ndash" => '–',
+        "ntilde" => 'ñ',
+        "oacute" => 'ó',
+        "ocirc" => 'ô',
+        "ograve" => 'ò',
+        "ordf" => 'ª',
+        "ordm" => 'º',
+        "oslash" => 'ø',
+        "otilde" => 'õ',
+        "ouml" => 'ö',
+        "para" => '¶',
+        "pound" => '£',
+        "plusmn" => '±',
+        "quot" => '"',
+        "raquo" => '»',
+        "rdquo" => '”',
+        "reg" => '®',
+        "rsquo" => '’',
+        "sect" => '§',
+        "shy" => '\u{ad}',
+        "szlig" => 'ß',
+        "thorn" => 'þ',
+        "sup1" => '¹',
+        "sup2" => '²',
+        "sup3" => '³',
+        "thinsp" => '\u{2009}',
+        "times" => '×',
+        "trade" => '™',
+        "uacute" => 'ú',
+        "ucirc" => 'û',
+        "ugrave" => 'ù',
+        "uml" => '¨',
+        "uuml" => 'ü',
+        "yacute" => 'ý',
+        "yuml" => 'ÿ',
+        "yen" => '¥',
+        _ => return None,
+    };
+    Some(c)
+}
+
+/// `pattern`, which the agent's JavaScript reads, written for the regex crate. There `\d`, `\w`
+/// and `\b` count the digits and letters of every script; in JavaScript only the ASCII ones.
+/// JavaScript's `\s` takes its own spaces, and `[\b]` is a backspace. Nothing when the agent
+/// cannot compile the pattern: it then checks no answer against it.
+fn js_pattern(pattern: &str) -> Option<String> {
+    if !javascript_reads(pattern) {
+        return None;
+    }
+    let mut written = String::with_capacity(pattern.len());
+    // How many `[…]` are open here.
+    let mut classes = 0_usize;
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let Some(escaped) = chars.next() else {
+                    written.push(c);
+                    break;
+                };
+                let set = match escaped.to_ascii_lowercase() {
+                    'd' => Some("0-9"),
+                    'w' => Some("0-9A-Za-z_"),
+                    's' => Some(JS_SPACES),
+                    _ => None,
+                };
+                match (set, escaped) {
+                    // `\D`, `\W` and `\S` are all but the set.
+                    (Some(set), _) => {
+                        let not = if escaped.is_ascii_uppercase() { "^" } else { "" };
+                        written.push_str(&format!("[{not}{set}]"));
+                    }
+                    (None, 'b' | 'B') if classes == 0 => written.push_str(&format!(r"(?-u:\{escaped})")),
+                    (None, 'b') => written.push_str(r"\x08"),
+                    (None, _) => {
+                        written.push(c);
+                        written.push(escaped);
+                    }
+                }
+            }
+            '[' => {
+                classes += 1;
+                written.push(c);
+                // In `[[:alpha:]]` the regex crate reads the letters, JavaScript five characters.
+                if chars.as_str().starts_with(':') {
+                    chars.next();
+                    written.push_str(r"\:");
+                }
+            }
+            ']' if classes > 0 => {
+                classes -= 1;
+                written.push(c);
+            }
+            _ => written.push(c),
+        }
+    }
+    Some(written)
+}
+
+/// Whether the agent's JavaScript compiles `pattern`, which OMP reads as `^(?:pattern)$` with
+/// the `v` flag. That flag is strict: in `[…]` a `-` must make a range, and `(`, `)`, `{`, `}`,
+/// `/`, `|` and doubled punctuation such as `..` must be escaped, so `[\w.-]+` is no pattern to
+/// it. Outside `[…]`, `{`, `}` and `]` must be escaped, and only punctuation that means
+/// something may be. Lookaround, backreferences, `\q{…}` and surrogates, which the regex crate
+/// cannot read either, are counted out. So are Unicode properties other than the general
+/// categories by their short names: JavaScript takes only exact spellings, not checked here.
+/// A `--` or `&&` in a `[…]` inside another is counted out too: the agent's engine refuses
+/// some of those that others take. Past `NESTED` groups and sets it is counted out without
+/// reading, so that reading it never runs out of stack; the regex crate refuses those anyway.
+fn javascript_reads(pattern: &str) -> bool {
+    if pattern.chars().filter(|c| matches!(c, '(' | '[')).count() > NESTED || nested_set_operation(pattern) {
+        return false;
+    }
+    let chars: Vec<char> = format!("^(?:{pattern})$").chars().collect();
+    let mut reader = Pattern { chars: &chars, at: 0 };
+    reader.alternatives() && reader.at == chars.len()
+}
+
+/// How many groups and sets a pattern may open before it is counted out unread.
+const NESTED: usize = 250;
+
+/// Whether a `[…]` inside another holds `--` or `&&`.
+fn nested_set_operation(pattern: &str) -> bool {
+    let (mut depth, mut escaped, mut last) = (0_usize, false, None);
+    for c in pattern.chars() {
+        if escaped {
+            (escaped, last) = (false, None);
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '[' => depth += 1,
+            ']' if depth > 0 => depth -= 1,
+            '-' | '&' if depth >= 2 && last == Some(c) => return true,
+            _ => {}
+        }
+        last = Some(c);
+    }
+    false
+}
+
+/// A JavaScript pattern with the `v` flag, read one character at a time. Each method reads one
+/// part of it and says whether that part is written right.
+struct Pattern<'a> {
+    chars: &'a [char],
+    at: usize,
+}
+
+/// One member of `[…]`: a character, which can start or end a range, or a set of them.
+enum Member {
+    Char(char),
+    Set,
+}
+
+impl Pattern<'_> {
+    fn peek(&self, ahead: usize) -> Option<char> {
+        self.chars.get(self.at + ahead).copied()
+    }
+
+    /// Steps past `c` when it comes next.
+    fn eat(&mut self, c: char) -> bool {
+        let next = self.peek(0) == Some(c);
+        self.at += usize::from(next);
+        next
+    }
+
+    /// Alternatives split by `|`, up to a `)` or the end.
+    fn alternatives(&mut self) -> bool {
+        loop {
+            while !matches!(self.peek(0), None | Some('|' | ')')) {
+                let Some(repeatable) = self.term() else {
+                    return false;
+                };
+                if matches!(self.peek(0), Some('*' | '+' | '?' | '{')) && !(repeatable && self.quantifier()) {
+                    return false;
+                }
+            }
+            if !self.eat('|') {
+                return true;
+            }
+        }
+    }
+
+    /// One assertion or atom: whether it can be repeated, or nothing when it is written wrong.
+    fn term(&mut self) -> Option<bool> {
+        let c = self.peek(0)?;
+        self.at += 1;
+        match c {
+            '^' | '$' => Some(false),
+            '\\' if matches!(self.peek(0), Some('b' | 'B')) => {
+                self.at += 1;
+                Some(false)
+            }
+            '\\' => self.escape(false).map(|_| true),
+            '(' => self.group().then_some(true),
+            '[' => self.class().then_some(true),
+            '*' | '+' | '?' | '{' | '}' | ']' => None,
+            _ => Some(true),
+        }
+    }
+
+    /// `*`, `+`, `?`, `{n}`, `{n,}` or `{n,m}`, each maybe followed by `?`.
+    fn quantifier(&mut self) -> bool {
+        if self.eat('{') {
+            let Some(least) = self.number() else {
+                return false;
+            };
+            let most = if self.eat(',') { self.number() } else { Some(least) };
+            if !self.eat('}') || most.is_some_and(|most| most < least) {
+                return false;
+            }
+        } else {
+            self.at += 1;
+        }
+        self.eat('?');
+        true
+    }
+
+    fn number(&mut self) -> Option<u64> {
+        let mut number = None;
+        while let Some(digit) = self.peek(0).and_then(|c| c.to_digit(10)) {
+            self.at += 1;
+            number = Some(
+                number
+                    .unwrap_or(0_u64)
+                    .saturating_mul(10)
+                    .saturating_add(u64::from(digit)),
+            );
+        }
+        number
+    }
+
+    /// The rest of `(…)`, `(?:…)`, `(?<name>…)` or `(?i-m:…)`.
+    fn group(&mut self) -> bool {
+        if self.eat('?') {
+            let head = if self.peek(0) == Some('<') && !matches!(self.peek(1), Some('=' | '!')) {
+                self.at += 1;
+                self.group_name()
+            } else {
+                self.modifiers()
+            };
+            if !head {
+                return false;
+            }
+        }
+        self.alternatives() && self.eat(')')
+    }
+
+    /// A group's name and its `>`.
+    fn group_name(&mut self) -> bool {
+        let start = self.at;
+        while self
+            .peek(0)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        {
+            self.at += 1;
+        }
+        self.at > start && !self.chars[start].is_ascii_digit() && self.eat('>')
+    }
+
+    /// The flags turned on and off up to the `:`, each named at most once.
+    fn modifiers(&mut self) -> bool {
+        let start = self.at;
+        let mut off = false;
+        loop {
+            let Some(c) = self.peek(0) else {
+                return false;
+            };
+            self.at += 1;
+            match c {
+                // `(?-:` turns nothing off.
+                ':' => return !off || self.at - start > 2,
+                '-' if !off => off = true,
+                'i' | 'm' | 's' if !self.chars[start..self.at - 1].contains(&c) => {}
+                _ => return false,
+            }
+        }
+    }
+
+    /// The rest of `[…]`: members in a row, where two characters with a `-` between make a
+    /// range, or single members joined by `&&` or by `--`.
+    fn class(&mut self) -> bool {
+        self.eat('^');
+        if self.eat(']') {
+            return true;
+        }
+        let Some(first) = self.member() else {
+            return false;
+        };
+        for operator in ['&', '-'] {
+            if self.peek(0) == Some(operator) && self.peek(1) == Some(operator) {
+                while self.peek(0) == Some(operator) && self.peek(1) == Some(operator) {
+                    self.at += 2;
+                    if self.peek(0) == Some(operator) || self.member().is_none() {
+                        return false;
+                    }
+                }
+                return self.eat(']');
+            }
+        }
+        // The member before, while a `-` may still make it the start of a range.
+        let mut last = Some(first);
+        loop {
+            if self.eat(']') {
+                return true;
+            }
+            if self.eat('-') {
+                let Some(Member::Char(from)) = last.take() else {
+                    return false;
+                };
+                if !matches!(self.member(), Some(Member::Char(to)) if from <= to) {
+                    return false;
+                }
+            } else {
+                last = self.member();
+                if last.is_none() {
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// One member of `[…]`: a character, a set such as `\d`, or a `[…]` inside.
+    fn member(&mut self) -> Option<Member> {
+        let c = self.peek(0)?;
+        self.at += 1;
+        match c {
+            '[' => self.class().then_some(Member::Set),
+            '\\' => self.escape(true),
+            '(' | ')' | ']' | '{' | '}' | '/' | '-' | '|' => None,
+            // Two of these in a row are kept for later syntax.
+            _ if self.peek(0) == Some(c) && "&!#$%*+,.:;<=>?@^`~".contains(c) => None,
+            _ => Some(Member::Char(c)),
+        }
+    }
+
+    /// The rest of an escape after `\`, in `[…]` or outside it.
+    fn escape(&mut self, class: bool) -> Option<Member> {
+        let c = self.peek(0)?;
+        self.at += 1;
+        let written = match c {
+            'd' | 'D' | 's' | 'S' | 'w' | 'W' => return Some(Member::Set),
+            'p' | 'P' => return self.property().then_some(Member::Set),
+            'f' => '\u{c}',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => '\u{b}',
+            'b' if class => '\u{8}',
+            'c' => {
+                let letter = self.peek(0).filter(char::is_ascii_alphabetic)?;
+                self.at += 1;
+                char::from(letter as u8 % 32)
+            }
+            '0' if !self.peek(0).is_some_and(|c| c.is_ascii_digit()) => '\0',
+            'x' => self.hex(Some(2))?,
+            'u' if self.eat('{') => self.hex(None)?,
+            'u' => self.hex(Some(4))?,
+            '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' => c,
+            '&' | '-' | '!' | '#' | '%' | ',' | ':' | ';' | '<' | '=' | '>' | '@' | '`' | '~' if class => c,
+            _ => return None,
+        };
+        Some(Member::Char(written))
+    }
+
+    /// The character a number in hexadecimal stands for: `count` digits, or up to a `}` when
+    /// there is no count.
+    fn hex(&mut self, count: Option<usize>) -> Option<char> {
+        let start = self.at;
+        let mut value = 0_u32;
+        while let Some(digit) = self.peek(0).and_then(|c| c.to_digit(16)) {
+            if count == Some(self.at - start) {
+                break;
+            }
+            self.at += 1;
+            value = value.saturating_mul(16).saturating_add(digit);
+        }
+        let read = self.at - start;
+        let whole = match count {
+            Some(count) => read == count,
+            None => read > 0 && self.eat('}'),
+        };
+        whole.then(|| char::from_u32(value)).flatten()
+    }
+
+    /// The rest of `\p{…}`: the short name of a general category, maybe after `gc=` or
+    /// `General_Category=`.
+    fn property(&mut self) -> bool {
+        if !self.eat('{') {
+            return false;
+        }
+        let start = self.at;
+        while self.peek(0).is_some_and(|c| c != '}') {
+            self.at += 1;
+        }
+        let name = &self.chars[start..self.at];
+        const CATEGORIES: &str = "C Cc Cf Cn Co Cs L LC Ll Lm Lo Lt Lu M Mc Me Mn N Nd Nl No P Pc Pd Pe Pf Pi Po Ps \
+                                  S Sc Sk Sm So Z Zl Zp Zs";
+        let category = |prefix: &str| {
+            CATEGORIES
+                .split(' ')
+                .any(|category| name.iter().copied().eq(prefix.chars().chain(category.chars())))
+        };
+        self.eat('}') && ["", "gc=", "General_Category="].into_iter().any(category)
+    }
 }
 
 #[cfg(test)]
@@ -1706,6 +2250,175 @@ mod tests {
         }
         let fixed = json!({ "plan": "pro", "seats": 10, "code": "ABC", "reason": "because" });
         assert_eq!(sent(&form, &mut answers), Some(fixed));
+    }
+
+    #[test]
+    fn each_rule_on_a_typed_answer_holds_back_only_what_breaks_it() {
+        let form = Form::parse(
+            r#"<form>
+<label>Year <input name="year" pattern="[0-9]{4}" title="Four digits."></label>
+<label>Copies <input type="number" name="copies" min="2"></label>
+<label>Code <input name="code" minlength="2" maxlength="3"></label>
+<label>Mail <input type="email" name="mail"></label>
+<label>Site <input type="url" name="site"></label>
+</form>"#,
+        );
+        // The code is three characters as the agent counts them: an emoji is two.
+        let fine = ["2026", "2", "a😀", "me@example.com", "https://example.com"];
+        let mut answers = Answers::new(&form);
+        for (at, text) in fine.iter().enumerate() {
+            answers.apply(Change::Line(at, (*text).to_owned()));
+        }
+        let sent_fine = json!({
+            "year": "2026", "copies": 2, "code": "a😀", "mail": "me@example.com", "site": "https://example.com",
+        });
+        assert_eq!(sent(&form, &mut answers), Some(sent_fine.clone()));
+        for (at, broken, why) in [
+            // The whole answer must match the pattern, not a part of it.
+            (0, "12345", "Four digits."),
+            (0, "x2026", "Four digits."),
+            (1, "1", "At least 2."),
+            (2, "a", "Write at least 2 characters."),
+            (2, "ab😀", "Write at most 3 characters."),
+            (3, "me.example.com", "Write an email address, like name@example.com."),
+            (4, "example.com", "Write a whole address, like https://example.com."),
+        ] {
+            answers.apply(Change::Line(at, broken.to_owned()));
+            assert_eq!(sent(&form, &mut answers), None, "{broken:?} was let through");
+            assert_eq!(answers.problems[at].as_deref(), Some(why));
+            answers.apply(Change::Line(at, fine[at].to_owned()));
+            assert_eq!(sent(&form, &mut answers), Some(sent_fine.clone()));
+        }
+        // One emoji is two characters to the agent: long enough.
+        answers.apply(Change::Line(2, "😀".to_owned()));
+        assert!(sent(&form, &mut answers).is_some());
+    }
+
+    /// Whether `text` is sent as the answer to a field whose pattern is `pattern`.
+    fn passes(pattern: &str, text: &str) -> bool {
+        let form = Form::parse(&format!(r#"<input name="x" pattern="{pattern}">"#));
+        let mut answers = Answers::new(&form);
+        answers.apply(Change::Line(0, text.to_owned()));
+        answers.submit(&form).is_some()
+    }
+
+    #[test]
+    fn a_pattern_is_matched_as_the_agents_javascript_matches_it() {
+        // What the agent's JavaScript says of each, with the `v` flag OMP gives it.
+        for (pattern, text, javascript) in [
+            (r"\w+", "café", false),
+            (r"\w+", "naïve_name", false),
+            (r"\w+", "cafe_1", true),
+            (r"\d{3}", "１２３", false),
+            (r"\d{3}", "١٢٣", false),
+            (r"\d{3}", "123", true),
+            (r"[\w.]+", "José.Pérez", false),
+            (r"[\w.]+", "Jose.Perez", true),
+            (r"\W", "é", true),
+            (r"[^\w]", "é", true),
+            (r"\D", "٣", true),
+            (r"a\sb", "a\u{feff}b", true),
+            (r"a\sb", "a\u{85}b", false),
+            (r"a\Sb", "a\u{85}b", true),
+            (r"é\bx", "éx", true),
+            (r"a\bb", "ab", false),
+            (r"é\Bx", "éx", false),
+            (r"[\b]", "\u{8}", true),
+            (r"[\b]", "b", false),
+            (r"[\w.\-]+", "José", false),
+            (r"[[:alpha:]]", ":", true),
+            (r"[[:alpha:]]", "b", false),
+        ] {
+            assert_eq!(passes(pattern, text), javascript, "{pattern} on {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_the_agents_javascript_cannot_compile_holds_nothing_back() {
+        // JavaScript compiles none of these with the `v` flag OMP gives it, and OMP then takes
+        // any answer.
+        for (pattern, text) in [
+            (r"[\w.-]+", "José"),
+            (r"[\w-]+", "café"),
+            (r"[-\w]+", "١٢٣"),
+            (r"[a-z0-9-]+", "Hello World!"),
+            (r"[^/]+", "a/b"),
+            (r"[(]", "x"),
+            (r"[a..z]", "b"),
+            (r"[a~~b]", "x"),
+            (r"[a&&&b]", "x"),
+            (r"\-\d", "x"),
+            (r"\d+}", "x"),
+            (r"(?i)abc", "x"),
+            // The agent's engine refuses these; others take them.
+            (r"[A-Z[\p{L}--\p{Lu}]]+", "1"),
+            (r"[\d[b--c]]", "x"),
+            (r"[[a][b&&c]]", "x"),
+        ] {
+            assert!(passes(pattern, text), "{pattern} on {text:?}");
+        }
+        // Nested past what anything compiles, it is not read, and reading it cannot overflow.
+        for open in ["(", "["] {
+            let deep = format!("{}a", open.repeat(100_000));
+            let read = std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || passes(&deep, "anything"))
+                .expect("a thread")
+                .join();
+            assert!(matches!(read, Ok(true)), "{open} nested deep");
+        }
+    }
+
+    #[test]
+    fn an_address_is_whole_only_where_a_browser_reads_one() {
+        // What `URL.canParse`, the agent's own check, says of each.
+        for (url, browser) in [
+            ("https://example.com/page", true),
+            ("http://127.0.0.1:8080", true),
+            ("foo://a:99", true),
+            ("mailto:me@example.com", true),
+            ("file:///etc/hosts", true),
+            ("file://C:/x", true),
+            ("file://c|/x", true),
+            ("file://localhost/etc", true),
+            ("file:/etc/hosts", true),
+            ("file://[::1]/x", true),
+            ("example.com", false),
+            ("https://", false),
+            ("http://1.2.3.4.5/", false),
+            ("file://host:80/", false),
+            ("file://1.2.3.4.5/", false),
+            ("file://a%zz/", false),
+            ("file://me@host/", false),
+            (r"file:\\host:80\x", false),
+            ("file://[::1]:80/", false),
+        ] {
+            assert_eq!(is_url(url), browser, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_value_is_read_with_only_the_references_omp_decodes() {
+        let form = Form::parse(
+            r#"<form>
+<label>Size <select name="size"><option>&le; 10 GB</option><option>&gt; 10 GB</option></select></label>
+<fieldset><legend>Next?</legend>
+<label><input type="radio" name="next" value="up &rarr;" checked> Up</label>
+<label><input type="radio" name="next" value="R&amp;D &AMP; &Gt; &EACUTE; &#X41;&#128;&#0; &copy 2026"> Lab</label>
+</fieldset>
+</form>"#,
+        );
+        let mut answers = Answers::new(&form);
+        assert_eq!(
+            sent(&form, &mut answers),
+            Some(json!({ "size": "&le; 10 GB", "next": "up &rarr;" }))
+        );
+        answers.apply(Change::Pick(0, 1));
+        answers.apply(Change::Pick(1, 1));
+        assert_eq!(
+            sent(&form, &mut answers),
+            Some(json!({ "size": "> 10 GB", "next": "R&D & > é A\u{80}\u{fffd} &copy 2026" }))
+        );
     }
 
     #[test]

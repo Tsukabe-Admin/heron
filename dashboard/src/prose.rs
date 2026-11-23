@@ -19,6 +19,10 @@ use crate::look::{self, ON_VIEW, ON_VIEW_SOFT};
 const INDENT: f32 = look::S20;
 /// Room between two paragraphs, lists, tables or blocks of code.
 const BETWEEN: f32 = look::S12;
+/// How many quotes and items of lists are drawn one inside the other; deeper ones go on in the
+/// one around them. The window lays out a block inside another by calling itself, so with no
+/// end to it a line of a few thousand `>` would use up its stack and end it.
+const DEEPEST: usize = 16;
 
 /// `markdown` drawn in the view, in its full ink; `on_link` is what a click on a link sends.
 pub fn view<'a, Message: 'a>(markdown: &str, on_link: fn(String) -> Message) -> Element<'a, Message> {
@@ -71,6 +75,8 @@ struct Drawing<'a, Message> {
     /// For each list that is open, the number of its next item; `None` for bullets.
     lists: Vec<Option<u64>>,
     table: Option<Table<'a>>,
+    /// The quotes and items open past `DEEPEST`.
+    deeper: usize,
 }
 
 impl<'a, Message: 'a> Drawing<'a, Message> {
@@ -90,6 +96,7 @@ impl<'a, Message: 'a> Drawing<'a, Message> {
             code: None,
             lists: Vec::new(),
             table: None,
+            deeper: 0,
         }
     }
 
@@ -133,10 +140,7 @@ impl<'a, Message: 'a> Drawing<'a, Message> {
             }
             Tag::BlockQuote(_) => {
                 self.flush();
-                self.levels.push(Level {
-                    blocks: Vec::new(),
-                    bullet: None,
-                });
+                self.open(None);
             }
             Tag::CodeBlock(_) => {
                 self.flush();
@@ -155,10 +159,7 @@ impl<'a, Message: 'a> Drawing<'a, Message> {
                     }
                     _ => "•".to_owned(),
                 };
-                self.levels.push(Level {
-                    blocks: Vec::new(),
-                    bullet: Some(bullet),
-                });
+                self.open(Some(bullet));
             }
             Tag::Table(_) => {
                 self.flush();
@@ -198,8 +199,8 @@ impl<'a, Message: 'a> Drawing<'a, Message> {
                 }
             }
             TagEnd::BlockQuote(_) => {
-                self.flush();
-                let quote = self.levels.pop().map(|level| level.blocks).unwrap_or_default();
+                let Some(level) = self.close() else { return };
+                let quote = level.blocks;
                 let bar = container(space().width(look::S4 / 2.0).height(Fill))
                     .style(|_: &iced::Theme| container::Style::default().background(ON_VIEW_SOFT));
                 let quoted = row![bar, Column::with_children(quote).spacing(BETWEEN).width(Fill)]
@@ -215,8 +216,7 @@ impl<'a, Message: 'a> Drawing<'a, Message> {
                 self.lists.pop();
             }
             TagEnd::Item => {
-                self.flush();
-                let Some(level) = self.levels.pop() else { return };
+                let Some(level) = self.close() else { return };
                 let bullet = container(fact(level.bullet.unwrap_or_default())).width(INDENT);
                 let item = row![
                     bullet,
@@ -295,6 +295,30 @@ impl<'a, Message: 'a> Drawing<'a, Message> {
         }
     }
 
+    /// Starts a quote, or an item of a list with its `bullet`, inside the one open; past
+    /// `DEEPEST`, its blocks go on in that one.
+    fn open(&mut self, bullet: Option<String>) {
+        if self.levels.len() > DEEPEST {
+            self.deeper += 1;
+        } else {
+            self.levels.push(Level {
+                blocks: Vec::new(),
+                bullet,
+            });
+        }
+    }
+
+    /// Ends a quote or an item of a list: what it holds, or `None` when it went on in the one
+    /// around it.
+    fn close(&mut self) -> Option<Level<'a, Message>> {
+        self.flush();
+        if self.deeper > 0 {
+            self.deeper -= 1;
+            return None;
+        }
+        self.levels.pop()
+    }
+
     fn finish(mut self) -> Element<'a, Message> {
         self.flush();
         // Levels left open by text cut short are closed as they stand.
@@ -353,4 +377,77 @@ fn rule<'a, Message: 'a>() -> Element<'a, Message> {
         .style(|_: &iced::Theme| container::Style::default().background(look::GRID))
         .align_y(Center)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use iced_test::core::widget::Tree;
+
+    use super::*;
+
+    /// What `view` draws, as the tree of its widgets: each one holds the widgets inside it.
+    fn drawn(markdown: &str) -> Tree {
+        Tree::new(view::<()>(markdown, |_| ()))
+    }
+
+    /// How many widgets deep `tree` goes, counted without calling itself.
+    fn depth(tree: &Tree) -> usize {
+        let mut deepest = 0;
+        let mut open = vec![(tree, 1)];
+        while let Some((tree, depth)) = open.pop() {
+            deepest = deepest.max(depth);
+            open.extend(tree.children.iter().map(|child| (child, depth + 1)));
+        }
+        deepest
+    }
+
+    #[test]
+    fn a_paragraph_is_one_block_of_words() {
+        let tree = drawn("Done: **the picker** works,\nand `cargo test` passes.");
+        assert_eq!(tree.children.len(), 1);
+        assert!(tree.children[0].children.is_empty());
+        assert_eq!(drawn("One.\n\nTwo.\n\nThree.").children.len(), 3);
+        assert_eq!(
+            plain("## Done: **the picker** and `cargo test`"),
+            "Done: the picker and cargo test"
+        );
+    }
+
+    #[test]
+    fn an_item_of_a_list_is_its_bullet_beside_its_blocks() {
+        let tree = drawn("- one\n- two\n  - inside\n- three");
+        assert_eq!(tree.children.len(), 3);
+        // The bullet, and a column of what the item holds: its words, then the list in it.
+        let two = &tree.children[1];
+        assert_eq!(two.children.len(), 2);
+        assert_eq!(two.children[1].children.len(), 2);
+    }
+
+    #[test]
+    fn a_quote_is_its_blocks_beside_a_bar() {
+        let tree = drawn("> said once\n>\n> said twice\n\nafter it");
+        assert_eq!(tree.children.len(), 2);
+        let quote = &tree.children[0];
+        assert_eq!(quote.children.len(), 2);
+        assert_eq!(quote.children[1].children.len(), 2);
+    }
+
+    #[test]
+    fn a_block_of_code_is_one_block_with_no_markdown_read_in_it() {
+        let tree = drawn("Run:\n\n```sh\ncargo test\n\n# **not** a heading\n- not a list\n```\nDone.");
+        assert_eq!(tree.children.len(), 3);
+    }
+
+    #[test]
+    fn quotes_and_lists_with_no_end_are_drawn_only_so_deep() {
+        // On a thread with a small stack: the window's own is 8 MiB.
+        let depths = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| [">".repeat(100_000) + " deep", "- ".repeat(100_000) + "deep"].map(|text| depth(&drawn(&text))))
+            .unwrap()
+            .join()
+            .unwrap();
+        // The whole text; a row and a column for each quote or item; then the words.
+        assert_eq!(depths, [2 * DEEPEST + 2; 2]);
+    }
 }
