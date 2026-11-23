@@ -12,7 +12,7 @@
 #
 # Run it in a Tern tab: the sandboxes must then carry that tab's name.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 
 cargo build --quiet -p heron -p heron-server || exit 1
 dashboard=target/debug/heron
