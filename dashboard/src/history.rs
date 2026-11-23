@@ -1,4 +1,8 @@
 //! What the action log says happened, put back together: each tool call joined with its result.
+//!
+//! The log is moved aside at the end of each month. The window reads it through `audit::Tail`,
+//! whose first read reaches back into the month files too, so the list goes on past the start
+//! of a month, and a call made before it still meets its result written after.
 
 use std::time::{Duration, SystemTime};
 
@@ -380,5 +384,50 @@ mod tests {
         assert_eq!(running, Some("f"));
         history.absorb(vec![entry(8, json!({"event": "result", "call_id": "f", "tool": "snapshot", "env_id": "e", "ok": true, "ms": 900, "summary": "created snapshot mine of e"}))]);
         assert!(history.running_in("e", at(9)).is_none());
+    }
+
+    #[test]
+    fn the_list_goes_back_past_the_start_of_the_month() {
+        let dir = std::env::temp_dir().join(format!("heron-history-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |time: &str, mut event: Value| {
+            event["time"] = json!(time);
+            format!("{event}\n")
+        };
+        let call = |call_id: &str, command: &str| json!({"event": "call", "call_id": call_id, "session": "s", "client": "omp 1", "tool": "exec", "arguments": {"env_id": "e", "command": command}});
+        let result = |call_id: &str, code: u8| json!({"event": "result", "call_id": call_id, "tool": "exec", "env_id": "e", "ok": true, "ms": 60000, "summary": format!("exit code: {code}")});
+        let october = [
+            line("2026-10-31T23:00:00.000Z", call("a", "make")),
+            line("2026-10-31T23:01:00.000Z", result("a", 0)),
+            // Begun in October and over in November.
+            line("2026-10-31T23:59:30.000Z", call("b", "make test")),
+        ];
+        let november = [
+            line("2026-11-01T00:00:30.000Z", result("b", 2)),
+            line("2026-11-01T00:01:00.000Z", call("c", "ls")),
+            line("2026-11-01T00:01:01.000Z", result("c", 0)),
+        ];
+        std::fs::write(dir.join("actions-2026-10.jsonl"), october.concat()).unwrap();
+        std::fs::write(dir.join("actions.jsonl"), november.concat()).unwrap();
+
+        let mut history = History::default();
+        let mut log = heron_core::audit::Tail::at(dir.join("actions.jsonl"), u64::MAX);
+        history.absorb(log.read_new().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let said: Vec<(&str, Option<&str>)> = history
+            .of("e")
+            .map(|item| match item {
+                Item::Action(action) => match action.verdict(at(0)) {
+                    Verdict::ExitCode(code) => (action.what.as_str(), Some(code)),
+                    _ => (action.what.as_str(), None),
+                },
+                Item::Reaped { .. } => ("reaped", None),
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [("$ ls", Some("0")), ("$ make test", Some("2")), ("$ make", Some("0"))]
+        );
     }
 }
