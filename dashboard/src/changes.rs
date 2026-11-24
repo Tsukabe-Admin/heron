@@ -149,6 +149,36 @@ pub struct Comment {
     pub note: String,
 }
 
+/// What Undo puts a file back to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Back {
+    /// How it was before the agent started: its copy's start, or the snapshot taken then.
+    Start,
+    /// How it is on the user's branch, as last merged into the agent's copy.
+    Merged,
+    /// How it was at the folder's last commit: the user's own uncommitted edits go too.
+    LastCommit,
+}
+
+impl Back {
+    /// What `since` puts a file back to, for an agent whose copy started at `copy_base` (if
+    /// it has one).
+    pub fn of(since: &Since, copy_base: Option<&str>) -> Self {
+        match since {
+            Since::Start { commit, .. } if copy_base.is_some_and(|base| base != commit) => Self::Merged,
+            Since::Start { .. } => Self::Start,
+            Since::LastCommit { .. } | Since::Commit { .. } => Self::LastCommit,
+        }
+    }
+}
+
+/// A file put back with Undo, and to what.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PutBack {
+    pub path: String,
+    pub to: Back,
+}
+
 /// Takes a snapshot commit of `folder` at `refs/heron/<id>` without touching the user's index
 /// or `git status`, so changes made by an agent running without a copy can be diffed from start.
 pub fn snapshot(folder: &Path, id: &str) -> Result<String> {
@@ -187,6 +217,33 @@ pub fn snapshot(folder: &Path, id: &str) -> Result<String> {
 pub fn drop_snapshot(folder: &Path, id: &str) {
     let refname = format!("refs/heron/{id}");
     let _ = git::run(folder, &["update-ref", "-d", &refname]);
+}
+
+/// A start snapshot is never dropped as stale this many seconds after it was taken: it is made
+/// before its agent's report is written.
+const SNAPSHOT_GRACE: u64 = 5 * 60;
+
+/// Drops the start snapshots in `folder`'s project whose agent is gone (`live` says no) and that
+/// were taken more than a few minutes before `now` (seconds since 1970): each holds on to the
+/// project as it was, untracked files too.
+pub fn drop_stale_snapshots(folder: &Path, now: u64, live: impl Fn(&str) -> bool) {
+    let Ok(listed) = git::text(
+        folder,
+        &[
+            "for-each-ref",
+            "--format=%(refname:lstrip=2) %(creatordate:unix)",
+            "refs/heron",
+        ],
+    ) else {
+        return;
+    };
+    for line in listed.lines() {
+        let Some((id, at)) = line.split_once(' ') else { continue };
+        let taken = at.parse::<u64>().unwrap_or(u64::MAX);
+        if now.saturating_sub(taken) > SNAPSHOT_GRACE && !live(id) {
+            drop_snapshot(folder, id);
+        }
+    }
 }
 
 /// Checks whether a start snapshot ref exists for agent `id` in `folder`.
@@ -437,7 +494,7 @@ pub fn undo(since: &Since, file: &FileSum) -> Result<String> {
 
 /// Formats collected review comments, a general note, and any undone files into one message
 /// for the agent.
-pub fn comments_text(comments: &[Comment], general: &str, undone: &[String]) -> String {
+pub fn comments_text(comments: &[Comment], general: &str, undone: &[PutBack]) -> String {
     let mut out = String::new();
     if !comments.is_empty() {
         out.push_str("I looked at your changes. My comments:\n\n");
@@ -459,9 +516,15 @@ pub fn comments_text(comments: &[Comment], general: &str, undone: &[String]) -> 
     if !general.is_empty() {
         out.push_str(&format!("About all of it: {general}\n\n"));
     }
-    for path in undone {
+    for put in undone {
+        let when = match put.to {
+            Back::Start => "as it was before you started",
+            Back::Merged => "as it is on my branch, last merged into yours",
+            Back::LastCommit => "as it was at the last commit",
+        };
         out.push_str(&format!(
-            "I put back {path} as it was before you started. Do not change it again unless I ask.\n"
+            "I put back {} {when}. Do not change it again unless I ask.\n",
+            put.path
         ));
     }
     out.trim_end().to_owned()
@@ -548,6 +611,8 @@ pub fn parse_unified(text: &str, fallback_path: &str, max_lines: usize) -> Diff 
     let mut new_line = 0u32;
     let mut shown = 0usize;
     let mut omitted = 0u32;
+    // Past the cap, a hunk's lines are only counted, and a new hunk is not begun.
+    let mut past_cap = false;
 
     for raw in text.lines() {
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
@@ -559,10 +624,21 @@ pub fn parse_unified(text: &str, fallback_path: &str, max_lines: usize) -> Diff 
             status = Status::Renamed;
         } else if raw.starts_with("Binary files ") || raw == "GIT binary patch" {
             binary = true;
+        } else if raw.starts_with("diff ") {
+            // Another file's part begins: its headers are not lines of the hunk before.
+            if let Some(mut hunk) = current.take() {
+                mark_words(&mut hunk.lines);
+                hunks.push(hunk);
+            }
+            past_cap = false;
         } else if let Some(header) = raw.strip_prefix("@@ ") {
             if let Some(mut hunk) = current.take() {
                 mark_words(&mut hunk.lines);
                 hunks.push(hunk);
+            }
+            past_cap = shown >= max_lines;
+            if past_cap {
+                continue;
             }
             if let Some((os, oc, ns, nc)) = parse_hunk_header(header) {
                 old_line = os;
@@ -574,6 +650,10 @@ pub fn parse_unified(text: &str, fallback_path: &str, max_lines: usize) -> Diff 
                     new_count: nc,
                     lines: Vec::new(),
                 });
+            }
+        } else if past_cap {
+            if raw.starts_with([' ', '+', '-']) {
+                omitted += 1;
             }
         } else if let Some(hunk) = current.as_mut() {
             if shown >= max_lines {
@@ -910,13 +990,95 @@ mod tests {
                 note: "Make it 2.".to_owned(),
             }],
             "Run cargo test.",
-            &["src/look.rs".to_owned()],
+            &[
+                PutBack {
+                    path: "src/look.rs".to_owned(),
+                    to: Back::Start,
+                },
+                PutBack {
+                    path: "src/view.rs".to_owned(),
+                    to: Back::LastCommit,
+                },
+                PutBack {
+                    path: "src/git.rs".to_owned(),
+                    to: Back::Merged,
+                },
+            ],
         );
         assert!(text.contains("1. src/app.rs, line 42:"));
         assert!(text.contains("> let x = 1;"));
         assert!(text.contains("Make it 2."));
         assert!(text.contains("About all of it: Run cargo test."));
-        assert!(text.contains("I put back src/look.rs"));
+        assert!(text.contains("I put back src/look.rs as it was before you started."));
+        assert!(text.contains("I put back src/view.rs as it was at the last commit."));
+        assert!(text.contains("I put back src/git.rs as it is on my branch, last merged into yours."));
+        // What Undo puts back follows what the changes are counted since.
+        let start = |commit: &str| Since::Start {
+            folder: "/p".into(),
+            commit: commit.to_owned(),
+        };
+        assert_eq!(Back::of(&start("a1"), Some("a1")), Back::Start);
+        assert_eq!(Back::of(&start("b2"), Some("a1")), Back::Merged);
+        assert_eq!(Back::of(&start("b2"), None), Back::Start);
+        let last = Since::LastCommit { folder: "/p".into() };
+        assert_eq!(Back::of(&last, None), Back::LastCommit);
+    }
+
+    /// A path is that one file, also with `[`, `*` or `?` in it: putting back `app/[id]/page.tsx`
+    /// leaves `app/i/page.tsx` alone, as its diff does, and a new file's undo unstages no other.
+    #[test]
+    fn a_path_with_glob_characters_names_only_itself() {
+        let repo = init_repo("literal");
+        for folder in ["app/[id]", "app/i"] {
+            fs::create_dir_all(repo.join(folder)).unwrap();
+            fs::write(repo.join(folder).join("page.tsx"), "first\n").unwrap();
+        }
+        git::run(&repo, &["add", "-A"]).unwrap();
+        git::run(&repo, &["commit", "-q", "-m", "pages"]).unwrap();
+        fs::write(repo.join("app/[id]/page.tsx"), "agent\n").unwrap();
+        fs::write(repo.join("app/i/page.tsx"), "yours\n").unwrap();
+        fs::write(repo.join("app/[id]/extra.tsx"), "agent's new file\n").unwrap();
+        fs::write(repo.join("app/i/extra.tsx"), "your new file\n").unwrap();
+        git::run(&repo, &["add", "app/i/extra.tsx"]).unwrap();
+
+        let since = Since::LastCommit { folder: repo.clone() };
+        let sum = summary(&since, None, None).unwrap();
+        let file = |path: &str| sum.files.iter().find(|f| f.path == path).unwrap().clone();
+        let d = diff(&since, "app/[id]/page.tsx", None, DEFAULT_CAP).unwrap();
+        let lines: Vec<&str> = d.hunks.iter().flat_map(|h| &h.lines).map(|l| l.text.as_str()).collect();
+        assert_eq!(lines, ["first", "agent"]);
+
+        undo(&since, &file("app/[id]/page.tsx")).unwrap();
+        undo(&since, &file("app/[id]/extra.tsx")).unwrap();
+        assert_eq!(fs::read_to_string(repo.join("app/[id]/page.tsx")).unwrap(), "first\n");
+        assert!(!repo.join("app/[id]/extra.tsx").exists());
+        assert_eq!(fs::read_to_string(repo.join("app/i/page.tsx")).unwrap(), "yours\n");
+        let staged = git::text(&repo, &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(staged, "app/i/extra.tsx");
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// A start snapshot whose agent is gone is dropped, but not one just taken: its agent's
+    /// report is written after it.
+    #[test]
+    fn stale_start_snapshots_are_dropped_and_fresh_or_live_ones_kept() {
+        let repo = init_repo("stale");
+        for id in ["gone1", "live1"] {
+            snapshot(&repo, id).unwrap();
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        drop_stale_snapshots(&repo, now, |_| false);
+        assert!(
+            has_snapshot(&repo, "gone1").is_some(),
+            "a snapshot just taken was dropped"
+        );
+        drop_stale_snapshots(&repo, now + 3600, |id| id == "live1");
+        assert!(has_snapshot(&repo, "gone1").is_none());
+        assert!(has_snapshot(&repo, "live1").is_some());
+        let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]
@@ -928,6 +1090,11 @@ mod tests {
         let parsed = parse_unified(&big, "big.txt", 5);
         assert_eq!(parsed.hunks[0].lines.len(), 5);
         assert_eq!(parsed.cut, Some(15));
+        // A hunk that begins past the cap is counted, not shown as an empty box.
+        let two = "@@ -1,3 +1,3 @@\n+a\n+b\n+c\n@@ -10,2 +10,2 @@\n+d\n+e\n";
+        let parsed = parse_unified(two, "two.txt", 3);
+        assert_eq!(parsed.hunks.len(), 1);
+        assert_eq!(parsed.cut, Some(2));
 
         let bin = parse_unified("Binary files a/x.png and b/x.png differ\n", "x.png", 10);
         assert!(bin.binary);

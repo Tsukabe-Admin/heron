@@ -346,8 +346,7 @@ pub fn keep(id: &str, folder: &str, harness: &str, model: &str) -> Result<()> {
     }
     let status = omp.wait();
     if keeper.ending.load(Ordering::SeqCst) {
-        let _ = fs::remove_file(&keeper.report_file);
-        let _ = fs::remove_file(&keeper.socket_file);
+        keeper.clear_away();
         return Ok(());
     }
     let words = last_words
@@ -403,6 +402,15 @@ impl Keeper {
         }
         self.save();
         let _ = fs::remove_file(&self.socket_file);
+    }
+
+    /// The window asked for the end: nothing is left behind, its start snapshot neither, which
+    /// the window drops only with a report it finds.
+    fn clear_away(&self) {
+        let _ = fs::remove_file(&self.report_file);
+        let _ = fs::remove_file(&self.socket_file);
+        let report = self.report.lock().expect("a thread holding the report panicked");
+        crate::changes::drop_snapshot(Path::new(&report.folder), &report.id);
     }
 
     fn send(&self, frame: Value) -> Result<()> {
@@ -561,5 +569,37 @@ mod tests {
         );
         assert_eq!(report.said.as_deref(), Some("It stopped on an error: overloaded"));
         assert_eq!(report.phase, Phase::Waiting);
+    }
+
+    /// An agent the window ends leaves nothing behind: its report, its socket, and its start
+    /// snapshot, which the window can no longer drop once the report is gone.
+    #[test]
+    fn an_agent_ended_from_the_window_leaves_no_start_snapshot() {
+        let dir = std::env::temp_dir().join(format!("heron-worker-clear-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let alone = [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_SYSTEM", "/dev/null")];
+        crate::git::run_env(&dir, &["init", "-q", "-b", "main"], &alone, None).unwrap();
+        fs::write(dir.join("a.txt"), "a\n").unwrap();
+        crate::changes::snapshot(&dir, "ab12").unwrap();
+        let files = dir.join("state");
+        fs::create_dir_all(&files).unwrap();
+        let (report_file, socket_file) = (report_file(&files, "ab12"), socket_file(&files, "ab12"));
+        fs::write(&report_file, "{}").unwrap();
+        fs::write(&socket_file, "").unwrap();
+        let keeper = Keeper {
+            report: Mutex::new(Report {
+                folder: dir.to_string_lossy().into_owned(),
+                ..report()
+            }),
+            input: Mutex::new(None),
+            ending: AtomicBool::new(true),
+            report_file: report_file.clone(),
+            socket_file: socket_file.clone(),
+        };
+        keeper.clear_away();
+        assert!(!report_file.exists() && !socket_file.exists());
+        assert!(crate::changes::has_snapshot(&dir, "ab12").is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

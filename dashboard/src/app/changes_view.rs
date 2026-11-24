@@ -14,20 +14,24 @@ use iced::{
     },
 };
 
-use super::{App, Message, Open, VIEW_PAD, WIDE, background, heading, link, press, show_in_tern};
+use super::{App, Message, Open, VIEW_PAD, WIDE, background, heading, link, press, show_in_tern, warned};
 use crate::{
-    changes::{self, Comment, DEFAULT_CAP, Diff, FileSum, Hunk, Line, LineKind, Since, Status, Summary},
-    copy::Copy as WorkCopy,
+    changes::{self, Back, Comment, DEFAULT_CAP, Diff, FileSum, Hunk, Line, LineKind, PutBack, Since, Status, Summary},
     look::{self, ON_VIEW, ON_VIEW_SOFT, Press, fact, title, typed},
     model::Detail,
-    view::{Seen, Want},
+    view::{self, Changed, Seen, Want},
     worker::Order,
 };
 
-/// State of the Changes page while `Open::Changes(item)` is open.
+/// State of the Changes page of one agent. It stays while the page is closed, so that what was
+/// typed and put back is still there when it is opened again; it goes when another agent's
+/// page is opened.
 #[derive(Default)]
 pub struct Page {
-    /// Selected file path in the files list.
+    /// The item id of the agent whose changes these are.
+    pub item: Option<String>,
+    /// The file shown: picked in the files list, or the first one shown, so that it stays when
+    /// the list is read again in another order.
     pub open_file: Option<String>,
     /// Selected commit SHA when browsing one of the agent's commits (`Since::Commit`).
     pub open_commit: Option<String>,
@@ -44,7 +48,7 @@ pub struct Page {
     /// "About all of it" general comment at the foot.
     pub general: String,
     /// Files undone in this review session (added as notes when sending comments).
-    pub undone: Vec<String>,
+    pub undone: Vec<PutBack>,
     /// Pending Undo confirmation: file waiting for "Yes, undo it" / "No".
     pub undoing: Option<FileSum>,
     /// Outcome words shown at the top (e.g. "Sent.", "Copied.", undo result, error).
@@ -54,11 +58,28 @@ pub struct Page {
 }
 
 impl Page {
-    pub fn reset(&mut self) {
-        *self = Self {
-            line_cap: DEFAULT_CAP,
-            ..Self::default()
-        };
+    /// Opens the page of the agent `item`: as it was left when it is the same agent's, empty
+    /// otherwise. A question that waited on a yes, and the words of the last thing done, go.
+    pub fn enter(&mut self, item: &str) {
+        if self.item.as_deref() == Some(item) {
+            self.undoing = None;
+            self.note = None;
+        } else {
+            *self = Self {
+                item: Some(item.to_owned()),
+                line_cap: DEFAULT_CAP,
+                ..Self::default()
+            };
+        }
+    }
+
+    /// The file shown of `summary`: the one picked, else the first not made by a program.
+    pub fn shown<'a>(&self, summary: &'a Summary) -> Option<&'a FileSum> {
+        self.open_file
+            .as_deref()
+            .and_then(|path| summary.files.iter().find(|f| f.path == path))
+            .or_else(|| summary.files.iter().find(|f| !f.is_generated()))
+            .or_else(|| summary.files.first())
     }
 
     pub fn pending_count(&self) -> usize {
@@ -87,13 +108,22 @@ pub enum Act {
     RemoveComment(usize),
     GeneralText(String),
     SendComments,
-    CommentsSent(Result<String, String>),
+    /// Whether the comments reached the agent `item` (whose page sent them).
+    CommentsSent(String, Result<String, String>),
     CopyComments,
     ShowInTern(u64),
+    /// Whether Tern showed the agent's tab: only words, nothing typed is touched.
+    Shown(Result<String, String>),
     AskUndo(FileSum),
     ConfirmUndo,
     CancelUndo,
-    Undone(String, Result<String, String>),
+    /// How putting back `path` (to `to`) on the page of `item` went.
+    Undone {
+        item: String,
+        path: String,
+        to: Back,
+        result: Result<String, String>,
+    },
 }
 
 impl App {
@@ -122,7 +152,7 @@ impl App {
         };
         let mut wants = vec![changed_want.clone()];
         if let Some(Seen::Changed(changed)) = self.seen.get(&changed_want) {
-            let (since, summary) = (&changed.since, &changed.summary);
+            let since = &changed.since;
             let active_since = match &self.changes_page.open_commit {
                 Some(sha) => Since::Commit {
                     folder: since.folder().to_path_buf(),
@@ -130,14 +160,7 @@ impl App {
                 },
                 None => since.clone(),
             };
-            let selected = self
-                .changes_page
-                .open_file
-                .as_deref()
-                .and_then(|path| summary.files.iter().find(|f| f.path == path))
-                .or_else(|| summary.files.iter().find(|f| !f.is_generated()))
-                .or_else(|| summary.files.first());
-            if let Some(file) = selected {
+            if let Some(file) = self.changes_page.shown(&changed.summary) {
                 let cap = self.changes_page.line_cap.max(DEFAULT_CAP);
                 wants.push(Want::Diff {
                     since: active_since,
@@ -150,8 +173,8 @@ impl App {
         wants
     }
 
-    /// Reads the cached `(Since, Option<Copy>, Summary)` for `item`, if already loaded.
-    pub(super) fn changed_of(&self, item: &crate::model::Item) -> Option<(&Since, Option<&WorkCopy>, &Summary)> {
+    /// What `item` changed, as last read, if it has been.
+    pub(super) fn changed_of(&self, item: &crate::model::Item) -> Option<&Changed> {
         let Detail::Agent {
             folder: Some(folder),
             session_file,
@@ -167,8 +190,25 @@ impl App {
             session_file: session_file.clone(),
         };
         match self.seen.get(&want) {
-            Some(Seen::Changed(changed)) => Some((&changed.since, changed.copy.as_ref(), &changed.summary)),
+            Some(Seen::Changed(changed)) => Some(changed),
             _ => None,
+        }
+    }
+
+    /// Keeps the file the open Changes page shows when what the agent changed is read again:
+    /// in another order, or without the file shown (put back), which then gives way to the
+    /// first.
+    pub(super) fn pin_shown_file(&mut self) {
+        let Some(Open::Changes(item_id)) = &self.open else {
+            return;
+        };
+        let shown = self
+            .find(item_id)
+            .and_then(|item| self.changed_of(item))
+            .and_then(|changed| self.changes_page.shown(&changed.summary))
+            .map(|file| file.path.clone());
+        if shown.is_some() {
+            self.changes_page.open_file = shown;
         }
     }
 
@@ -270,7 +310,7 @@ impl App {
                 let Some(worker_id) = worker_id else {
                     return Task::none();
                 };
-                let keeper = self.keeper;
+                let (item, keeper) = (item_id.clone(), self.keeper);
                 self.changes_page.note = Some("Sending comments…".to_owned());
                 Task::perform(
                     background(move || {
@@ -278,10 +318,12 @@ impl App {
                             .map(|()| "Sent.".to_owned())
                             .map_err(|error| format!("Could not send comments: {error:#}"))
                     }),
-                    |result| Message::Changes(Act::CommentsSent(result)),
+                    move |result| Message::Changes(Act::CommentsSent(item, result)),
                 )
             }
-            Act::CommentsSent(result) => {
+            // Only on the page that sent them: another agent's page holds its own.
+            Act::CommentsSent(item, _) if self.changes_page.item.as_ref() != Some(&item) => Task::none(),
+            Act::CommentsSent(_, result) => {
                 match result {
                     Ok(words) => {
                         self.changes_page.comments.clear();
@@ -309,8 +351,12 @@ impl App {
                 clipboard::write(text)
             }
             Act::ShowInTern(pane) => Task::perform(background(move || show_in_tern(pane)), |result| {
-                Message::Changes(Act::CommentsSent(result.map(|_| "Shown in Tern.".to_owned())))
+                Message::Changes(Act::Shown(result))
             }),
+            Act::Shown(result) => {
+                self.changes_page.note = Some(result.map_or_else(|problem| problem, |_| "Shown in Tern.".to_owned()));
+                Task::none()
+            }
             Act::AskUndo(file) => {
                 self.changes_page.undoing = Some(file);
                 Task::none()
@@ -326,28 +372,27 @@ impl App {
                 let Some(Open::Changes(item_id)) = &self.open else {
                     return Task::none();
                 };
-                let Some(item) = self.find(item_id) else {
+                let Some(changed) = self.find(item_id).and_then(|item| self.changed_of(item)) else {
                     return Task::none();
                 };
-                let Some((since, ..)) = self.changed_of(item) else {
-                    return Task::none();
-                };
-                let since = since.clone();
-                let path = file.path.clone();
-                let undoer = self.undoer;
+                let (since, to) = (changed.since.clone(), changed.back());
+                let (item, path, undoer) = (item_id.clone(), file.path.clone(), self.undoer);
                 self.changes_page.note = Some(format!("Putting back {path}…"));
                 Task::perform(
                     background(move || undoer(&since, &file).map_err(|error| format!("{error:#}"))),
-                    move |result| Message::Changes(Act::Undone(path, result)),
+                    move |result| Message::Changes(Act::Undone { item, path, to, result }),
                 )
             }
-            Act::Undone(path, result) => {
+            Act::Undone { item, .. } if self.changes_page.item.as_ref() != Some(&item) => Task::none(),
+            Act::Undone { path, to, result, .. } => {
                 match result {
                     Ok(words) => {
-                        if !self.changes_page.undone.contains(&path) {
-                            self.changes_page.undone.push(path);
+                        if !self.changes_page.undone.iter().any(|put| put.path == path) {
+                            self.changes_page.undone.push(PutBack { path, to });
                         }
                         self.changes_page.note = Some(words);
+                        // What it changed is read again at once, so the file leaves the list.
+                        view::look_at_changes_again();
                     }
                     Err(problem) => {
                         self.changes_page.note = Some(problem);
@@ -401,15 +446,21 @@ impl App {
         ));
 
         let subtitle = match changed {
-            Some((since, copy, summary)) => {
-                let (add, rem) = summary.totals();
-                let origin = match (copy, since) {
-                    (Some(copy), _) => format!("Since it started, in its own copy of {}.", copy.project_name()),
-                    (None, Since::Start { .. }) => "Since it started.".to_owned(),
-                    (None, Since::LastCommit { .. }) => "Since the last commit in this folder.".to_owned(),
-                    (None, Since::Commit { sha, .. }) => format!("Commit {}.", &sha[..sha.len().min(7)]),
+            Some(changed) => {
+                let (add, rem) = changed.summary.totals();
+                let origin = match (&changed.copy, &changed.since, changed.back()) {
+                    (Some(copy), _, Back::Merged) => {
+                        format!(
+                            "Since your branch was last merged into its own copy of {}.",
+                            copy.project_name()
+                        )
+                    }
+                    (Some(copy), ..) => format!("Since it started, in its own copy of {}.", copy.project_name()),
+                    (None, Since::Start { .. }, _) => "Since it started.".to_owned(),
+                    (None, Since::LastCommit { .. }, _) => "Since the last commit in this folder.".to_owned(),
+                    (None, Since::Commit { sha, .. }, _) => format!("Commit {}.", &sha[..sha.len().min(7)]),
                 };
-                format!("{origin} {} files, +{add} −{rem}.", summary.files.len())
+                format!("{origin} {} files, +{add} −{rem}.", changed.summary.files.len())
             }
             None => "Reading what changed…".to_owned(),
         };
@@ -442,16 +493,20 @@ impl App {
             page = page.push(fact(note.as_str(), ON_VIEW).wrapping(Wrapping::Word));
         }
 
-        let Some((since, copy, summary)) = changed else {
+        let Some(changed) = changed else {
             return container(page.padding(VIEW_PAD))
                 .width(Fill)
                 .height(Fill)
                 .style(look::view)
                 .into();
         };
+        let summary = &changed.summary;
+        if let Some(problem) = &changed.problem {
+            page = page.push(warned(problem.clone()));
+        }
 
         if !summary.escaped.is_empty() {
-            page = page.push(super::warned(format!(
+            page = page.push(warned(format!(
                 "It also changed {} file(s) in your own folder: {}",
                 summary.escaped.len(),
                 summary.escaped.join(", ")
@@ -478,7 +533,9 @@ impl App {
         }
 
         if summary.files.is_empty() {
-            page = page.push(fact("No files changed yet.", ON_VIEW_SOFT));
+            if changed.problem.is_none() {
+                page = page.push(fact("No files changed yet.", ON_VIEW_SOFT));
+            }
             return container(page.padding(VIEW_PAD))
                 .width(Fill)
                 .height(Fill)
@@ -486,17 +543,10 @@ impl App {
                 .into();
         }
 
-        let selected = self
-            .changes_page
-            .open_file
-            .as_deref()
-            .and_then(|path| summary.files.iter().find(|f| f.path == path))
-            .or_else(|| summary.files.iter().find(|f| !f.is_generated()))
-            .or_else(|| summary.files.first());
-
+        let selected = self.changes_page.shown(summary);
         let wide = width >= WIDE;
         let files_pane = self.changes_files_pane(summary, selected.map(|f| f.path.as_str()));
-        let diff_pane = self.changes_diff_pane(since, copy, selected, worker.is_some(), !wide);
+        let diff_pane = self.changes_diff_pane(changed, selected, !wide);
 
         let body: Element<'a, Message> = if wide {
             row![
@@ -604,10 +654,8 @@ impl App {
 
     fn changes_diff_pane<'a>(
         &'a self,
-        since: &'a Since,
-        _copy: Option<&'a WorkCopy>,
+        changed: &'a Changed,
         selected: Option<&'a FileSum>,
-        is_heron_agent: bool,
         narrow: bool,
     ) -> Element<'a, Message> {
         let mut col = Column::new().spacing(look::S12);
@@ -618,6 +666,7 @@ impl App {
             return col.push(fact("Pick a file to see what changed.", ON_VIEW_SOFT)).into();
         };
 
+        let since = &changed.since;
         let active_since = match &self.changes_page.open_commit {
             Some(sha) => Since::Commit {
                 folder: since.folder().to_path_buf(),
@@ -645,18 +694,20 @@ impl App {
         }
         col = col.push(head);
 
-        // Ask-first confirmation for Undo.
+        // Ask-first confirmation for Undo, in words of what it really puts back.
         if let Some(undoing) = &self.changes_page.undoing
             && undoing.path == file.path
         {
-            let question = match is_heron_agent {
-                true => format!(
-                    "Put back {} as it was before it started? What it changed in this file is lost.",
-                    file.path
+            let path = &file.path;
+            let question = match changed.back() {
+                Back::Start => {
+                    format!("Put back {path} as it was before it started? What it changed in this file is lost.")
+                }
+                Back::Merged => format!(
+                    "Put back {path} as it is on your branch, as last merged into its copy? What it changed in this file is lost."
                 ),
-                false => format!(
-                    "Put back {} as it was at the last commit? Every change made to it since, the agent's and yours, is lost.",
-                    file.path
+                Back::LastCommit => format!(
+                    "Put back {path} as it was at the last commit? Every change made to it since is lost: the agent's, and your own uncommitted edits to it too."
                 ),
             };
             col = col.push(look::sunk(

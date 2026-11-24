@@ -15,15 +15,18 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::git;
+use crate::{changes, git};
 
 /// Build folders tried for instant reflink copying into a new copy.
 const BUILD_DIRS: [&str; 2] = ["target", "node_modules"];
 /// Default ignored-file patterns when the repo has no `.worktreeinclude`.
 const DEFAULT_INCLUDE: &str = ".env*\n";
+/// A copy made this many seconds ago or less is never taken for one no agent works in: its
+/// record is written before the copy is made, and its agent's report only after.
+const MAKING: u64 = 5 * 60;
 
 /// A record of an agent's own copy of a git project.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -70,6 +73,35 @@ impl Copy {
             .unwrap_or("project")
             .to_owned()
     }
+
+    /// Since when its changes count: the commit it started from or, once your branch was
+    /// merged into it, the newest commit of your branch it holds, so that your own commits are
+    /// never shown as its work.
+    pub fn since(&self) -> changes::Since {
+        changes::Since::Start {
+            folder: self.work_dir(),
+            commit: self.merged_base().unwrap_or_else(|| self.base.clone()),
+        }
+    }
+
+    /// Where it and your branch (the one your folder is on, else the one it started from) meet,
+    /// when that is later than where it started: a branch rewritten since says nothing.
+    fn merged_base(&self) -> Option<String> {
+        let yours = git::text(&self.repo, &["symbolic-ref", "--short", "-q", "HEAD"])
+            .ok()
+            .or_else(|| self.base_branch.clone())?;
+        let met = git::text(&self.path, &["merge-base", "HEAD", &format!("refs/heads/{yours}")]).ok()?;
+        let later =
+            met != self.base && git::run(&self.path, &["merge-base", "--is-ancestor", &self.base, &met]).is_ok();
+        later.then_some(met)
+    }
+}
+
+/// A copy no agent works in, and how many files it changed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Orphan {
+    pub copy: Copy,
+    pub files: usize,
 }
 
 /// How an agent's copy ended.
@@ -126,8 +158,11 @@ pub fn copies_dir() -> Result<PathBuf> {
 
 /// Reads the copy record for agent `id`, if one exists.
 pub fn record(id: &str) -> Option<Copy> {
-    let file = records_dir().ok()?.join(format!("{id}.json"));
-    serde_json::from_slice(&fs::read(file).ok()?).ok()
+    record_in(&records_dir().ok()?, id)
+}
+
+fn record_in(dir: &Path, id: &str) -> Option<Copy> {
+    serde_json::from_slice(&fs::read(dir.join(format!("{id}.json"))).ok()?).ok()
 }
 
 /// All copy records on disk.
@@ -229,6 +264,13 @@ pub fn make_in(id: &str, folder: &Path, task: &str, rec_dir: &Path, wt_dir: &Pat
     let base = info
         .head
         .context("this git project has no commits yet, so it cannot be copied")?;
+    // The agent works in the picked subfolder of its copy, which holds only what git holds.
+    if let Some(sub) = info.sub.to_str().filter(|sub| !sub.is_empty()) {
+        ensure!(
+            git::run(&info.repo, &["cat-file", "-e", &format!("{base}:{sub}")]).is_ok(),
+            "The folder {sub} is not in the project's last commit (it is new, or git ignores it), so a copy of the project would not have it. Commit it first, or switch off \"Its own copy\"."
+        );
+    }
     let branch = branch_name(task, id);
     let repo_name = info.repo.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
     let short_id: String = id.chars().take(4).collect();
@@ -295,7 +337,13 @@ fn list_copy_candidates(repo: &Path) -> Vec<String> {
             ],
         )
         && !others.is_empty()
-        && let Ok(ignored) = git::run_env(repo, &["check-ignore", "-z", "--stdin"], &[], Some(&others))
+        // `check-ignore` refuses literal pathspecs; the names it is given are exact anyway.
+        && let Ok(ignored) = git::run_env(
+            repo,
+            &["check-ignore", "-z", "--stdin"],
+            &[("GIT_LITERAL_PATHSPECS", "0")],
+            Some(&others),
+        )
     {
         for raw in ignored.split(|&b| b == 0).filter(|s| !s.is_empty()) {
             let rel = String::from_utf8_lossy(raw).trim_end_matches('/').to_owned();
@@ -385,6 +433,19 @@ pub fn finish_in(
         .write(true)
         .open(&lock_path)?;
     ensure!(lock_file.try_lock().is_ok(), "this copy is already being finished");
+    // What the window showed may be old: another window, or a click on a list drawn before
+    // the copy was finished, must not throw away a branch that was kept.
+    let now = record_in(rec_dir, &copy.id);
+    if now.as_ref() != Some(copy) {
+        let _ = fs::remove_file(&lock_path);
+        bail!(match now {
+            Some(Copy { finished: Some(_), .. }) => {
+                "Its copy was already brought in, kept or thrown away: nothing was done."
+            }
+            Some(_) => "Its copy changed since this was shown: nothing was done. Look at it again, then choose.",
+            None => "Its copy is no longer known to Heron: nothing was done.",
+        });
+    }
 
     let result = match how {
         Finish::BringIn => bring_in(copy, task, rec_dir, end_agent),
@@ -423,13 +484,17 @@ fn bring_in(copy: &Copy, task: &str, rec_dir: &Path, end_agent: impl FnOnce() ->
     // If target moved since the copy started, merge target into the copy first so conflicts stay
     // in the copy where the agent can resolve them.
     let is_ancestor = git::run(&copy.path, &["merge-base", "--is-ancestor", &target, "HEAD"]).is_ok();
-    if !is_ancestor && git::run(&copy.path, &["merge", "--no-edit", &target]).is_err() {
-        let conflicted = git::text(&copy.path, &["diff", "--name-only", "--diff-filter=U"])
+    if !is_ancestor && let Err(error) = git::run(&copy.path, &["merge", "--no-edit", &target]) {
+        let conflicted: Vec<String> = git::text(&copy.path, &["diff", "--name-only", "--diff-filter=U"])
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
             .collect();
         let _ = git::run(&copy.path, &["merge", "--abort"]);
+        // A merge that failed with no file in conflict is not one the agent can fix.
+        if conflicted.is_empty() {
+            bail!("Could not merge {target} into its copy: {error:#}");
+        }
         return Ok(Outcome::Conflict {
             target,
             files: conflicted,
@@ -498,7 +563,10 @@ fn throw_away(copy: &Copy, rec_dir: &Path, end_agent: impl FnOnce() -> Result<()
     let mut done = copy.clone();
     done.finished = Some(Finished::ThrownAway);
     save_in(rec_dir, &done)?;
-    Ok(Outcome::Done("Thrown away.".to_owned()))
+    Ok(Outcome::Done(format!(
+        "Thrown away: its copy and the branch {} are gone.",
+        copy.branch
+    )))
 }
 
 fn remove_worktree(repo: &Path, path: &Path) -> Result<()> {
@@ -514,17 +582,20 @@ fn remove_worktree(repo: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Finds unfinished copies whose agent report no longer exists (orphans), and marks copies
-/// whose folder was deleted by hand as `Gone` after pruning them in git.
-pub fn sweep(live_worker_ids: &std::collections::HashSet<String>) -> Vec<Copy> {
+/// Finds unfinished copies no agent works in (orphans), newest first, each with how many files
+/// it changed, and marks copies whose folder was deleted by hand as `Gone` after pruning them in
+/// git. An agent works in a copy while its report is there or its keeper runs.
+pub fn sweep() -> Vec<Orphan> {
     let Ok(dir) = records_dir() else { return Vec::new() };
-    sweep_in(&dir, live_worker_ids)
+    sweep_in(&dir, heron_core::incus::now(), crate::sources::workers::is_live)
 }
 
-fn sweep_in(rec_dir: &Path, live_worker_ids: &std::collections::HashSet<String>) -> Vec<Copy> {
+/// `sweep` over the records in `rec_dir` at `now` (seconds since 1970), with `live` telling
+/// whether the agent of an id still works.
+fn sweep_in(rec_dir: &Path, now: u64, live: impl Fn(&str) -> bool) -> Vec<Orphan> {
     let mut orphans = Vec::new();
     for mut copy in records_in(rec_dir) {
-        if copy.finished.is_some() {
+        if copy.finished.is_some() || now.saturating_sub(copy.made_at) <= MAKING {
             continue;
         }
         if !copy.path.exists() {
@@ -536,11 +607,12 @@ fn sweep_in(rec_dir: &Path, live_worker_ids: &std::collections::HashSet<String>)
             let _ = save_in(rec_dir, &copy);
             continue;
         }
-        if !live_worker_ids.contains(&copy.id) {
-            orphans.push(copy);
+        if !live(&copy.id) {
+            let files = changes::summary(&copy.since(), None, None).map_or(0, |summary| summary.files.len());
+            orphans.push(Orphan { copy, files });
         }
     }
-    orphans.sort_by_key(|c| std::cmp::Reverse(c.made_at));
+    orphans.sort_by_key(|orphan| std::cmp::Reverse(orphan.copy.made_at));
     orphans
 }
 
@@ -561,7 +633,6 @@ pub fn agent_note(copy: &Copy) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     fn temp_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
         let base = std::env::temp_dir().join(format!("heron-copy-{tag}-{}", std::process::id()));
@@ -639,16 +710,110 @@ mod tests {
         assert!(matches!(outcome, Outcome::Done(_)));
         assert!(!copy2.path.exists());
         assert!(git::run(&repo, &["rev-parse", "--verify", &copy2.branch]).is_ok());
+        // A second click on what was shown before it was kept, as from another window: refused,
+        // and the kept branch stays.
+        let stale = finish_in(&copy2, Finish::ThrowAway, "Edit hello", &rec, || Ok(())).unwrap_err();
+        assert!(
+            format!("{stale:#}").contains("already brought in, kept or thrown away"),
+            "{stale:#}"
+        );
+        assert!(git::run(&repo, &["rev-parse", "--verify", &copy2.branch]).is_ok());
 
         // 4. Throw away removes both worktree and branch.
         let copy3 = make_in("ee55ff66", &repo, "Throwaway", &rec, &wt).unwrap();
-        let orphans = sweep_in(&rec, &HashSet::new());
+        let orphans = sweep_in(&rec, copy3.made_at + 3600, |_| false);
         assert_eq!(orphans.len(), 1);
         let outcome = finish_in(&copy3, Finish::ThrowAway, "Throwaway", &rec, || Ok(())).unwrap();
         assert!(matches!(outcome, Outcome::Done(_)));
         assert!(!copy3.path.exists());
         assert!(git::run(&repo, &["rev-parse", "--verify", &copy3.branch]).is_err());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A copy is one no agent works in only once it is a few minutes old and its agent is gone;
+    /// it then says how many files it changed.
+    #[test]
+    fn a_copy_being_made_or_worked_in_is_not_an_orphan() {
+        let (base, repo, parent) = temp_dirs("sweep");
+        let (rec, wt) = (parent.join("records"), parent.join("copies"));
+        let copy = make_in("ab12cd34", &repo, "Two files", &rec, &wt).unwrap();
+        fs::write(copy.path.join("one.txt"), "1\n").unwrap();
+        fs::write(copy.path.join("hello.txt"), "changed\n").unwrap();
+        let later = copy.made_at + 3600;
+
+        assert!(
+            sweep_in(&rec, copy.made_at + 1, |_| false).is_empty(),
+            "a copy being made"
+        );
+        assert!(
+            sweep_in(&rec, later, |id| id == "ab12cd34").is_empty(),
+            "a copy worked in"
+        );
+        let orphans = sweep_in(&rec, later, |_| false);
+        assert_eq!(orphans, [Orphan { copy, files: 2 }]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// After your branch was merged into the copy, your own commits there are not its work.
+    #[test]
+    fn your_commits_merged_into_a_copy_are_not_shown_as_its_work() {
+        let (base, repo, parent) = temp_dirs("merged");
+        let copy = make_in(
+            "ab12cd34",
+            &repo,
+            "Greet",
+            &parent.join("records"),
+            &parent.join("copies"),
+        )
+        .unwrap();
+        fs::write(copy.path.join("greet.txt"), "hi\n").unwrap();
+        git::run(&copy.path, &["add", "greet.txt"]).unwrap();
+        git::run(&copy.path, &["commit", "-q", "-m", "greet"]).unwrap();
+        fs::write(repo.join("yours.txt"), "mine\n").unwrap();
+        git::run(&repo, &["add", "yours.txt"]).unwrap();
+        git::run(&repo, &["commit", "-q", "-m", "yours"]).unwrap();
+        git::run(&copy.path, &["merge", "-q", "--no-edit", "main"]).unwrap();
+
+        let summary = changes::summary(&copy.since(), None, None).unwrap();
+        let paths: Vec<&str> = summary.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["greet.txt"]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A subfolder git does not hold would be missing in the copy: no copy is made of it.
+    #[test]
+    fn a_subfolder_git_does_not_hold_is_not_copied() {
+        let (base, repo, parent) = temp_dirs("untracked");
+        let (rec, wt) = (parent.join("records"), parent.join("copies"));
+        fs::create_dir_all(repo.join("scratch")).unwrap();
+        fs::write(repo.join("scratch/notes.txt"), "new\n").unwrap();
+        let error = make_in("ab12cd34", &repo.join("scratch"), "Notes", &rec, &wt).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("The folder scratch is not in"),
+            "{error:#}"
+        );
+        assert!(records_in(&rec).is_empty());
+        assert!(git::text(&repo, &["branch", "--list", "heron/*"]).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A merge that fails with nothing in conflict is said as it failed, not as a conflict for
+    /// the agent to fix.
+    #[test]
+    fn a_merge_that_fails_without_conflicts_is_an_error() {
+        let (base, repo, parent) = temp_dirs("unrelated");
+        let rec = parent.join("records");
+        let copy = make_in("ab12cd34", &repo, "Greet", &rec, &parent.join("copies")).unwrap();
+        fs::write(copy.path.join("greet.txt"), "hi\n").unwrap();
+        // Your folder is now on a branch that shares no history with the copy.
+        git::run(&repo, &["switch", "-q", "--orphan", "other"]).unwrap();
+        fs::write(repo.join("other.txt"), "other\n").unwrap();
+        git::run(&repo, &["add", "other.txt"]).unwrap();
+        git::run(&repo, &["commit", "-q", "-m", "other"]).unwrap();
+        let outcome = finish_in(&copy, Finish::BringIn, "Greet", &rec, || Ok(()));
+        let error = outcome.expect_err("a failed merge was taken for a conflict");
+        assert!(format!("{error:#}").contains("Could not merge other"), "{error:#}");
         let _ = fs::remove_dir_all(&base);
     }
 }

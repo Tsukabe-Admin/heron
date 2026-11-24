@@ -6,10 +6,15 @@
 //! only the cards and the running agents so it stays fast.
 
 use std::{
+    collections::{BTreeMap, HashSet},
     fs,
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -17,8 +22,20 @@ use serde::Serialize;
 
 use crate::{
     model::{Detail, Gauge, Meter, Sight},
-    sources::{gpu, procs, tern, workers},
+    sight,
+    sources::{
+        gpu, omp,
+        procs::{self, Procs},
+        tern::{self, Pane},
+        workers,
+    },
+    worker::{Phase, Report},
 };
+
+/// The turns of the writes this program makes: each takes the next.
+static TURNS: AtomicU64 = AtomicU64::new(0);
+/// The latest turn written to each file: an older one that ends after it is dropped.
+static WRITTEN: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
 
 /// Everything Skua's Heron pill shows, as JSON.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
@@ -118,56 +135,56 @@ impl Now {
     /// A fast look taken by `heron --sample` when the window is closed: cards already read, plus
     /// the agents found from `/proc`, Tern and worker reports (no Docker or Incus calls).
     pub fn from_quick_look(cards_now: &[gpu::Now], at: u64) -> Self {
-        let reports = workers::reports();
         let panes = tern::panes().unwrap_or_default();
         let processes = procs::Scanner::default().look();
+        let asking = |session_file: &str| omp::open_question(session_file).is_some();
+        Self::quick(&workers::reports(), &panes, &processes, asking, cards_now, at)
+    }
+
+    /// `from_quick_look` from what was read, counting agents by the window's own rule: an agent
+    /// Heron started that has not ended, and a harness that runs in a terminal. `asking` says
+    /// whether the session in a file waits on an answer.
+    fn quick(
+        reports: &[Report],
+        panes: &[Pane],
+        processes: &Procs,
+        asking: impl Fn(&str) -> bool,
+        cards_now: &[gpu::Now],
+        at: u64,
+    ) -> Self {
         let mut agents = 0;
         let mut asks = 0;
         let mut waiting = 0;
         let mut in_use = false;
-        let mut seen_pids = std::collections::HashSet::new();
-        let mut seen_files = std::collections::HashSet::new();
-        for report in &reports {
-            if report.phase == crate::worker::Phase::Ended {
-                continue;
-            }
+        let mut counted = HashSet::new();
+        for report in reports.iter().filter(|report| report.phase != Phase::Ended) {
             agents += 1;
-            if let Some(pid) = report.omp {
-                seen_pids.insert(pid);
-            }
-            if let Some(file) = &report.session_file {
-                seen_files.insert(file.clone());
-            }
+            counted.extend(report.omp);
             if !report.asks.is_empty() {
                 asks += 1;
-            } else if report.phase == crate::worker::Phase::Waiting {
+            } else if report.phase == Phase::Waiting {
                 waiting += 1;
             } else {
                 in_use = true;
             }
         }
-        for pane in &panes {
-            let Some(file) = pane.session_file.as_deref() else {
-                continue;
-            };
-            if !seen_files.insert(file.to_owned()) {
-                continue;
-            }
+        let terminal_agents = processes
+            .all()
+            .filter(|proc| sight::is_agent(proc) && !counted.contains(&proc.pid));
+        for proc in terminal_agents {
             agents += 1;
-            if crate::sources::omp::open_question(file).is_some() {
+            // Only one in a Tern pane is known to wait for you; another's quiet says nothing.
+            let pane = processes
+                .about(proc.pid)
+                .pane
+                .and_then(|id| panes.iter().find(|pane| pane.id == id));
+            let Some(pane) = pane else { continue };
+            if pane.session_file.as_deref().is_some_and(&asking) {
                 asks += 1;
             } else if pane.working {
                 in_use = true;
             } else {
                 waiting += 1;
-            }
-        }
-        for proc in processes.all() {
-            if seen_pids.contains(&proc.pid) {
-                continue;
-            }
-            if matches!(proc.name.as_str(), "claude" | "codex" | "opencode") {
-                agents += 1;
             }
         }
         let mut warnings = 0;
@@ -218,14 +235,26 @@ pub fn path() -> Option<PathBuf> {
     Some(heron_core::state_dir().ok()?.join("now.json"))
 }
 
-/// Writes `now` atomically to `file` (mode 600, folder 700).
-pub fn write(file: &Path, now: &Now) -> std::io::Result<()> {
+/// The turn of a write about to be handed to another thread: take it when the summary is made.
+pub fn turn() -> u64 {
+    TURNS.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The file `turn` writes into before it takes `file`'s place: one of its own, so that writes
+/// that overlap never mix.
+fn fresh(file: &Path, turn: u64) -> PathBuf {
+    file.with_extension(format!("{}.{turn}.new", std::process::id()))
+}
+
+/// Writes `now` atomically to `file` (mode 600, folder 700), unless a later `turn` has been
+/// written already: writes made on threads of their own may end out of order.
+pub fn write(file: &Path, now: &Now, turn: u64) -> std::io::Result<()> {
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
         let _ = fs::set_permissions(folder, fs::Permissions::from_mode(0o700));
     }
     let json = serde_json::to_vec(now).map_err(std::io::Error::other)?;
-    let fresh = file.with_extension(format!("{}.new", std::process::id()));
+    let fresh = fresh(file, turn);
     let mut handle = fs::OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -235,7 +264,14 @@ pub fn write(file: &Path, now: &Now) -> std::io::Result<()> {
     handle.write_all(&json)?;
     handle.write_all(b"\n")?;
     drop(handle);
-    fs::rename(&fresh, file)
+    let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let latest = written.entry(file.to_path_buf()).or_default();
+    if turn < *latest {
+        return fs::remove_file(&fresh);
+    }
+    fs::rename(&fresh, file)?;
+    *latest = turn;
+    Ok(())
 }
 
 /// Writes `Now::from_quick_look` to the real state file; errors are ignored because this is
@@ -245,7 +281,7 @@ pub fn write_from_sample(cards: &[gpu::Now]) {
     let at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
-    let _ = write(&file, &Now::from_quick_look(cards, at));
+    let _ = write(&file, &Now::from_quick_look(cards, at), turn());
 }
 
 #[cfg(test)]
@@ -340,10 +376,96 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("heron-status-test-{}", std::process::id()));
         let file = dir.join("now.json");
-        write(&file, &now).unwrap();
+        write(&file, &now, turn()).unwrap();
         let text = fs::read_to_string(&file).unwrap();
         assert!(text.contains(r#""asks":1"#) && text.contains(r#""warnings":2"#));
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// With the window closed, agents are counted as the window counts them: an `opencode
+    /// serve` without a terminal is none, an `omp` in a terminal outside Tern is one, and a pane
+    /// whose agent has gone is none.
+    #[test]
+    fn the_quick_look_counts_agents_as_the_window_does() {
+        use crate::{harness::Harness, sources::procs::About};
+        let in_pane = |pane| About {
+            pane: Some(pane),
+            ..About::default()
+        };
+        let processes = Procs::told(vec![
+            (10, 1, "opencode", false, About::default()),
+            (20, 1, "omp", true, in_pane(7)),
+            (30, 1, "claude", true, About::default()),
+            (40, 1, "omp", false, About::default()),
+            (50, 1, "omp", true, in_pane(8)),
+            (60, 1, "omp", true, About::default()),
+        ]);
+        let pane = |id, file: &str, working| Pane {
+            id,
+            tab: None,
+            title: String::new(),
+            folder: String::new(),
+            session_file: Some(file.to_owned()),
+            working,
+            last_output: 0,
+        };
+        let panes = [
+            pane(7, "/s/works.jsonl", true),
+            pane(8, "/s/asks.jsonl", false),
+            pane(9, "/s/gone.jsonl", false),
+        ];
+        let worker = Report {
+            id: "ab12".to_owned(),
+            keeper: 2,
+            omp: Some(40),
+            folder: "/w".to_owned(),
+            task: "t".to_owned(),
+            harness: Harness::Omp,
+            model: None,
+            started_at: 1,
+            session_file: Some("/s/worker.jsonl".to_owned()),
+            phase: Phase::Waiting,
+            since: 1,
+            asks: Vec::new(),
+            said: None,
+            ended: None,
+        };
+        let now = Now::quick(&[worker], &panes, &processes, |file| file == "/s/asks.jsonl", &[], 9);
+        assert_eq!(
+            (now.agents, now.asks, now.waiting, now.in_use),
+            (5, 1, 1, true),
+            "{now:?}"
+        );
+    }
+
+    /// Two writes from one window never share a file, and the older of two that end out of
+    /// order is dropped.
+    #[test]
+    fn a_write_that_ends_after_a_newer_one_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("heron-status-order-{}", std::process::id()));
+        let file = dir.join("now.json");
+        let (older, newer) = (turn(), turn());
+        assert_ne!(fresh(&file, older), fresh(&file, newer));
+        let at = |at| Now {
+            at,
+            open: true,
+            in_use: false,
+            agents: 0,
+            asks: 0,
+            waiting: 0,
+            warnings: 0,
+            cards: Vec::new(),
+        };
+        write(&file, &at(2), newer).unwrap();
+        write(&file, &at(1), older).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(text.contains(r#""at":2"#), "{text}");
+        assert_eq!(left, ["now.json"]);
     }
 }

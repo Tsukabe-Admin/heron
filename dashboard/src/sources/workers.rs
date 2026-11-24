@@ -56,6 +56,22 @@ fn keeps(pid: u32, id: &str) -> bool {
     words.any(|word| word == b"--worker") && words.next() == Some(id.as_bytes())
 }
 
+/// Whether agent `id` is still known: its report is there, or its keeper still runs.
+pub fn is_live(id: &str) -> bool {
+    let Ok(dir) = worker::dir() else { return true };
+    worker::report_file(&dir, id).exists() || keeper_runs(id)
+}
+
+/// Whether a keeper of agent `id` runs, whatever its report says.
+fn keeper_runs(id: &str) -> bool {
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .any(|pid| keeps(pid, id))
+}
+
 /// An order that went into the keeper's socket but drew no answer: it may still be carried out.
 #[derive(Debug)]
 pub struct Unanswered;
@@ -85,21 +101,29 @@ pub fn order(id: &str, order: &Order) -> Result<()> {
 }
 
 /// Starts an agent on `task` in `folder` with `harness`, on `model` or on the one the harness
-/// picks itself, and gives back its id. When `own_copy` is true and `folder` is a git project,
-/// a git worktree copy is made first so the user's checkout stays untouched; otherwise, if
-/// `folder` is a git project, a start snapshot ref (`refs/heron/<id>`) is recorded so changes
-/// since start can still be diffed. Its keeper runs in a session of its own, so that closing
-/// the window does not end it.
-pub fn start(folder: &str, task: &str, harness: Harness, model: Option<&str>, own_copy: bool) -> Result<String> {
+/// picks itself, and gives back its id, with a note when what it changes can only be shown
+/// since the last commit. When `own_copy` is true and `folder` is a git project, a git worktree
+/// copy is made first so the user's checkout stays untouched; otherwise, if `folder` is a git
+/// project, a start snapshot ref (`refs/heron/<id>`) is recorded so changes since start can
+/// still be diffed. Its keeper runs in a session of its own, so that closing the window does
+/// not end it.
+pub fn start(
+    folder: &str,
+    task: &str,
+    harness: Harness,
+    model: Option<&str>,
+    own_copy: bool,
+) -> Result<(String, Option<String>)> {
     ensure!(Path::new(folder).is_dir(), "There is no folder {folder}.");
     ensure!(!task.trim().is_empty(), "Write what it should do.");
     let id = heron_core::random_hex(8)?;
     let abs = std::path::absolute(folder).context("could not tell where the folder is")?;
     let can_copy = own_copy && crate::copy::facts(&abs).is_some_and(|facts| facts.head.is_some());
+    let mut unmarked = None;
     let made_copy = match can_copy {
         true => Some(crate::copy::make(&id, &abs, task)?),
         false => {
-            let _ = crate::changes::snapshot(&abs, &id);
+            unmarked = mark_start(&abs, &id);
             None
         }
     };
@@ -116,7 +140,18 @@ pub fn start(folder: &str, task: &str, harness: Harness, model: Option<&str>, ow
         }
         return Err(error);
     }
-    Ok(id)
+    Ok((id, unmarked))
+}
+
+/// Marks how `folder` is before agent `id` starts in it, so that what it changes is shown since
+/// then. When that fails in a git project, says why: its changes are then shown since the last
+/// commit, together with the user's own.
+fn mark_start(folder: &Path, id: &str) -> Option<String> {
+    let error = crate::changes::snapshot(folder, id).err()?;
+    crate::git::text(folder, &["rev-parse", "--show-toplevel"]).ok()?;
+    Some(format!(
+        "Heron could not note how the folder was before it started ({error:#}), so what it changes is shown since the last commit, together with your own changes."
+    ))
 }
 
 fn spawn_keeper(id: &str, folder: &str, task: &str, harness: Harness, model: Option<&str>) -> Result<()> {
@@ -268,6 +303,45 @@ mod tests {
         keeper.wait().unwrap();
         assert_eq!(seen, [true, false, false]);
         assert!(!keeps(pid, "ab12"), "a keeper that has ended was still found");
+    }
+
+    /// A copy's agent still works while its keeper runs, also once its report is gone.
+    #[test]
+    fn a_running_keeper_is_found_without_its_report() {
+        let id = "zq81k4x0";
+        assert!(!keeper_runs(id));
+        let mut keeper = started(&mut stand_in(keeper_args(id, "/w", Harness::Omp, None).unwrap()));
+        let found = keeper_runs(id);
+        keeper.kill().unwrap();
+        keeper.wait().unwrap();
+        assert!(found, "a running keeper was not found");
+        assert!(!keeper_runs(id), "a keeper that has ended was still found");
+    }
+
+    /// A start that cannot be marked in a git project says so, and why; one that can, or a
+    /// folder git does not hold, says nothing.
+    #[test]
+    fn a_start_that_cannot_be_marked_in_a_git_project_says_so() {
+        let base = std::env::temp_dir().join(format!("heron-mark-start-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let alone = [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_SYSTEM", "/dev/null")];
+        let (marked, unmarkable, plain) = (base.join("marked"), base.join("unmarkable"), base.join("plain"));
+        for folder in [&marked, &unmarkable, &plain] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("a.txt"), "a\n").unwrap();
+        }
+        for repo in [&marked, &unmarkable] {
+            crate::git::run_env(repo, &["init", "-q", "-b", "main"], &alone, None).unwrap();
+        }
+        // A file where the snapshots' folder of refs would go: no snapshot can be noted.
+        fs::write(unmarkable.join(".git/refs/heron"), "").unwrap();
+
+        assert_eq!(mark_start(&marked, "ok11"), None);
+        assert!(crate::changes::has_snapshot(&marked, "ok11").is_some());
+        assert_eq!(mark_start(&plain, "no22"), None);
+        let note = mark_start(&unmarkable, "bad3").expect("the failure was not reported");
+        assert!(note.contains("since the last commit"), "{note}");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

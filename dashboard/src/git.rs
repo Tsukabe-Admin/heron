@@ -1,5 +1,6 @@
 //! Running `git` in one place: fixed flags so the user's own diff settings or colours never
-//! change what Heron reads, no shell, and read-only calls never take the repo's `index.lock`.
+//! change what Heron reads, no shell, read-only calls never take the repo's `index.lock`, and a
+//! path is always that one file: `app/[id]/page.tsx` never reaches `app/i/page.tsx`.
 
 use std::{
     fs,
@@ -11,7 +12,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 /// Runs `git` in `dir` with `args`, returning stdout on success or git's own stderr words.
-/// Sets `GIT_OPTIONAL_LOCKS=0` so read-only commands never block on the user's index lock.
+/// Sets `GIT_OPTIONAL_LOCKS=0` so read-only commands never block on the user's index lock, and
+/// `GIT_LITERAL_PATHSPECS=1` so a path with `*`, `?` or `[` in it names only itself.
 pub fn run(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     run_env(dir, args, &[], None)
 }
@@ -25,6 +27,7 @@ pub fn run_env(dir: &Path, args: &[&str], env: &[(&str, &str)], stdin: Option<&[
         .args(["-c", "core.quotepath=off", "-c", "color.ui=never"])
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .env("LC_ALL", "C")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

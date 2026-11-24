@@ -125,7 +125,7 @@ pub fn runtime_roots(procs: &Procs, gpu: &[gpu::App]) -> Vec<u32> {
     roots
 }
 
-fn is_agent(proc: &Proc) -> bool {
+pub(crate) fn is_agent(proc: &Proc) -> bool {
     proc.has_terminal && HARNESSES.contains(&proc.name.as_str())
 }
 

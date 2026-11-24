@@ -11,8 +11,9 @@ use std::{
     os::unix::net::UnixStream,
     path::Path,
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -25,6 +26,7 @@ use crate::{
     sources::{
         gpu, holders, omp,
         runtimes::{self, Runtime},
+        workers,
     },
 };
 
@@ -37,6 +39,16 @@ const DEEDS: usize = 40;
 pub const FILE_START: usize = 64 * 1024;
 /// The ports the system of a Linux guest listens on by itself: no page anybody made is on them.
 const SYSTEM_PORTS: [u16; 13] = [22, 53, 67, 68, 111, 123, 137, 138, 139, 445, 631, 5353, 5355];
+/// How often, in seconds, what an agent changed is read again when its `changes.jsonl` says
+/// nothing new: each read stages the whole project in a temporary index.
+const CHANGES_EVERY: u64 = 10;
+/// Raised to have what agents changed read again at once.
+static POKED: AtomicU64 = AtomicU64::new(0);
+
+/// Has what agents changed read again at once: a file was just put back.
+pub fn look_at_changes_again() {
+    POKED.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Something a view wants to watch.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, serde::Serialize)]
@@ -143,12 +155,21 @@ pub enum Seen {
     Nothing(String),
 }
 
-/// What an agent changed, plus its copy record when Heron made one for it.
+/// What an agent changed, plus its copy record when Heron made one for it, and why what it
+/// changed could not be read (its copy can still be finished then).
 #[derive(Clone, PartialEq, Debug, serde::Serialize)]
 pub struct Changed {
     pub since: changes::Since,
     pub copy: Option<copy::Copy>,
     pub summary: changes::Summary,
+    pub problem: Option<String>,
+}
+
+impl Changed {
+    /// What Undo puts one of its files back to.
+    pub fn back(&self) -> changes::Back {
+        changes::Back::of(&self.since, self.copy.as_ref().map(|copy| copy.base.as_str()))
+    }
 }
 
 #[expect(clippy::ptr_arg, reason = "serde hands a field over as it is declared")]
@@ -231,9 +252,9 @@ impl Want {
             // It changes only when it is changed, from here or by hand.
             Self::DockerLimits { .. } => Duration::from_secs(5),
             // A file or a folder changes when an agent works in it.
-            Self::File { .. } | Self::Folder { windows: false, .. } | Self::Changed { .. } | Self::Diff { .. } => {
-                Duration::from_secs(5)
-            }
+            Self::File { .. } | Self::Folder { windows: false, .. } => Duration::from_secs(5),
+            // Only a `stat` each time: they are read anew only when `stamp` moves.
+            Self::Changed { .. } | Self::Diff { .. } => Duration::from_secs(1),
             // PowerShell takes a second of the guest's processor to start.
             Self::Folder { windows: true, .. } => Duration::from_secs(15),
         }
@@ -274,7 +295,18 @@ impl Want {
                 worker_id,
                 folder,
                 session_file,
-            } => read_changed(worker_id.as_deref(), folder, session_file.as_deref()),
+            } => {
+                let copy = worker_id.as_deref().and_then(copy::record);
+                if copy.is_none() {
+                    changes::drop_stale_snapshots(Path::new(folder), incus::now(), workers::is_live);
+                }
+                Ok(read_changed(
+                    worker_id.as_deref(),
+                    copy,
+                    folder,
+                    session_file.as_deref(),
+                ))
+            }
             Self::Diff {
                 since,
                 path,
@@ -286,27 +318,39 @@ impl Want {
     }
 
     /// Something that changes whenever what `look` would return may have: lets a look be skipped.
-    fn stamp(&self) -> Option<std::time::SystemTime> {
+    fn stamp(&self) -> Option<(SystemTime, u64)> {
         let changed = |file: &Path| fs::metadata(file).and_then(|about| about.modified()).ok();
         match self {
             // The deeds are written to a file of their own, the words to the session itself.
-            Self::Session { session_file } => {
-                changed(&omp::deeds_file(session_file)).max(changed(Path::new(session_file)))
-            }
+            Self::Session { session_file } => changed(&omp::deeds_file(session_file))
+                .max(changed(Path::new(session_file)))
+                .map(|at| (at, 0)),
+            // An OMP agent writes each file it changes to `changes.jsonl`; another says nothing.
+            Self::Changed { session_file, .. } => Some(changes_stamp(
+                session_file.as_deref().and_then(|file| changed(&omp::deeds_file(file))),
+                SystemTime::now(),
+                POKED.load(Ordering::Relaxed),
+            )),
+            Self::Diff { .. } => Some(changes_stamp(None, SystemTime::now(), POKED.load(Ordering::Relaxed))),
             _ => None,
         }
     }
 }
 
-/// Resolves an agent's copy/snapshot base and summarizes its changed files.
-fn read_changed(worker_id: Option<&str>, folder: &str, session_file: Option<&str>) -> Result<Seen> {
+/// The stamp of what an agent changed: moves when its `changes.jsonl` was written (`deeds`), every
+/// `CHANGES_EVERY` seconds, and when the window asks (`poked`).
+fn changes_stamp(deeds: Option<SystemTime>, now: SystemTime, poked: u64) -> (SystemTime, u64) {
+    let seconds = now.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let step = UNIX_EPOCH + Duration::from_secs(seconds / CHANGES_EVERY * CHANGES_EVERY);
+    (deeds.map_or(step, |written| written.max(step)), poked)
+}
+
+/// Resolves an agent's copy/snapshot base and summarizes its changed files. What it changed
+/// that cannot be read leaves the rest shown, with why.
+fn read_changed(worker_id: Option<&str>, copy: Option<copy::Copy>, folder: &str, session_file: Option<&str>) -> Seen {
     let folder_path = std::path::PathBuf::from(folder);
-    let copy = worker_id.and_then(copy::record);
     let since = if let Some(copy) = &copy {
-        changes::Since::Start {
-            folder: copy.work_dir(),
-            commit: copy.base.clone(),
-        }
+        copy.since()
     } else if let Some(id) = worker_id
         && let Some(sha) = changes::has_snapshot(&folder_path, id)
     {
@@ -318,8 +362,19 @@ fn read_changed(worker_id: Option<&str>, folder: &str, session_file: Option<&str
         changes::Since::LastCommit { folder: folder_path }
     };
     let main_repo = copy.as_ref().map(|c| c.repo.as_path());
-    let summary = changes::summary(&since, session_file, main_repo)?;
-    Ok(Seen::Changed(Box::new(Changed { since, copy, summary })))
+    let (summary, problem) = match changes::summary(&since, session_file, main_repo) {
+        Ok(summary) => (summary, None),
+        Err(error) => (
+            changes::Summary::default(),
+            Some(format!("What it changed could not be read: {error:#}")),
+        ),
+    };
+    Seen::Changed(Box::new(Changed {
+        since,
+        copy,
+        summary,
+        problem,
+    }))
 }
 
 /// Builds the stream for `Subscription::run_with`: what `want` shows, sent whenever it has
@@ -703,5 +758,81 @@ f\t12\t1795480000\tNotes with\ttab.txt\0d\t4096\t1795480285\tBuild\0f\tx\ty\tbro
         assert_eq!(names, ["second", "first"]);
         assert!(snapshots(br#"{"type": "sync", "metadata": []}"#).unwrap().is_empty());
         assert!(snapshots(b"not json").is_err());
+    }
+
+    /// What an agent changed is read again when its `changes.jsonl` is written, when the window
+    /// asks, or every ten seconds: each read stages the whole project.
+    #[test]
+    fn what_an_agent_changed_is_read_again_only_when_something_says_so() {
+        let at = |seconds: u64| UNIX_EPOCH + Duration::from_secs(seconds);
+        assert_eq!(
+            changes_stamp(None, at(1_000_001), 0),
+            changes_stamp(None, at(1_000_009), 0)
+        );
+        assert_ne!(
+            changes_stamp(None, at(1_000_009), 0),
+            changes_stamp(None, at(1_000_010), 0)
+        );
+        assert_ne!(
+            changes_stamp(Some(at(1_000_003)), at(1_000_004), 0),
+            changes_stamp(Some(at(1_000_004)), at(1_000_004), 0)
+        );
+        assert_ne!(
+            changes_stamp(None, at(1_000_001), 0),
+            changes_stamp(None, at(1_000_001), 1)
+        );
+        let changed = Want::Changed {
+            worker_id: None,
+            folder: "/nowhere".to_owned(),
+            session_file: None,
+        };
+        let diff = Want::Diff {
+            since: changes::Since::LastCommit {
+                folder: "/nowhere".into(),
+            },
+            path: "a.txt".to_owned(),
+            old_path: None,
+            limit: changes::DEFAULT_CAP,
+        };
+        assert!(
+            changed.stamp().is_some() && diff.stamp().is_some(),
+            "read on every tick"
+        );
+    }
+
+    /// When what an agent changed in its copy cannot be read, its copy is still known, so it can
+    /// still be brought in, kept or thrown away, and why is said.
+    #[test]
+    fn a_copy_whose_changes_cannot_be_read_can_still_be_finished() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("heron-view-unreadable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (repo, records, copies) = (base.join("repo"), base.join("records"), base.join("copies"));
+        fs::create_dir_all(&repo).unwrap();
+        let alone = [
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_SYSTEM", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "Heron Test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "Heron Test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+        ];
+        crate::git::run_env(&repo, &["init", "-q", "-b", "main"], &alone, None).unwrap();
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        crate::git::run_env(&repo, &["add", "a.txt"], &alone, None).unwrap();
+        crate::git::run_env(&repo, &["commit", "-q", "--no-gpg-sign", "-m", "first"], &alone, None).unwrap();
+        let made = copy::make_in("ab12cd34", &repo, "Lock a file", &records, &copies).unwrap();
+        let locked = made.path.join("secret.txt");
+        fs::write(&locked, "x\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let seen = read_changed(Some("ab12cd34"), Some(made.clone()), &made.path.to_string_lossy(), None);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = fs::remove_dir_all(&base);
+        let Seen::Changed(changed) = seen else {
+            panic!("nothing was shown: {seen:?}");
+        };
+        assert_eq!(changed.copy, Some(made));
+        let problem = changed.problem.unwrap_or_default();
+        assert!(problem.starts_with("What it changed could not be read"), "{problem}");
     }
 }

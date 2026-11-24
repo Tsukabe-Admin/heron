@@ -10,6 +10,7 @@
 
 mod changes_view;
 mod history_view;
+mod next_key;
 
 pub use history_view::{Sources, Start};
 
@@ -214,7 +215,7 @@ pub enum Message {
     /// Git facts read in the background for the folder typed in the new-task view.
     GitFacts(String, Option<copy::GitFacts>),
     /// Unfinished copies whose agent is gone, shown at the foot of the new-task view.
-    Orphans(Vec<copy::Copy>),
+    Orphans(Vec<copy::Orphan>),
     /// Actions inside the full-window Changes page.
     Changes(changes_view::Act),
     /// Asks whether to bring in, keep the branch of, or throw away an agent's copy.
@@ -234,8 +235,9 @@ pub enum Message {
         target: String,
         files: Vec<String>,
     },
-    /// The new agent's id, or why it could not be started.
-    Started(Result<String, String>),
+    /// The new agent's id and a note when what it changes can only be shown since the last
+    /// commit, or why it could not be started.
+    Started(Result<(String, Option<String>), String>),
     /// What is being typed to an agent Heron started, by its id.
     Saying(String, String),
     Say(String),
@@ -455,10 +457,17 @@ pub struct App {
     /// Merge conflict left in an agent's copy: `(item id, worker id, target branch, files)`.
     conflict: Option<(String, String, String, Vec<String>)>,
     /// Swappable seams for tests: starting an agent, undoing a file, finishing a copy.
-    starter: fn(&str, &str, Harness, Option<&str>, bool) -> anyhow::Result<String>,
+    starter: Starter,
     undoer: fn(&changes::Since, &changes::FileSum) -> anyhow::Result<String>,
     finisher: Finisher,
+    /// How the copies no agent works in are found, and every copy's record read:
+    /// `copy::sweep` and `copy::records`. Nothing in tests, so that the real ones are never read.
+    sweeper: fn() -> Vec<copy::Orphan>,
+    copy_records: fn() -> Vec<copy::Copy>,
 }
+
+/// Function that starts an agent: its id, and a note when its changes count since the last commit.
+type Starter = fn(&str, &str, Harness, Option<&str>, bool) -> anyhow::Result<(String, Option<String>)>;
 
 /// Function that ends an agent and brings in, keeps, or discards its copy.
 type Finisher =
@@ -478,7 +487,7 @@ struct Draft {
     /// Git facts of the currently typed folder, read in the background.
     git_facts: Option<(String, Option<copy::GitFacts>)>,
     /// Copies no running agent owns (swept when the task view opens).
-    orphans: Vec<copy::Copy>,
+    orphans: Vec<copy::Orphan>,
     problem: Option<String>,
     /// Sent off, and not yet known to have started.
     sending: bool,
@@ -589,6 +598,8 @@ impl App {
             starter: workers::start,
             undoer: changes::undo,
             finisher: finish_copy,
+            sweeper: Vec::new,
+            copy_records: Vec::new,
         };
         if app.open == Some(Open::NewTask) {
             app.draft.folders = app.folders();
@@ -606,14 +617,20 @@ impl App {
 
     /// The same window, telling the desktop when an agent starts to wait for you and keeping the
     /// PC awake while something is in use, as far as `switches` let it, and remembering the
-    /// switches where `switches` keeps them. Without this it does neither for real, and keeps
-    /// its switches only while it is open: tests use that, so that they never show a
-    /// notification, hold a lock or write the user's settings.
+    /// switches where `switches` keeps them; and reading the records of agents' copies. Without
+    /// this it does none of it for real, and keeps its switches only while it is open: tests use
+    /// that, so that they never show a notification, hold a lock, write the user's settings or
+    /// read the user's copies.
     pub fn acting(mut self, switches: Switches) -> Self {
         self.switches = switches;
         self.notifier = notify::show;
         self.awake = Awake::real();
         self.status_file = status::path();
+        self.sweeper = copy::sweep;
+        self.copy_records = copy::records;
+        if self.open == Some(Open::NewTask) {
+            self.draft.folders = self.folders();
+        }
         self
     }
 
@@ -692,6 +709,7 @@ impl App {
                 )
             }
             Message::Watch(Update::Sight(sight)) => {
+                let first = self.sight.is_none();
                 if self.sight.as_ref().is_none_or(|seen| seen.busy != sight.busy) {
                     self.waves.clear();
                 }
@@ -707,7 +725,12 @@ impl App {
                 }
                 self.publish_status();
                 let history = self.history_sees();
-                Task::batch([self.tell(), history])
+                // The new-task view opened before the first look lists its copies now.
+                let orphans = match first && self.open == Some(Open::NewTask) {
+                    true => self.sweep_orphans(),
+                    false => Task::none(),
+                };
+                Task::batch([self.tell(), history, orphans])
             }
             Message::Watch(Update::Log(entries)) => {
                 self.history.absorb(entries);
@@ -718,7 +741,11 @@ impl App {
                 Task::none()
             }
             Message::View((want, seen)) => {
+                let changed = matches!(want, Want::Changed { .. });
                 self.seen.insert(want, seen);
+                if changed {
+                    self.pin_shown_file();
+                }
                 Task::none()
             }
             Message::Tick => Task::none(),
@@ -913,20 +940,24 @@ impl App {
                 Task::none()
             }
             Message::Open(open) if self.open.as_ref() != Some(&open) => {
-                let entering_changes = matches!(&open, Open::Changes(_));
                 self.leave_view();
-                if let Open::Thing(id) = &open {
-                    self.unseen.remove(id);
-                }
-                if entering_changes {
-                    self.changes_page.reset();
+                match &open {
+                    Open::Thing(id) => {
+                        self.unseen.remove(id);
+                    }
+                    Open::Changes(id) => self.changes_page.enter(id),
+                    Open::NewTask | Open::History => {}
                 }
                 self.open = Some(open);
                 match self.open {
                     Some(Open::NewTask) => {
                         self.draft.folders = self.folders();
                         let models = self.want_models(self.draft.harness);
-                        let orphans = self.sweep_orphans();
+                        // Only once the wall has been looked at: before, every copy is unknown.
+                        let orphans = match self.sight.is_some() {
+                            true => self.sweep_orphans(),
+                            false => Task::none(),
+                        };
                         let git = self.probe_git_facts();
                         Task::batch([models, orphans, git])
                     }
@@ -1089,12 +1120,17 @@ impl App {
                 Task::none()
             }
             Message::Start => self.start(),
-            Message::Started(Ok(id)) => {
+            Message::Started(Ok((id, note))) => {
                 self.draft = Draft::default();
                 let key = format!("worker:{id}");
                 self.starting = Some(key.clone());
                 lookout::look_again();
-                return self.update(Message::Open(Open::Thing(key)));
+                let open = self.update(Message::Open(Open::Thing(key.clone())));
+                // Said in its view once it is open: opening a view forgets the words before.
+                if let Some(note) = note {
+                    self.outcome = Some((key, note));
+                }
+                return open;
             }
             Message::Started(Err(problem)) => {
                 self.draft.sending = false;
@@ -1307,16 +1343,10 @@ impl App {
         )
     }
 
+    /// Finds the copies no agent works in, in the background: from what is on disk, since an
+    /// agent's copy is made before its agent is on the wall.
     fn sweep_orphans(&self) -> Task<Message> {
-        let live: HashSet<String> = self
-            .things()
-            .iter()
-            .filter_map(|item| match &item.detail {
-                Detail::Agent { worker: Some(w), .. } => Some(w.id.clone()),
-                _ => None,
-            })
-            .collect();
-        Task::perform(background(move || copy::sweep(&live)), Message::Orphans)
+        Task::perform(background(self.sweeper), Message::Orphans)
     }
 
     fn end_now(&mut self, item: String, ending: Ending) -> Task<Message> {
@@ -1522,7 +1552,7 @@ impl App {
                 folders.push(folder);
             }
         };
-        let copies = copy::records();
+        let copies = (self.copy_records)();
         for item in self.things() {
             if let Detail::Agent {
                 folder: Some(folder),
@@ -1579,7 +1609,8 @@ impl App {
             all.push(Subscription::run_with(BLINK_MILLIS, every).map(|()| Message::Blink));
         }
         // What holds a memory is read only while its card is open. Keys listen whenever Escape
-        // can close that card or `n` / `Alt+N` can jump to an agent that needs you.
+        // can close that card or `n` can jump to an agent that needs you; Alt+N is caught by
+        // the window itself (`view`), before a text field can type it.
         if let Some(gauge) = self.inspecting {
             all.push(Subscription::run_with(Want::Holders(gauge), view::watch).map(Message::View));
         }
@@ -1651,11 +1682,10 @@ impl App {
     /// front of you, where you see it anyway, or notifications are switched off. Agent events
     /// that happen while you are not looking at that agent also mark its card as unseen ("new").
     fn tell(&mut self) -> Task<Message> {
-        let (items, meters) = self
-            .sight
-            .as_ref()
-            .map_or((&[][..], &[][..]), |sight| (&sight.items, &sight.meters));
-        let news = self.watch.news(items, meters, heron_core::incus::now());
+        let (items, meters, sources) = self.sight.as_ref().map_or((&[][..], &[][..], &[][..]), |sight| {
+            (&sight.items[..], &sight.meters[..], &sight.sources[..])
+        });
+        let news = self.watch.news(items, meters, sources, heron_core::incus::now());
         let open_id = match &self.open {
             Some(Open::Thing(id)) => Some(id.as_str()),
             _ => None,
@@ -1729,10 +1759,12 @@ impl App {
         if unchanged {
             return;
         }
-        let file = file.clone();
+        let (file, turn) = (file.clone(), status::turn());
         self.last_status = Some(now.clone());
+        // On a thread of its own, so a slow disk never holds the window; a write that ends
+        // after a later one is dropped.
         thread::spawn(move || {
-            let _ = status::write(&file, &now);
+            let _ = status::write(&file, &now, turn);
         });
     }
 
@@ -1816,8 +1848,14 @@ impl App {
         self.seconds_left(item).map(|left| (left + 30) / 60)
     }
 
+    /// The window. Alt+N opens the next agent that needs you from anywhere in it, also while a
+    /// text field has the focus.
     pub fn view(&self) -> Element<'_, Message> {
-        responsive(move |size| self.page(size)).into()
+        next_key::NextKey::new(
+            responsive(move |size| self.page(size)),
+            Message::NextNeedsYou { bare: false },
+        )
+        .into()
     }
 
     /// The theme of the mode the window is in. Every style asks it for the palette.
@@ -2388,7 +2426,11 @@ impl App {
             Open::Thing(key) => match self.find(key) {
                 Some(item) => (item.name.clone(), self.about(item, room)),
                 None if self.starting.as_ref() == Some(key) => {
-                    ("A new agent".to_owned(), fact("It is starting.", ON_VIEW_SOFT).into())
+                    let mut starting = column![fact("It is starting.", ON_VIEW_SOFT)].spacing(look::S8);
+                    if let Some(words) = said(&self.outcome, key) {
+                        starting = starting.push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
+                    }
+                    ("A new agent".to_owned(), starting.into())
                 }
                 // What was deleted from its own view still goes by its name there; what was
                 // opened from the log by the key it was filed under, a container's by its name.
@@ -3778,10 +3820,14 @@ impl App {
 
     /// "What it changed" and (for a copy agent) "When it is done" in an agent's view.
     fn changes_part<'a>(&'a self, mut page: Column<'a, Message>, item: &'a Item, inside: f32) -> Column<'a, Message> {
-        let Some((_, copy, summary)) = self.changed_of(item) else {
+        let Some(changed) = self.changed_of(item) else {
             return page;
         };
+        let (summary, copy) = (&changed.summary, changed.copy.as_ref());
         let has_changes = !summary.files.is_empty() || !summary.plain_names.is_empty();
+        if let Some(problem) = &changed.problem {
+            page = page.push(part("What it changed", warned(problem.clone())));
+        }
         if has_changes {
             let (add, rem) = summary.totals();
             let mut block = Column::new().spacing(look::S4);
@@ -3793,6 +3839,16 @@ impl App {
                     ),
                     ON_VIEW,
                 ));
+                // Nothing marked how the folder was when it started: your own edits count too.
+                if matches!(changed.since, changes::Since::LastCommit { .. }) {
+                    block = block.push(
+                        fact(
+                            "Counted since the last commit in this folder, so your own uncommitted changes are among them.",
+                            ON_VIEW_SOFT,
+                        )
+                        .wrapping(Wrapping::WordOrGlyph),
+                    );
+                }
                 for file in summary.files.iter().take(10) {
                     let counts = match (file.added, file.removed) {
                         (Some(a), Some(r)) => format!("+{a} −{r}"),
@@ -4015,52 +4071,44 @@ impl App {
             .push(fact(note, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph))
     }
 
-    /// Orphan worktree copies whose agent is gone, listed at the foot of the new-task view.
+    /// Orphan worktree copies whose agent is gone, listed at the foot of the new-task view, and
+    /// how finishing one went, also once it has left the list.
     fn orphans_part<'a>(&'a self, mut page: Column<'a, Message>) -> Column<'a, Message> {
-        if self.draft.orphans.is_empty() {
+        let key = |orphan: &copy::Orphan| format!("orphan:{}", orphan.copy.id);
+        let gone_note = self
+            .finished_note
+            .as_ref()
+            .filter(|(of, words)| {
+                of.starts_with("orphan:") && !words.is_empty() && !self.draft.orphans.iter().any(|o| key(o) == *of)
+            })
+            .map(|(_, words)| words.as_str());
+        if self.draft.orphans.is_empty() && gone_note.is_none() {
             return page;
         }
         page = page.push(heading("Copies no agent works in"));
         let mut rows = Column::new().spacing(look::S8);
         for orphan in &self.draft.orphans {
-            let item_key = format!("orphan:{}", orphan.id);
+            let (item_key, copy) = (key(orphan), &orphan.copy);
+            let finish = |how| Message::Finish {
+                item: item_key.clone(),
+                copy: Box::new(copy.clone()),
+                how,
+                task: copy.branch.clone(),
+            };
             let mut block = column![
-                typed(&orphan.branch, ON_VIEW),
+                typed(&copy.branch, ON_VIEW),
                 fact(
-                    format!("Copy of {}", look::short_path(&orphan.repo.to_string_lossy())),
+                    format!(
+                        "Copy of {}, {} changed file(s)",
+                        look::short_path(&copy.repo.to_string_lossy()),
+                        orphan.files
+                    ),
                     ON_VIEW_SOFT
                 ),
                 row![
-                    press(
-                        "Bring in",
-                        Press::Plain,
-                        Message::Finish {
-                            item: item_key.clone(),
-                            copy: Box::new(orphan.clone()),
-                            how: copy::Finish::BringIn,
-                            task: orphan.branch.clone(),
-                        },
-                    ),
-                    press(
-                        "Keep branch",
-                        Press::Plain,
-                        Message::Finish {
-                            item: item_key.clone(),
-                            copy: Box::new(orphan.clone()),
-                            how: copy::Finish::KeepBranch,
-                            task: orphan.branch.clone(),
-                        },
-                    ),
-                    press(
-                        "Throw away",
-                        Press::Plain,
-                        Message::Finish {
-                            item: item_key.clone(),
-                            copy: Box::new(orphan.clone()),
-                            how: copy::Finish::ThrowAway,
-                            task: orphan.branch.clone(),
-                        },
-                    ),
+                    press("Bring in", Press::Plain, finish(copy::Finish::BringIn)),
+                    press("Keep branch", Press::Plain, finish(copy::Finish::KeepBranch)),
+                    press("Throw away", Press::Plain, finish(copy::Finish::ThrowAway)),
                 ]
                 .spacing(look::S8),
             ]
@@ -4068,22 +4116,29 @@ impl App {
             if let Some((of, pending, how, _)) = &self.finishing
                 && of == &item_key
             {
-                block = block.push(self.finish_question(pending, *how, 0));
+                block = block.push(self.finish_question(pending, *how, orphan.files));
             }
             if let Some(words) = said(&self.finished_note, &item_key) {
                 block = block.push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
             }
             rows = rows.push(look::sunk(block, Square::Open));
         }
+        if let Some(words) = gone_note {
+            rows = rows.push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
+        }
         page.push(rows)
     }
 
     /// The view of a thing that no longer exists, by its `id` and `name` as last seen: how the
-    /// last thing done from its view went, and what was done in it. The action log knows a
-    /// sandbox by its name, and a Docker container by its id.
+    /// last thing done from its view went (an agent's copy finished too, which ends the agent),
+    /// and what was done in it. The action log knows a sandbox by its name, and a Docker
+    /// container by its id.
     fn gone<'a>(&'a self, id: &'a str, name: &'a str, room: f32) -> Element<'a, Message> {
         let mut page = column![fact("It no longer exists.", ON_VIEW_SOFT)];
-        if let Some(words) = said(&self.outcome, id) {
+        for words in [said(&self.outcome, id), said(&self.finished_note, id)]
+            .into_iter()
+            .flatten()
+        {
             page = page
                 .push(space().height(look::S8))
                 .push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
@@ -4382,8 +4437,8 @@ fn faring<'a>(mut lines: Column<'a, Message>, health: &Health) -> Column<'a, Mes
     }
 }
 
-/// Keyboard shortcuts: Escape closes an open memory card; `n` (on the wall) or `Alt+N` (anywhere)
-/// jumps to the next agent that needs you.
+/// Keyboard shortcuts no widget took: Escape closes an open memory card; `n` on the wall jumps
+/// to the next agent that needs you (Alt+N, which does it anywhere, is `next_key`'s).
 fn keys(event: keyboard::Event) -> Option<Message> {
     match event {
         keyboard::Event::KeyPressed {
@@ -4394,15 +4449,7 @@ fn keys(event: keyboard::Event) -> Option<Message> {
             key: keyboard::Key::Character(letter),
             modifiers,
             ..
-        } if letter.eq_ignore_ascii_case("n") => {
-            if modifiers.alt() && !modifiers.control() {
-                Some(Message::NextNeedsYou { bare: false })
-            } else if modifiers.is_empty() {
-                Some(Message::NextNeedsYou { bare: true })
-            } else {
-                None
-            }
-        }
+        } if letter.eq_ignore_ascii_case("n") && modifiers.is_empty() => Some(Message::NextNeedsYou { bare: true }),
         _ => None,
     }
 }
@@ -5593,6 +5640,36 @@ mod tests {
                 "what was typed after {what} went nowhere"
             );
         }
+    }
+
+    /// Alt+N jumps to the next agent that needs you also while a text field has the focus, and
+    /// types no "n" into it: on Linux the key brings an "n" as its text, which a field would take.
+    #[test]
+    fn alt_n_in_a_text_field_jumps_without_typing_an_n() {
+        let mut app = viewing(waiting_worker());
+        let _ = app.update(Message::Saying("ab12".to_owned(), "draft".to_owned()));
+        let alt_n = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("n".into()),
+            modified_key: keyboard::Key::Character("n".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyN),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::ALT,
+            text: Some("n".into()),
+            repeat: false,
+        });
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut renderer = renderer();
+        let (_, sent) = redraw(&app, Cache::default(), &mut renderer, |ui, renderer, messages| {
+            let field = found(ui, renderer, "draft").into_iter().next().expect("the field");
+            let at = mouse::Cursor::Available(field.visible_bounds().expect("the field shows").center());
+            simulate(ui, renderer, messages, at, iced_test::simulator::click());
+            simulate(ui, renderer, messages, at, [alt_n]);
+        });
+        assert!(
+            matches!(&sent[..], [Message::NextNeedsYou { bare: false }]),
+            "Alt+N sent {} messages, or typed into the field",
+            sent.len()
+        );
     }
 
     /// A dial's card, opened over a wall scrolled down and closed again, leaves the wall where
@@ -6859,9 +6936,15 @@ mod resting_tests {
     fn review_work_copy_switch_changes_comments_undo_and_finish_asks() {
         use std::sync::Mutex;
         static STARTED_COPY: Mutex<Vec<bool>> = Mutex::new(Vec::new());
-        fn fake_start(_: &str, _: &str, _: Harness, _: Option<&str>, own_copy: bool) -> anyhow::Result<String> {
+        fn fake_start(
+            _: &str,
+            _: &str,
+            _: Harness,
+            _: Option<&str>,
+            own_copy: bool,
+        ) -> anyhow::Result<(String, Option<String>)> {
             STARTED_COPY.lock().unwrap().push(own_copy);
-            Ok("aa11bb22".to_owned())
+            Ok(("aa11bb22".to_owned(), None))
         }
         static ORDERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
         fn fake_keeper(_: &str, order: &Order) -> anyhow::Result<()> {
@@ -6968,6 +7051,7 @@ mod resting_tests {
                     files: vec![file.clone()],
                     ..changes::Summary::default()
                 },
+                problem: None,
             })),
         )));
         assert!(shows(&app, "See the changes"));
@@ -6990,6 +7074,7 @@ mod resting_tests {
                     files: vec![file.clone()],
                     ..changes::Summary::default()
                 },
+                problem: None,
             })),
         )));
         let diff_want = Want::Diff {
@@ -7029,5 +7114,333 @@ mod resting_tests {
         feed(&mut app, outputs(sent));
         let orders = ORDERS.lock().unwrap();
         assert!(orders.iter().any(|o| o.contains("Keep old line")), "{orders:?}");
+    }
+
+    /// An agent Heron started, waiting, working in `folder`.
+    fn heron_agent(id: &str, folder: &str) -> Item {
+        Item {
+            id: format!("worker:{id}"),
+            source: Source::Process,
+            kind: Kind::Agent,
+            isolation: Isolation::Process,
+            name: format!("Agent {id}"),
+            running: true,
+            started_by: "Heron".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: "waiting for you".to_owned(),
+            active: false,
+            since: Some(100),
+            detail: Detail::Agent {
+                harness: "omp".to_owned(),
+                pid: 42,
+                folder: Some(folder.to_owned()),
+                pane: None,
+                session_file: None,
+                last_deed: None,
+                helpers: Vec::new(),
+                asks: Vec::new(),
+                worker: Some(crate::model::Worker {
+                    id: id.to_owned(),
+                    model: None,
+                    task: "Fix it".to_owned(),
+                    said: None,
+                    ended: None,
+                }),
+            },
+            ending: None,
+        }
+    }
+
+    /// A file changed by an agent.
+    fn changed_file(path: &str) -> changes::FileSum {
+        changes::FileSum {
+            path: path.to_owned(),
+            old_path: None,
+            status: changes::Status::Changed,
+            added: Some(1),
+            removed: Some(1),
+            its_own: true,
+        }
+    }
+
+    /// A copy of `/tmp/heron` for the agent `id`, started at commit `base`.
+    fn work_copy(id: &str, base: &str) -> copy::Copy {
+        copy::Copy {
+            id: id.to_owned(),
+            repo: PathBuf::from("/tmp/heron"),
+            sub: PathBuf::new(),
+            path: PathBuf::from(format!("/tmp/copy-{id}")),
+            branch: format!("heron/fix-{id}"),
+            base: base.to_owned(),
+            base_branch: Some("main".to_owned()),
+            made_at: 1000,
+            copied: Vec::new(),
+            finished: None,
+        }
+    }
+
+    /// `app` reads what the agent `item` changed: `files`, since `since`, in `copy` if any.
+    fn reads_changes(app: &mut App, item: &Item, since: changes::Since, copy: Option<copy::Copy>, files: &[&str]) {
+        let Detail::Agent { folder, worker, .. } = &item.detail else {
+            panic!("not an agent");
+        };
+        let want = Want::Changed {
+            worker_id: worker.as_ref().map(|worker| worker.id.clone()),
+            folder: folder.clone().unwrap_or_default(),
+            session_file: None,
+        };
+        let summary = changes::Summary {
+            files: files.iter().map(|path| changed_file(path)).collect(),
+            ..changes::Summary::default()
+        };
+        let changed = view::Changed {
+            since,
+            copy,
+            summary,
+            problem: None,
+        };
+        let _ = app.update(Message::View((want, Seen::Changed(Box::new(changed)))));
+    }
+
+    /// Undo says what it really puts back: "before it started" only from a start that was
+    /// marked; else "at the last commit", saying the user's own edits go too. The note sent to
+    /// the agent says the same.
+    #[test]
+    fn undo_asks_in_words_of_what_it_puts_back() {
+        static ORDERS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn keeper(_: &str, order: &Order) -> anyhow::Result<()> {
+            if let Order::Say { text } = order {
+                ORDERS.lock().unwrap().push(text.clone());
+            }
+            Ok(())
+        }
+        fn undoer(_: &changes::Since, file: &changes::FileSum) -> anyhow::Result<String> {
+            Ok(format!("Put back {}.", file.path))
+        }
+        let agent = heron_agent("ab12", "/tmp/work");
+        let mut app = App::new(Some(Open::Changes(agent.id.clone())), Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent.clone()],
+            ..Sight::default()
+        })));
+        (app.keeper, app.undoer) = (keeper, undoer);
+        app.changes_page.enter(&agent.id);
+        let ask = |app: &mut App| {
+            // A window narrower than `WIDE` shows the diff once a file is picked.
+            let _ = app.update(Message::Changes(changes_view::Act::PickFile("a.rs".to_owned())));
+            let _ = app.update(Message::Changes(changes_view::Act::AskUndo(changed_file("a.rs"))));
+        };
+
+        // An agent Heron started whose start could not be marked: only the last commit is known.
+        let last = changes::Since::LastCommit {
+            folder: PathBuf::from("/tmp/work"),
+        };
+        reads_changes(&mut app, &agent, last, None, &["a.rs"]);
+        ask(&mut app);
+        assert!(shows(
+            &app,
+            "Put back a.rs as it was at the last commit? Every change made to it since is lost: the agent's, and your own uncommitted edits to it too."
+        ));
+        assert!(!shows(
+            &app,
+            "Put back a.rs as it was before it started? What it changed in this file is lost."
+        ));
+        let undone = app.update(Message::Changes(changes_view::Act::ConfirmUndo));
+        feed(&mut app, outputs(undone));
+        let sent = app.update(Message::Changes(changes_view::Act::SendComments));
+        feed(&mut app, outputs(sent));
+        let orders = ORDERS.lock().unwrap().clone();
+        assert!(
+            orders
+                .iter()
+                .any(|o| o.contains("I put back a.rs as it was at the last commit.")),
+            "{orders:?}"
+        );
+
+        // Its start was marked: before it started.
+        let start = changes::Since::Start {
+            folder: PathBuf::from("/tmp/work"),
+            commit: "abc1234".to_owned(),
+        };
+        reads_changes(&mut app, &agent, start, None, &["a.rs"]);
+        ask(&mut app);
+        assert!(shows(
+            &app,
+            "Put back a.rs as it was before it started? What it changed in this file is lost."
+        ));
+    }
+
+    /// "Show in Tern" only says how it went: comments not yet copied stay.
+    #[test]
+    fn show_in_tern_keeps_unsent_comments() {
+        let mut app = App::new(None, Mode::LightGrey);
+        app.changes_page.enter("process:7");
+        app.changes_page.general = "Use smaller steps".to_owned();
+        let _ = app.update(Message::Changes(changes_view::Act::Shown(Ok(String::new()))));
+        assert_eq!(app.changes_page.general, "Use smaller steps");
+        assert_eq!(app.changes_page.note.as_deref(), Some("Shown in Tern."));
+    }
+
+    /// The Changes page of an agent keeps what was typed, what was put back and the file shown
+    /// when it is closed and opened again, and the file shown when the list is read again in
+    /// another order; another agent's page starts empty.
+    #[test]
+    fn the_changes_page_keeps_its_work_and_the_file_shown() {
+        let (agent, other) = (heron_agent("ab12", "/tmp/work"), heron_agent("cd34", "/tmp/else"));
+        let mut app = App::new(Some(Open::Thing(agent.id.clone())), Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent.clone(), other.clone()],
+            ..Sight::default()
+        })));
+        let start = || changes::Since::Start {
+            folder: PathBuf::from("/tmp/work"),
+            commit: "abc1234".to_owned(),
+        };
+        let _ = app.update(Message::Open(Open::Changes(agent.id.clone())));
+        reads_changes(&mut app, &agent, start(), None, &["b.rs", "a.rs"]);
+        assert_eq!(app.changes_page.open_file.as_deref(), Some("b.rs"));
+        reads_changes(&mut app, &agent, start(), None, &["a.rs", "b.rs"]);
+        assert_eq!(
+            app.changes_page.open_file.as_deref(),
+            Some("b.rs"),
+            "the file shown moved"
+        );
+
+        let _ = app.update(Message::Changes(changes_view::Act::GeneralText(
+            "Smaller steps".to_owned(),
+        )));
+        let _ = app.update(Message::Changes(changes_view::Act::Undone {
+            item: agent.id.clone(),
+            path: "a.rs".to_owned(),
+            to: changes::Back::Start,
+            result: Ok("Put back a.rs.".to_owned()),
+        }));
+        let _ = app.update(Message::Open(Open::Thing(agent.id.clone())));
+        let _ = app.update(Message::Open(Open::Changes(agent.id.clone())));
+        assert_eq!(app.changes_page.general, "Smaller steps");
+        assert_eq!(app.changes_page.undone.len(), 1);
+        assert_eq!(app.changes_page.open_file.as_deref(), Some("b.rs"));
+
+        let _ = app.update(Message::Open(Open::Changes(other.id.clone())));
+        assert!(app.changes_page.general.is_empty() && app.changes_page.undone.is_empty());
+        assert_eq!(app.changes_page.open_file, None);
+    }
+
+    /// How finishing its copy went stays in an agent's view after the agent is gone, which
+    /// finishing makes it.
+    #[test]
+    fn the_end_of_a_copy_shows_after_its_agent_is_gone() {
+        let agent = heron_agent("ab12", "/tmp/copy-ab12");
+        let mut app = App::new(Some(Open::Thing(agent.id.clone())), Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent.clone()],
+            ..Sight::default()
+        })));
+        let words =
+            "Its work is on branch heron/fix-ab12 in ~/heron; `git switch heron/fix-ab12` puts it in your folder.";
+        let _ = app.update(Message::Finished(
+            agent.id.clone(),
+            Ok(copy::Outcome::Done(words.to_owned())),
+        ));
+        let _ = app.update(Message::Watch(Update::Sight(Sight::default())));
+        assert!(shows(&app, "It no longer exists."));
+        assert!(shows(&app, words));
+    }
+
+    /// The copies no agent works in are looked for once the wall has been looked at, not
+    /// before; finishing one says how many files it changed, and how it went stays shown once
+    /// it has left the list.
+    #[test]
+    fn orphans_are_listed_after_the_first_look_with_their_real_count() {
+        fn sweeper() -> Vec<copy::Orphan> {
+            vec![copy::Orphan {
+                copy: work_copy("ef56", "abc1234"),
+                files: 3,
+            }]
+        }
+        let mut app = App::new(Some(Open::NewTask), Mode::LightGrey);
+        app.sweeper = sweeper;
+        let first = app.update(Message::Watch(Update::Sight(Sight::default())));
+        let swept = outputs(first);
+        assert!(
+            matches!(&swept[..], [Message::Orphans(orphans)] if orphans.len() == 1),
+            "the first look did not sweep"
+        );
+        let again = app.update(Message::Watch(Update::Sight(Sight::default())));
+        assert!(outputs(again).is_empty(), "every look swept");
+        feed(&mut app, swept);
+
+        let _ = app.update(Message::Finish {
+            item: "orphan:ef56".to_owned(),
+            copy: Box::new(work_copy("ef56", "abc1234")),
+            how: copy::Finish::ThrowAway,
+            task: "heron/fix-ef56".to_owned(),
+        });
+        assert!(shows(
+            &app,
+            "Throw away its work? 3 changed file(s) and its commits on heron/fix-ef56 are lost, and the agent ends."
+        ));
+        let words = "Thrown away: its copy and the branch heron/fix-ef56 are gone.";
+        let _ = app.update(Message::Finished(
+            "orphan:ef56".to_owned(),
+            Ok(copy::Outcome::Done(words.to_owned())),
+        ));
+        let _ = app.update(Message::Orphans(Vec::new()));
+        assert!(shows(&app, words));
+    }
+
+    /// A start that could not be marked says so in the new agent's view, while it starts and
+    /// once it is on the wall; there, what it changed says it is counted since the last commit.
+    #[test]
+    fn an_unmarked_start_says_its_changes_count_since_the_last_commit() {
+        let note = "Heron could not note how the folder was before it started (no room), so what it changes is shown since the last commit, together with your own changes.";
+        let mut app = App::new(Some(Open::NewTask), Mode::LightGrey);
+        let _ = app.update(Message::Started(Ok(("ab12".to_owned(), Some(note.to_owned())))));
+        assert!(shows(&app, "It is starting."));
+        assert!(shows(&app, note));
+        let agent = heron_agent("ab12", "/tmp/work");
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent.clone()],
+            ..Sight::default()
+        })));
+        assert!(shows(&app, note));
+        let last = changes::Since::LastCommit {
+            folder: PathBuf::from("/tmp/work"),
+        };
+        reads_changes(&mut app, &agent, last, None, &["a.rs"]);
+        assert!(shows(
+            &app,
+            "Counted since the last commit in this folder, so your own uncommitted changes are among them."
+        ));
+    }
+
+    /// When what an agent changed in its copy cannot be read, its view says why and still
+    /// offers to finish the copy.
+    #[test]
+    fn a_copy_whose_changes_cannot_be_read_still_offers_its_end() {
+        let agent = heron_agent("ab12", "/tmp/copy-ab12");
+        let mut app = App::new(Some(Open::Thing(agent.id.clone())), Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent.clone()],
+            ..Sight::default()
+        })));
+        let want = Want::Changed {
+            worker_id: Some("ab12".to_owned()),
+            folder: "/tmp/copy-ab12".to_owned(),
+            session_file: None,
+        };
+        let changed = view::Changed {
+            since: changes::Since::Start {
+                folder: PathBuf::from("/tmp/copy-ab12"),
+                commit: "abc1234".to_owned(),
+            },
+            copy: Some(work_copy("ab12", "abc1234")),
+            summary: changes::Summary::default(),
+            problem: Some("What it changed could not be read: permission denied".to_owned()),
+        };
+        let _ = app.update(Message::View((want, Seen::Changed(Box::new(changed)))));
+        assert!(shows(&app, "What it changed could not be read: permission denied"));
+        assert!(shows(&app, "Bring it into heron"));
     }
 }

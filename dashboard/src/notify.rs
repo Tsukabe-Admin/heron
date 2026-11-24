@@ -17,7 +17,7 @@ use anyhow::{Context, Result, ensure};
 use crate::{
     form::Form,
     look,
-    model::{Ask, Detail, Gauge, HOT, Item, Meter, Prompt},
+    model::{Ask, Detail, Gauge, HOT, Item, Meter, Prompt, SourceState},
     prose,
     sources::feed,
 };
@@ -28,8 +28,12 @@ const BODY: usize = 200;
 /// Something the desktop is told.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Notice {
-    /// The id of the agent it is about, whose view its "Open" opens.
+    /// The id of the agent it is about, whose view its "Open" opens; `card:N` opens that card's
+    /// memory; empty opens nothing.
     pub item: String,
+    /// Which notification it takes the place of: the one shown before about the same agent,
+    /// about the same card's memory or warmth, about the same runtime or the same model's spill.
+    pub slot: String,
     /// What happened, in one line: "Pick a colour asks you something".
     pub title: String,
     /// More about it: the question, what the agent said last, why it ended.
@@ -72,8 +76,9 @@ pub struct Watch {
 
 impl Watch {
     /// What has happened since the last look at the wall, which now holds `items` and `meters`,
-    /// at `now` in seconds since 1970. The first look only learns how things are.
-    pub fn news(&mut self, items: &[Item], meters: &[Meter], now: u64) -> Vec<Notice> {
+    /// at `now` in seconds since 1970. The first look only learns how things are. What a source
+    /// in `sources` could not say this time (Ollama's models, the cards' programs) is not news.
+    pub fn news(&mut self, items: &[Item], meters: &[Meter], sources: &[SourceState], now: u64) -> Vec<Notice> {
         let first = !self.looked;
         if first {
             self.looked = true;
@@ -110,6 +115,7 @@ impl Watch {
                 (None, Some(then), Some(worker)) if then.running && !item.running => {
                     worker.ended.as_deref().map(|why| Notice {
                         item: item.id.clone(),
+                        slot: item.id.clone(),
                         title: format!("{} ended by itself", item.name),
                         body: why.to_owned(),
                     })
@@ -129,6 +135,7 @@ impl Watch {
                         .and_then(|said| said.lines().map(prose::plain).find(|line| !line.is_empty()));
                     Some(Notice {
                         item: item.id.clone(),
+                        slot: item.id.clone(),
                         title: match worker {
                             Some(_) => format!("{} has finished", item.name),
                             None => format!("{} waits for you", item.name),
@@ -141,13 +148,28 @@ impl Watch {
             news.extend(notice);
         }
         self.was.retain(|id, _| items.iter().any(|item| item.id == *id));
-        self.watch_models(items, first, &mut news);
+        let unknown = |name: &str| {
+            sources
+                .iter()
+                .any(|source| source.name == name && source.missing.is_some())
+        };
+        self.watch_models(items, first, unknown("ollama"), unknown("graphics cards"), &mut news);
         self.watch_cards(meters, first, &mut news);
         news
     }
 
-    /// Model runtimes that stopped running, and models that spilled into the PC's memory.
-    fn watch_models(&mut self, items: &[Item], first: bool, news: &mut Vec<Notice>) {
+    /// Model runtimes that stopped running, and models that spilled into the PC's memory. On a
+    /// look where Ollama did not say which models it holds (`models_unknown`), what spilled is
+    /// kept as it was; on one where the cards did not say which programs compute on them
+    /// (`cards_unknown`), the runtimes found only that way are, so that none is told of twice.
+    fn watch_models(
+        &mut self,
+        items: &[Item],
+        first: bool,
+        models_unknown: bool,
+        cards_unknown: bool,
+        news: &mut Vec<Notice>,
+    ) {
         let mut running_now = HashMap::new();
         let mut spilled_now = HashSet::new();
         for item in items {
@@ -163,6 +185,7 @@ impl Watch {
                         if !first && !self.spilled.contains(&key) {
                             news.push(Notice {
                                 item: item.id.clone(),
+                                slot: format!("{}:spill:{}", item.id, model.name),
                                 title: format!("{} spilled into this PC's memory", model.name),
                                 body: warning,
                             });
@@ -171,12 +194,19 @@ impl Watch {
                 }
             }
         }
+        if !models_unknown {
+            self.spilled = spilled_now;
+        }
+        if cards_unknown {
+            return;
+        }
         if !first {
             for (id, name) in &self.models {
                 if !running_now.contains_key(id) {
                     let still_shown = items.iter().any(|item| item.id == *id);
                     news.push(Notice {
                         item: if still_shown { id.clone() } else { String::new() },
+                        slot: format!("{id}:stopped"),
                         title: format!("{name} stopped running"),
                         body: "The model runtime is no longer running.".to_owned(),
                     });
@@ -184,7 +214,6 @@ impl Watch {
             }
         }
         self.models = running_now;
-        self.spilled = spilled_now;
     }
 
     /// Graphics cards that got too hot, slowed themselves down, or nearly filled their memory.
@@ -198,6 +227,7 @@ impl Watch {
                 if self.full_cards.insert(index) && !first {
                     news.push(Notice {
                         item: target.clone(),
+                        slot: format!("{target}:full"),
                         title: format!("{} memory is almost full", meter.full_name()),
                         body: format!(
                             "{} of {} in use ({percent}%).",
@@ -217,6 +247,7 @@ impl Watch {
                             false => format!("{} is slowing itself down", meter.full_name()),
                         };
                         news.push(Notice {
+                            slot: format!("{target}:hot"),
                             item: target,
                             title,
                             body: why,
@@ -240,13 +271,14 @@ fn asked(item: &Item, ask: &Ask) -> Notice {
     };
     Notice {
         item: item.id.clone(),
+        slot: item.id.clone(),
         title: format!("{} asks you something", item.name),
         body: words,
     }
 }
 
-/// The notification shown last about each agent, by the agent's id: the next one about it takes
-/// its place, so that an agent has one notification at a time.
+/// The notification shown last in each slot (`Notice::slot`): the next one in it takes its place,
+/// so that an agent, or one card's warning, has one notification at a time.
 static SHOWN: Mutex<BTreeMap<String, Shown>> = Mutex::new(BTreeMap::new());
 
 /// A notification shown, and the `notify-send` still waiting on its click, if one is.
@@ -256,14 +288,14 @@ struct Shown {
     waiting: Option<u32>,
 }
 
-/// Shows `notice` and waits until it is clicked or closed, or another about the same agent takes
-/// its place. Says whether its "Open" was clicked.
+/// Shows `notice` and waits until it is clicked or closed, or another in the same slot takes its
+/// place. Says whether its "Open" was clicked.
 pub fn show(notice: &Notice) -> Result<bool> {
     // The desktop keeps a notification until it is cleared away, and `notify-send` waits as long:
     // the one waiting on the notification this one replaces stops, and this one takes its clicks.
     // It is marked as replaced first, so that its own thread knows it did not fail.
     let before = SHOWN.lock().ok().and_then(|mut shown| {
-        shown.get_mut(&notice.item).map(|shown| {
+        shown.get_mut(&notice.slot).map(|shown| {
             let was = *shown;
             shown.waiting = None;
             was
@@ -286,7 +318,7 @@ pub fn show(notice: &Notice) -> Result<bool> {
     let number = lines.next().and_then(|line| line.trim().parse().ok());
     if let (Some(number), Ok(mut shown)) = (number, SHOWN.lock()) {
         shown.insert(
-            notice.item.clone(),
+            notice.slot.clone(),
             Shown {
                 number,
                 waiting: Some(pid),
@@ -298,7 +330,7 @@ pub fn show(notice: &Notice) -> Result<bool> {
     // Stopped because another took its place: not a failure; clicked only if it was before.
     let replaced = number.is_some()
         && match SHOWN.lock() {
-            Ok(mut shown) => match shown.get_mut(&notice.item) {
+            Ok(mut shown) => match shown.get_mut(&notice.slot) {
                 Some(shown) if shown.waiting == Some(pid) => {
                     shown.waiting = None;
                     false
@@ -315,7 +347,7 @@ pub fn show(notice: &Notice) -> Result<bool> {
 }
 
 /// What `notify-send` is given to show `notice`. `replaces`: the number of the notification
-/// about the same agent shown before, which this one takes the place of.
+/// shown before in the same slot, which this one takes the place of.
 fn command(notice: &Notice, replaces: Option<u32>) -> Vec<String> {
     let mut args: Vec<String> = [
         "--app-name=Heron",
@@ -412,29 +444,33 @@ mod tests {
             agent("busy", true, Some(4), None),
             agent("idle", false, Some(5), None),
         ];
-        assert!(watch.news(&wall, &[], 1000).is_empty());
+        assert!(watch.news(&wall, &[], &[], 1000).is_empty());
         // The same again: still nothing.
-        assert!(watch.news(&wall, &[], 1002).is_empty());
+        assert!(watch.news(&wall, &[], &[], 1002).is_empty());
     }
 
     #[test]
     fn an_agent_that_stops_working_or_asks_is_told_of_once() {
         let mut watch = Watch::default();
         let at_work = [agent("tern", true, Some(3), None), agent("loose", true, None, None)];
-        assert!(watch.news(&at_work, &[], 1000).is_empty());
+        assert!(watch.news(&at_work, &[], &[], 1000).is_empty());
 
         // The one in a tab waits for you; the one with no tab only went quiet.
         let quiet = [agent("tern", false, Some(3), None), agent("loose", false, None, None)];
-        let news = watch.news(&quiet, &[], 1002);
+        let news = watch.news(&quiet, &[], &[], 1002);
         assert_eq!(
             news,
             [Notice {
                 item: "tern".to_owned(),
+                slot: "tern".to_owned(),
                 title: "tern agent waits for you".to_owned(),
                 body: "It waits for what you tell it next.".to_owned(),
             }]
         );
-        assert!(watch.news(&quiet, &[], 1004).is_empty(), "no repeat on the next look");
+        assert!(
+            watch.news(&quiet, &[], &[], 1004).is_empty(),
+            "no repeat on the next look"
+        );
 
         // It asks something: told once, however many looks see the question.
         let asks = [asking(
@@ -442,21 +478,21 @@ mod tests {
             1005,
             "Delete the cache?\nIt holds 2 GB.",
         )];
-        let news = watch.news(&asks, &[], 1006);
+        let news = watch.news(&asks, &[], &[], 1006);
         assert_eq!(news.len(), 1);
         assert_eq!(news[0].title, "tern agent asks you something");
         assert_eq!(news[0].body, "Delete the cache?");
-        assert!(watch.news(&asks, &[], 1008).is_empty());
+        assert!(watch.news(&asks, &[], &[], 1008).is_empty());
         // It drops off the wall for a look and comes back with the same question.
-        assert!(watch.news(&[], &[], 1010).is_empty());
-        assert!(watch.news(&asks, &[], 1012).is_empty());
+        assert!(watch.news(&[], &[], &[], 1010).is_empty());
+        assert!(watch.news(&asks, &[], &[], 1012).is_empty());
     }
 
     #[test]
     fn an_agent_heron_started_says_it_has_finished_or_ended_by_itself() {
         let mut watch = Watch::default();
         let started = agent("worker:ab12", true, None, Some(worker(None, None)));
-        assert!(watch.news(std::slice::from_ref(&started), &[], 1000).is_empty());
+        assert!(watch.news(std::slice::from_ref(&started), &[], &[], 1000).is_empty());
 
         let finished = agent(
             "worker:ab12",
@@ -464,13 +500,13 @@ mod tests {
             None,
             Some(worker(Some("\n**Done:** the notes are tidy.\nTwo were merged."), None)),
         );
-        let news = watch.news(&[finished], &[], 1002);
+        let news = watch.news(&[finished], &[], &[], 1002);
         assert_eq!(news.len(), 1);
         assert_eq!(news[0].title, "worker:ab12 agent has finished");
         assert_eq!(news[0].body, "Done: the notes are tidy.");
 
         // Told to go on; then OMP fails.
-        assert!(watch.news(std::slice::from_ref(&started), &[], 1004).is_empty());
+        assert!(watch.news(std::slice::from_ref(&started), &[], &[], 1004).is_empty());
         let mut failed = agent(
             "worker:ab12",
             false,
@@ -478,7 +514,7 @@ mod tests {
             Some(worker(None, Some("OMP ended by itself (exit status: 1)"))),
         );
         failed.running = false;
-        let news = watch.news(&[failed], &[], 1006);
+        let news = watch.news(&[failed], &[], &[], 1006);
         assert_eq!(news.len(), 1);
         assert_eq!(news[0].title, "worker:ab12 agent ended by itself");
         assert_eq!(news[0].body, "OMP ended by itself (exit status: 1)");
@@ -495,12 +531,12 @@ mod tests {
             });
             meter
         };
-        let runtime = |spilled: Option<u32>| Item {
-            id: "model:ollama".to_owned(),
+        let named = |id: &str, name: &str, spilled: Option<u32>| Item {
+            id: id.to_owned(),
             source: Source::Process,
             kind: Kind::Model,
             isolation: Isolation::Process,
-            name: "Ollama".to_owned(),
+            name: name.to_owned(),
             running: true,
             started_by: "systemd".to_owned(),
             owner: None,
@@ -519,11 +555,12 @@ mod tests {
             },
             ending: None,
         };
+        let runtime = |spilled| named("model:ollama", "Ollama", spilled);
         let mut watch = Watch::default();
         // First look: healthy baseline.
-        assert!(watch.news(&[runtime(None)], &[card(4000, 60)], 1000).is_empty());
+        assert!(watch.news(&[runtime(None)], &[card(4000, 60)], &[], 1000).is_empty());
         // Card fills up to 96%, heats to 87 °C, and a model spills: three warnings once.
-        let news = watch.news(&[runtime(Some(40))], &[card(10_850, 87)], 1002);
+        let news = watch.news(&[runtime(Some(40))], &[card(10_850, 87)], &[], 1002);
         assert_eq!(news.len(), 3, "{news:?}");
         assert!(
             news.iter()
@@ -534,19 +571,97 @@ mod tests {
             news.iter()
                 .any(|n| n.item == "model:ollama" && n.title.contains("spilled"))
         );
+        // Each warning has a notification of its own: a later one never takes another's place.
+        let mut slots: Vec<&str> = news.iter().map(|n| n.slot.as_str()).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), 3, "{news:?}");
         // Next look at the same values (and dipping slightly within hysteresis): no repeats.
-        assert!(watch.news(&[runtime(Some(40))], &[card(10_500, 84)], 1004).is_empty());
+        assert!(
+            watch
+                .news(&[runtime(Some(40))], &[card(10_500, 84)], &[], 1004)
+                .is_empty()
+        );
         // Drops past hysteresis, then returns: warns again. And Ollama stops running.
-        assert!(watch.news(&[runtime(None)], &[card(8000, 70)], 1006).is_empty());
-        let news = watch.news(&[], &[card(10_850, 88)], 1008);
+        assert!(watch.news(&[runtime(None)], &[card(8000, 70)], &[], 1006).is_empty());
+        let news = watch.news(&[], &[card(10_850, 88)], &[], 1008);
         assert_eq!(news.len(), 3, "{news:?}");
         assert!(news.iter().any(|n| n.title == "Ollama stopped running"));
+
+        // Two runtimes that leave the wall each keep a notification of their own.
+        let two = [named("process:7", "vLLM", None), named("process:8", "llama.cpp", None)];
+        let mut watch = Watch::default();
+        assert!(watch.news(&two, &[], &[], 1000).is_empty());
+        let news = watch.news(&[], &[], &[], 1002);
+        assert_eq!(news.len(), 2, "{news:?}");
+        assert_ne!(news[0].slot, news[1].slot);
+    }
+
+    /// A look where Ollama or the cards did not answer says nothing of what they would have
+    /// told: a spill that never stopped is not told of again, and a runtime found only through
+    /// the cards did not stop.
+    #[test]
+    fn a_look_where_a_source_did_not_answer_is_not_news() {
+        use crate::model::Loaded;
+        let ollama = |spilled: Option<u32>| Item {
+            id: "process:99".to_owned(),
+            source: Source::Process,
+            kind: Kind::Model,
+            isolation: Isolation::Process,
+            name: "Ollama".to_owned(),
+            running: true,
+            started_by: "systemd".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: "running".to_owned(),
+            active: false,
+            since: None,
+            detail: Detail::Model {
+                runtime: "ollama".to_owned(),
+                pid: 99,
+                loaded: spilled
+                    .map(|percent| Loaded {
+                        name: "qwen3:14b".to_owned(),
+                        in_ram_percent: Some(percent),
+                        ..Loaded::default()
+                    })
+                    .into_iter()
+                    .collect(),
+            },
+            ending: None,
+        };
+        let mut computing = ollama(None);
+        computing.id = "process:7".to_owned();
+        computing.name = "python3".to_owned();
+        let silent = |name| SourceState {
+            name,
+            missing: Some("did not answer".to_owned()),
+        };
+        let mut watch = Watch::default();
+        assert!(
+            watch
+                .news(&[ollama(None), computing.clone()], &[], &[], 1000)
+                .is_empty()
+        );
+        let news = watch.news(&[ollama(Some(40)), computing.clone()], &[], &[], 1002);
+        assert_eq!(news.len(), 1, "{news:?}");
+        // Ollama does not answer: it shows no models. Then it answers with the same spill.
+        let news = watch.news(&[ollama(None), computing.clone()], &[], &[silent("ollama")], 1004);
+        assert!(news.is_empty(), "{news:?}");
+        let news = watch.news(&[ollama(Some(40)), computing.clone()], &[], &[], 1006);
+        assert!(news.is_empty(), "the same spill was told of again: {news:?}");
+        // The cards do not answer: what computes only on them drops off the wall for a look.
+        let news = watch.news(&[ollama(Some(40))], &[], &[silent("graphics cards")], 1008);
+        assert!(news.is_empty(), "{news:?}");
+        let news = watch.news(&[ollama(Some(40)), computing], &[], &[], 1010);
+        assert!(news.is_empty(), "{news:?}");
     }
 
     #[test]
     fn notify_send_is_asked_for_a_notification_with_an_open_button() {
         let notice = Notice {
             item: "worker:ab12".to_owned(),
+            slot: "worker:ab12".to_owned(),
             title: "-x asks you something".to_owned(),
             body: "Use <b> & keep it?".to_owned(),
         };
@@ -584,6 +699,7 @@ mod tests {
         if std::env::var_os(ALONE).is_some() {
             let notice = |title: &str| Notice {
                 item: "worker:ab12".to_owned(),
+                slot: "worker:ab12".to_owned(),
                 title: title.to_owned(),
                 body: String::new(),
             };
