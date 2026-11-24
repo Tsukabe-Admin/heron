@@ -36,8 +36,8 @@ impl<Message> canvas::Program<Message> for Waves<'_> {
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         vec![self.cache.draw(renderer, bounds.size(), |frame| {
             grid(frame);
-            for (trace, colour) in self.traces.iter().zip(look::TRACES.iter().cycle()) {
-                wave(frame, &trace.percent, *colour);
+            for trace in self.traces {
+                wave(frame, &trace.percent, look::trace_colour(trace.card));
             }
         })]
     }
@@ -59,7 +59,7 @@ impl<Message> canvas::Program<Message> for Stretch<'_> {
         vec![self.cache.draw(renderer, bounds.size(), |frame| {
             grid(frame);
             for series in self.series {
-                let colour = look::TRACES[series.card.map_or(0, |card| card as usize + 1) % look::TRACES.len()];
+                let colour = look::trace_colour(series.card);
                 stretch(frame, &series.values, colour);
             }
         })]

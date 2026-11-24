@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::{
     model::Loaded,
     sources::{
-        gpu, http,
+        gpu, http, procs,
         runtimes::{self, Installed, Report},
     },
 };
@@ -38,9 +38,15 @@ pub fn report(addresses: &[SocketAddr], family: &[u32], held: &[gpu::Held]) -> R
             .or_else(|_| http::get(WHO, address, "/api/v0/models").and_then(|body| models_before_v1(&body)));
         if let Ok(mut report) = report {
             // Its models share its processes: what they hold on a card is one model's only
-            // while it holds one.
+            // while it holds one. Exclude Electron's own GUI processes (`--type=…`), which
+            // hold memory on the display card even when the model sits on another card.
             if let [model] = report.loaded.as_mut_slice() {
-                model.cards = runtimes::cards_of(family, held);
+                let workers: Vec<u32> = family
+                    .iter()
+                    .copied()
+                    .filter(|&pid| !procs::command(pid).iter().any(|word| word.starts_with("--type=")))
+                    .collect();
+                model.cards = runtimes::cards_of(&workers, held);
             }
             return Ok(report);
         }

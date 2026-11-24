@@ -62,9 +62,14 @@ fn held(line: &str) -> Option<(u32, u64)> {
     Some((pid.trim().parse().ok()?, mib.trim().parse().ok()?))
 }
 
-pub fn cards() -> Result<Vec<Card>> {
+/// One look at every graphics card, keeping each card's own number.
+pub fn cards_now() -> Result<Vec<Now>> {
     let table = nvidia_smi(&[QUERY, "--format=csv,noheader,nounits"])?;
-    let cards = table.lines().filter_map(now).map(|card| Card {
+    Ok(table.lines().filter_map(now).collect())
+}
+
+pub fn cards() -> Result<Vec<Card>> {
+    let cards = cards_now()?.into_iter().map(|card| Card {
         name: card.model,
         used_mib: card.used_mib,
         total_mib: card.total_mib,

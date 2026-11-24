@@ -129,6 +129,9 @@ pub struct Sandbox {
     origin: incus::Origin,
     /// Spawns run one at a time, so two of them cannot both pass the budget check.
     spawning: tokio::sync::Mutex<()>,
+    /// Wakes run one at a time, so two parallel calls on a paused or idle sandbox do not both
+    /// try to start it at once.
+    waking: tokio::sync::Mutex<()>,
 }
 
 /// The tool surface. Each tool reports failure as text the agent can read and act on.
@@ -523,6 +526,7 @@ impl Sandbox {
     /// again. Says what it did, in words for the agent. One stopped from the window is refused:
     /// only a person starts that one again.
     async fn wake(&self, env_id: &str) -> Result<Option<String>> {
+        let _waking = self.waking.lock().await;
         let instance = incus::instance(env_id).await?;
         if instance.is_paused() {
             incus::resume(env_id).await?;
@@ -632,6 +636,7 @@ pub async fn serve() -> Result<()> {
         session: heron_core::random_hex(8)?,
         origin: incus::Origin::of_this_process(),
         spawning: tokio::sync::Mutex::new(()),
+        waking: tokio::sync::Mutex::new(()),
     };
     let service = sandbox.serve(stdio()).await.context("MCP handshake failed")?;
     service.waiting().await.context("MCP server task failed")?;

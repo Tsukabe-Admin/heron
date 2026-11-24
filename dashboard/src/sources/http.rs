@@ -15,6 +15,8 @@ use serde::Deserialize;
 
 /// How long a program may take to take the call, and to send each part of its answer.
 pub const PATIENCE: Duration = Duration::from_millis(800);
+/// The most bytes read from one local answer, so a stuck or streaming port cannot grow memory.
+const MAX_BODY: u64 = 4 * 1024 * 1024;
 
 /// Sends `request` to the program `who` at `address`, and gives back the body of its answer,
 /// which must say it went well.
@@ -26,8 +28,10 @@ pub fn ask(who: &str, address: SocketAddr, request: &str, patience: Duration) ->
     stream.write_all(request.as_bytes())?;
     let mut answer = Vec::new();
     stream
+        .take(MAX_BODY + 1)
         .read_to_end(&mut answer)
         .with_context(|| format!("{who} stopped answering"))?;
+    ensure!(answer.len() as u64 <= MAX_BODY, "{who}'s answer is too large");
     let answer = String::from_utf8_lossy(&answer);
     let (head, body) = answer
         .split_once("\r\n\r\n")
@@ -102,5 +106,27 @@ mod tests {
         assert!(head.starts_with("POST /api/show HTTP/1.0\r\n"));
         assert!(head.contains(&format!("Content-Length: {}", body.len())));
         assert_eq!(body, r#"{"model":"qwen3:8b"}"#);
+    }
+
+    #[test]
+    fn an_answer_past_the_limit_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0; 256];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+                let chunk = vec![b'x'; 64 * 1024];
+                for _ in 0..(MAX_BODY / (64 * 1024) + 2) {
+                    if stream.write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let error = get("test", address, "/big").unwrap_err();
+        assert!(format!("{error:#}").contains("too large"), "{error:#}");
+        let _ = server.join();
     }
 }

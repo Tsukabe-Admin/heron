@@ -47,6 +47,13 @@ pub const GHOST: Color = color!(0x2e4783);
 /// measured, and the panel names them in words beside them; on cards they keep their
 /// meaning of rule 2.
 pub const TRACES: [Color; 3] = [PINK, MINT, YELLOW];
+
+/// The colour of one thing in the panel: pink for the processor or the PC's memory (`None`),
+/// then each graphics card by its own number, so a missing lower-numbered card never shifts
+/// another card's colour.
+pub fn trace_colour(card: Option<u32>) -> Color {
+    TRACES[card.map_or(0, |card| card as usize + 1) % TRACES.len()]
+}
 /// The programs on the Usage page of History, in the order `past::Harness::ALL` names them:
 /// OMP, then Claude Code. As in the panel, inside that page these colours name what they
 /// stand for, and the page names them in a legend (LOOK.md rule 21).

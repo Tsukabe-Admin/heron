@@ -55,6 +55,11 @@ fn read(
     struct Entry {
         id: String,
         meta: Option<Meta>,
+        status: Option<Status>,
+    }
+    #[derive(Deserialize)]
+    struct Status {
+        value: Option<String>,
     }
     #[derive(Deserialize)]
     struct Meta {
@@ -70,7 +75,18 @@ fn read(
         n_ctx: Option<u64>,
     }
     let list: List = serde_json::from_str(models).context("unexpected list of models from llama.cpp")?;
-    let entry = list.data.into_iter().next().context("llama.cpp holds no model")?;
+    // In router mode `/v1/models` lists unloaded models too, each with `status.value`.
+    let entry = list
+        .data
+        .into_iter()
+        .find(|entry| {
+            entry
+                .status
+                .as_ref()
+                .and_then(|s| s.value.as_deref())
+                .is_none_or(|v| v == "loaded")
+        })
+        .context("llama.cpp holds no model")?;
     let props: Option<Props> = props.and_then(|body| serde_json::from_str(body).ok());
     let context = props
         .as_ref()
@@ -137,27 +153,37 @@ pub fn layers(path: &Path) -> Option<u32> {
     read_layers(&mut BufReader::new(File::open(path).ok()?))
 }
 
+/// Bounds on a GGUF header read: a corrupt or hostile file cannot spin or overflow the stack.
+const MAX_HEADER: u64 = 16 * 1024 * 1024;
+const MAX_ENTRIES: u64 = 100_000;
+const MAX_DEPTH: usize = 8;
+
 /// Reads a GGUF header up to the key that ends in ".block_count". The header lists the model's
 /// shape first and its tokenizer's long lists last, so little of the file is read.
 fn read_layers(file: &mut impl Read) -> Option<u32> {
+    let mut file = file.take(MAX_HEADER);
     let mut magic = [0; 4];
     file.read_exact(&mut magic).ok()?;
     // Version 1 counted in 32 bits; 2 and 3 in 64.
-    if &magic != b"GGUF" || read_u32(file)? < 2 {
+    if &magic != b"GGUF" || read_u32(&mut file)? < 2 {
         return None;
     }
-    let _tensors = read_u64(file)?;
-    for _ in 0..read_u64(file)? {
-        let key = read_string(file)?;
-        let kind = read_u32(file)?;
+    let _tensors = read_u64(&mut file)?;
+    let entries = read_u64(&mut file)?;
+    if entries > MAX_ENTRIES {
+        return None;
+    }
+    for _ in 0..entries {
+        let key = read_string(&mut file)?;
+        let kind = read_u32(&mut file)?;
         if key.ends_with(".block_count") {
             return match kind {
-                4 | 5 => read_u32(file),
-                10 | 11 => u32::try_from(read_u64(file)?).ok(),
+                4 | 5 => read_u32(&mut file),
+                10 | 11 => u32::try_from(read_u64(&mut file)?).ok(),
                 _ => None,
             };
         }
-        skip(file, kind)?;
+        skip(&mut file, kind, 0)?;
     }
     None
 }
@@ -174,7 +200,10 @@ fn size_of(kind: u32) -> Option<u64> {
 }
 
 /// Reads past a value of the GGUF type `kind`: 8 a text, 9 a list of values of one type.
-fn skip(file: &mut impl Read, kind: u32) -> Option<()> {
+fn skip(file: &mut impl Read, kind: u32, depth: usize) -> Option<()> {
+    if depth >= MAX_DEPTH {
+        return None;
+    }
     match kind {
         8 => {
             let length = read_u64(file)?;
@@ -185,7 +214,8 @@ fn skip(file: &mut impl Read, kind: u32) -> Option<()> {
             let count = read_u64(file)?;
             match size_of(inner) {
                 Some(size) => discard(file, size.checked_mul(count)?),
-                None => (0..count).try_for_each(|_| skip(file, inner)),
+                None if count <= MAX_ENTRIES => (0..count).try_for_each(|_| skip(file, inner, depth + 1)),
+                None => None,
             }
         }
         kind => discard(file, size_of(kind)?),
@@ -352,5 +382,28 @@ llamacpp:requests_deferred 2
         // A file named from another folder than this program's is not guessed at.
         assert_eq!(in_ram(&command("18"), Some("models/qwen3-8b.gguf")), None);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn router_mode_skips_unloaded_models_and_deep_gguf_arrays_do_not_overflow() {
+        let models = r#"{"data":[
+            {"id":"first.gguf","status":{"value":"unloaded"}},
+            {"id":"second.gguf","status":{"value":"loaded"}}
+        ]}"#;
+        let (model, _) = read(models, None, None, None).unwrap();
+        assert_eq!(model.name, "second");
+        // A corrupt GGUF with nested arrays past MAX_DEPTH is refused without recursing deep.
+        let mut hostile = Vec::from(*b"GGUF");
+        hostile.extend(3u32.to_le_bytes());
+        hostile.extend(0u64.to_le_bytes());
+        hostile.extend(1u64.to_le_bytes());
+        hostile.extend(1u64.to_le_bytes());
+        hostile.push(b'a');
+        hostile.extend(9u32.to_le_bytes());
+        for _ in 0..32 {
+            hostile.extend(9u32.to_le_bytes());
+            hostile.extend(1u64.to_le_bytes());
+        }
+        assert_eq!(read_layers(&mut hostile.as_slice()), None);
     }
 }

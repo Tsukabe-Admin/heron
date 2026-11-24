@@ -1538,9 +1538,16 @@ impl App {
         sight
             .meters
             .iter()
-            .zip(look::TRACES.iter().cycle())
-            .find(|(meter, _)| meter.gauge == gauge)
-            .map(|(meter, &colour)| (meter, colour))
+            .find(|meter| meter.gauge == gauge)
+            .map(|meter| (meter, Self::gauge_colour(meter.gauge)))
+    }
+
+    /// The colour of a memory dial: pink for RAM, then each card by its own number.
+    fn gauge_colour(gauge: Gauge) -> Color {
+        look::trace_colour(match gauge {
+            Gauge::Ram => None,
+            Gauge::Card(index) => Some(index),
+        })
     }
 
     // ---- the wall --------------------------------------------------------------------------
@@ -1602,17 +1609,14 @@ impl App {
             })
             .sum();
         let roomy = look::takes(heading.len(), look::BODY) + in_full <= waves_room;
-        let legend = sight
-            .busy
-            .iter()
-            .zip(look::TRACES.iter().cycle())
-            .map(|(trace, &colour)| {
-                let label = format!("{} {}", trace.label(roomy), now(trace));
-                row![look::chip(colour), fact(label, ON_VIEW)]
-                    .spacing(look::S8)
-                    .align_y(Center)
-                    .into()
-            });
+        let legend = sight.busy.iter().map(|trace| {
+            let colour = look::trace_colour(trace.card);
+            let label = format!("{} {}", trace.label(roomy), now(trace));
+            row![look::chip(colour), fact(label, ON_VIEW)]
+                .spacing(look::S8)
+                .align_y(Center)
+                .into()
+        });
         let height = if short { WAVES_SHORT } else { WAVES };
         let plot: Element<'a, Message> = match self.span {
             Span::Live => canvas(graph::Waves {
@@ -1644,8 +1648,7 @@ impl App {
         let dials = sight
             .meters
             .iter()
-            .zip(look::TRACES.iter().cycle())
-            .map(|(meter, &colour)| dial(meter, colour, short, under_room));
+            .map(|meter| dial(meter, Self::gauge_colour(meter.gauge), short, under_room));
         let mut memory_heading = row![name("Memory in use", ON_VIEW)].align_y(Center);
         if self.awake.is_held() {
             let fits = |words: &str| {

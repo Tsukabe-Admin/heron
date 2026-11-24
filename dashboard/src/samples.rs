@@ -440,27 +440,34 @@ pub fn take() -> Result<()> {
 }
 
 /// Records into `store` the minute before the one `now` is in, from what `read` reads, and
-/// says whether it did. While another holds the lock, it reads nothing.
+/// says whether it did. While another holds the lock, or that minute was already written (for
+/// example by a window that closed seconds before the timer ran), it reads and writes nothing.
 fn take_into(store: &Store, now: SystemTime, read: impl FnOnce() -> Reading) -> Result<bool> {
     let Some(_held) = store.lock()? else {
         return Ok(false);
     };
-    store.write(&timed(minute_of(now), read(), store.newest()))?;
+    let minute = minute_of(now);
+    let at = minute.saturating_sub(1);
+    let newest = store.newest();
+    if newest.as_ref().is_some_and(|sample| sample.at >= at) {
+        return Ok(false);
+    }
+    store.write(&timed(minute, read(), newest))?;
     Ok(true)
 }
 
-/// One look at the processor's clock, the memory and the cards.
+/// One look at the processor's clock, the memory and the cards, keeping each card's own number.
 fn read_once() -> Reading {
-    let cards = gpu::cards().unwrap_or_default();
+    let cards = gpu::cards_now().unwrap_or_default();
     Reading {
         processor: None,
         ticks: procs::processor().map(|(worked, all)| [worked, all]),
         ram: procs::memory().map(|(used, total)| Memory { used, total }),
-        cards: (0..)
-            .zip(cards)
-            .map(|(card, told)| Card {
-                card,
-                busy: told.busy_percent.min(100) as u8,
+        cards: cards
+            .into_iter()
+            .map(|told| Card {
+                card: told.index,
+                busy: told.busy_percent.min(100),
                 used: told.used_mib,
                 total: told.total_mib,
             })
@@ -789,5 +796,26 @@ mod tests {
         assert_eq!(spread.memory[1].values, [None, Some(25.0), None, None, Some(25.0)]);
         assert!(!spread.is_empty());
         assert!(super::spread(&samples, FOUR_PM + 100, 60).is_empty());
+    }
+
+    #[test]
+    fn the_timer_does_not_overwrite_a_minute_already_written() {
+        let store = store("already");
+        let mut recorder = Recorder::new(Store { dir: store.dir.clone() });
+        recorder.add(at(0), reading(42, 1000, 10, 2000));
+        assert!(recorder.add(at(60), reading(50, 1000, 10, 2000)));
+        drop(recorder);
+        // The window wrote minute FOUR_PM and closed; seconds later the timer runs for the same minute.
+        let mut read_called = false;
+        let wrote = take_into(&store, at(62), || {
+            read_called = true;
+            reading(0, 0, 0, 0)
+        })
+        .unwrap();
+        assert!(!wrote && !read_called, "timer overwrote the minute the window wrote");
+        let written = store.read(0, u64::MAX).unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].processor, Some(42));
+        let _ = fs::remove_dir_all(&store.dir);
     }
 }
