@@ -660,6 +660,7 @@ mod tests {
             expires_at: None,
             snapshots: Vec::new(),
             limits: Limits::default(),
+            asks: Vec::new(),
         };
         let screen = Want::Screen {
             project: "ai-sandbox".to_owned(),

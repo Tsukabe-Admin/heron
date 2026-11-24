@@ -130,6 +130,68 @@ pub enum Prompt {
         prefill: Option<String>,
         lines: bool,
     },
+    /// Heron's own question, from its sandbox server or its site filter, about what the user's
+    /// rules say to ask about. Answered over `socket` in Heron's questions' folder, by the
+    /// question's id (the `Ask`'s).
+    Rule {
+        socket: String,
+        title: String,
+        detail: String,
+        choices: Vec<Choice>,
+        /// The person may say why, for the agent to read.
+        note: bool,
+        /// When the asker refuses by itself, in seconds since 1970; `None` for a site, which
+        /// waits as long as its sandbox lives.
+        gives_up_at: Option<u64>,
+        /// For a site: how often the sandbox tried it, and when it last did.
+        tries: Option<u32>,
+        last_tried_at: Option<u64>,
+    },
+}
+
+/// One answer to Heron's own question: what it sends, and the words on its button.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Choice {
+    pub key: String,
+    pub label: String,
+}
+
+/// What network a thing can reach.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase", from = "NetworkTold")]
+pub enum NetworkUse {
+    /// None at all.
+    None,
+    /// Only the web sites it was given, through Heron's site filter: how many lists and sites.
+    Sites(u32),
+    /// Whatever it likes: the whole internet, or all its user's network reaches.
+    Full,
+}
+
+/// What `heron --json` said of a network, then and now: once only whether there was one.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NetworkTold {
+    Before(bool),
+    Now(NetworkNow),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NetworkNow {
+    None,
+    Sites(u32),
+    Full,
+}
+
+impl From<NetworkTold> for NetworkUse {
+    fn from(told: NetworkTold) -> Self {
+        match told {
+            NetworkTold::Before(false) | NetworkTold::Now(NetworkNow::None) => Self::None,
+            NetworkTold::Before(true) | NetworkTold::Now(NetworkNow::Full) => Self::Full,
+            NetworkTold::Now(NetworkNow::Sites(count)) => Self::Sites(count),
+        }
+    }
 }
 
 /// What only an agent Heron started has.
@@ -161,8 +223,8 @@ pub struct Uses {
     pub cpu_percent: Option<u32>,
     pub memory_mib: Option<u64>,
     pub gpu_mib: Option<u64>,
-    /// Whether it can reach a network at all.
-    pub network: Option<bool>,
+    /// What network it can reach.
+    pub network: Option<NetworkUse>,
 }
 
 #[derive(Serialize, Clone, PartialEq, Debug)]
@@ -200,6 +262,8 @@ pub enum Detail {
         expires_at: Option<u64>,
         snapshots: Vec<String>,
         limits: Limits,
+        /// Questions about it that wait on an answer, oldest first: a site it tried.
+        asks: Vec<Ask>,
     },
     Docker {
         container_id: String,
@@ -627,6 +691,21 @@ mod tests {
         assert_eq!(plain("\u{f0e84} RAG: Security check"), "RAG: Security check");
         assert_eq!(plain("~/chat - fish"), "~/chat - fish");
         assert_eq!(plain("\u{e7b0}"), "");
+    }
+
+    /// `heron --json` once said only whether a thing had a network; that still reads, and what
+    /// it says now reads back as it was written.
+    #[test]
+    fn a_network_told_as_before_still_reads() {
+        let read = |json: &str| serde_json::from_str::<Option<NetworkUse>>(json).unwrap();
+        assert_eq!(read("false"), Some(NetworkUse::None));
+        assert_eq!(read("true"), Some(NetworkUse::Full));
+        assert_eq!(read("null"), None);
+        for now in [NetworkUse::None, NetworkUse::Sites(3), NetworkUse::Full] {
+            let written = serde_json::to_string(&now).unwrap();
+            assert_eq!(read(&written), Some(now), "{written}");
+        }
+        assert_eq!(serde_json::to_string(&NetworkUse::Sites(3)).unwrap(), r#"{"sites":3}"#);
     }
 
     #[test]

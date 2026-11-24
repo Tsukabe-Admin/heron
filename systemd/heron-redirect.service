@@ -1,0 +1,15 @@
+[Unit]
+Description=Send the web of Heron's sites-only sandboxes to Heron's site filter
+# Not nftables.service: its /etc/nftables.conf starts with `flush ruleset`, which would wipe the
+# rules of UFW, Docker and Incus. This loads one table of its own and takes only that away.
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nft -f /etc/heron/redirect.nft
+ExecStop=/usr/bin/nft delete table inet heron
+
+[Install]
+WantedBy=multi-user.target

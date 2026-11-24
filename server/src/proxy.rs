@@ -1,0 +1,1910 @@
+//! Heron's site filter: the only way out of a "sites" sandbox.
+//!
+//! Such a sandbox sits on the bridge `heronbr1`, whose DNS answers every name with the bridge's
+//! own address, and whose ports 443 and 80 the host redirects here (`setup-incus.sh`). The filter
+//! knows the sandbox by its address, reads the site it wants from the TLS ClientHello's server
+//! name or the HTTP `Host` header, and decides by the user's rules: a site it was given goes
+//! through to the real site; any other is blocked, and the user is asked about it once per
+//! sandbox and site (tries fold into the one question). A blocked connection is held open a
+//! little while the user might answer. Every decision is written to the action log once per
+//! sandbox, site, port and verdict, so that a sandbox's story lists the sites it reached.
+//!
+//! What a site's name resolves to is checked before it is dialled: a name that points at this
+//! PC, a network it is on, or another private address is blocked, or an allowed name could reach
+//! what the sandbox's network walls keep it from.
+//!
+//! A sandbox has at most `MOST_QUESTIONS` questions open at once; a site it tries beyond them is
+//! blocked without one, and the newest question counts it. Only one of its questions at a time
+//! shows a desktop notice. A connection that passes nothing either way for `IDLE_TIME` is closed.
+//!
+//! Limits it accepts: it decides by the first name a connection gives. A TLS client that hides
+//! its real server name (Encrypted Client Hello) shows only the outer one, and an HTTP/2 client
+//! may reuse a connection it was let through for one site for another name the same server's
+//! certificate covers: every name points at the bridge, so such a client's same-address test
+//! always passes. Either reaches only a site that shares a server and a certificate with an
+//! allowed one, on a CDN say. Questions are answered from the window, which `asks::is_window`
+//! tells by its program; an agent with a shell as the same user can get past that, and can edit
+//! the rules file too.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    future::Future,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::Path,
+    pin::Pin,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::Poll,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use heron_core::{
+    asks::{self, About, Asker, Choice, Kind, Notice, Place, Question, Request},
+    audit,
+    incus::{self, Network},
+    rules::{self, Reach, Rule},
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
+    net::{TcpListener, TcpSocket, TcpStream},
+    sync::watch,
+};
+
+/// Where the host sends a sandbox's HTTPS and HTTP.
+pub const TLS_PORT: u16 = 8143;
+pub const HTTP_PORT: u16 = 8180;
+/// How long a sandbox has to say which site it wants.
+const NAME_TIME: Duration = Duration::from_secs(5);
+/// The most read before the name must be known: a ClientHello with post-quantum key shares is
+/// well over a kilobyte, but never this much.
+const MOST_HELLO: usize = 16 * 1024;
+const CONNECT_TIME: Duration = Duration::from_secs(10);
+/// The most connections one sandbox may hold open through the filter at once.
+const MOST_PER_SANDBOX: usize = 256;
+/// The most questions about sites one sandbox may have open at once.
+const MOST_QUESTIONS: usize = 8;
+/// How long a connection that was let through may pass nothing either way before it is closed.
+const IDLE_TIME: Duration = Duration::from_secs(10 * 60);
+/// How often the sandboxes are looked up anyway, and how often at most for an unknown address.
+const LOOK_EVERY: Duration = Duration::from_secs(30);
+const LOOK_AT_MOST: Duration = Duration::from_secs(1);
+/// How often a question's tries are written to its file at most.
+const RETELL: Duration = Duration::from_secs(1);
+/// How many blocked attempts are kept for `exec`'s note.
+const KEPT_ATTEMPTS: usize = 1000;
+/// The TLS alert `access_denied`: what a TLS client is told when its site is blocked.
+const TLS_ACCESS_DENIED: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x31];
+
+/// A "sites" sandbox, as the filter knows it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Guest {
+    pub name: String,
+    /// Its address on the bridge, by which its connections are known; `None` while it has none:
+    /// stopped, starting or being restored.
+    pub address: Option<IpAddr>,
+    /// What it was given: list names and sites.
+    pub sites: Vec<String>,
+}
+
+/// What the filter needs from the PC. Tests put their own here.
+pub trait World: Send + Sync + 'static {
+    /// Every "sites" sandbox, with an address or not.
+    fn guests(&self) -> impl Future<Output = Result<Vec<Guest>>> + Send;
+    /// The addresses `host` has.
+    fn resolve(&self, host: &str, port: u16) -> impl Future<Output = io::Result<Vec<SocketAddr>>> + Send;
+    /// Whether `address` may be dialled: it is not private, not this PC's own, and not on a
+    /// network this PC is on.
+    fn may_dial(&self, address: IpAddr) -> bool;
+    /// Gives the sandbox `name` the sites `sites` for good.
+    fn grant(&self, name: &str, sites: &[String]) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Which of the two ports a connection came in on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Web {
+    Tls,
+    Http,
+}
+
+impl Web {
+    /// The port the sandbox meant.
+    fn port(self) -> u16 {
+        match self {
+            Self::Tls => 443,
+            Self::Http => 80,
+        }
+    }
+}
+
+/// Why a connection was blocked, as the action log and the `X-Heron-Blocked` header say it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Why {
+    NotListed,
+    Rule,
+    RefusedByUser,
+    NoName,
+    PrivateAddress,
+    Quiet,
+}
+
+impl Why {
+    fn word(self) -> &'static str {
+        match self {
+            Self::NotListed => "not-listed",
+            Self::Rule => "rule",
+            Self::RefusedByUser => "refused-by-user",
+            Self::NoName => "no-name",
+            Self::PrivateAddress => "private-address",
+            Self::Quiet => "quiet",
+        }
+    }
+
+    /// What a blocked HTTP request reads, about `host`; `asked` when the user was asked.
+    fn page(self, host: &str, asked: bool) -> String {
+        match (self, asked) {
+            (Self::NotListed, true) => format!(
+                "Heron blocked {host}: it is not on this sandbox's list of sites. The user has been asked in \
+                 Heron's window; once they allow it, try again.\n"
+            ),
+            (Self::NotListed | Self::Quiet, _) => {
+                format!("Heron blocked {host}: it is not on this sandbox's list of sites.\n")
+            }
+            (Self::Rule, _) => format!("Heron blocked {host}: the user's rules never allow it.\n"),
+            (Self::RefusedByUser, _) => format!("Heron blocked {host}: the user said no to it for this sandbox.\n"),
+            (Self::NoName, _) => "Heron blocked this request: only web addresses by name pass, not bare IP \
+                                  addresses.\n"
+                .to_owned(),
+            (Self::PrivateAddress, _) => {
+                format!("Heron blocked {host}: it points at this PC or the local network.\n")
+            }
+        }
+    }
+
+    /// The same for `exec`'s note, in a few words.
+    fn note(self, asked: bool) -> &'static str {
+        match (self, asked) {
+            (Self::NotListed, true) => {
+                "not on this sandbox's list; the user has been asked in Heron — run the command again once they allow it"
+            }
+            (Self::NotListed | Self::Quiet, _) => "not on this sandbox's list",
+            (Self::Rule, _) => "the user's rules never allow it",
+            (Self::RefusedByUser, _) => "the user said no",
+            (Self::NoName, _) => "no name: only web addresses by name pass",
+            (Self::PrivateAddress, _) => "it points at a private address",
+        }
+    }
+}
+
+/// A blocked attempt, kept for `exec`'s note.
+#[derive(Clone, Debug)]
+struct Attempt {
+    env_id: String,
+    host: String,
+    port: u16,
+    why: Why,
+    asked: bool,
+    at_ms: u64,
+}
+
+/// The one open question about a sandbox and a site.
+struct Open {
+    question: Question,
+    /// Which question of the filter's it is, counted from 1: the higher, the newer.
+    number: u64,
+    /// Told `Some(true)` when the site is allowed, `Some(false)` when it stays blocked.
+    decided: watch::Sender<Option<bool>>,
+    told_at: Instant,
+    /// Being answered right now: a second answer is too late.
+    answering: bool,
+    notice: Option<Notice>,
+}
+
+impl Open {
+    /// Writes the question out again, with what changed since, at most once a `RETELL`.
+    fn retell(&mut self, dir: &Path) {
+        if self.told_at.elapsed() < RETELL {
+            return;
+        }
+        self.told_at = Instant::now();
+        if let Err(error) = asks::post(dir, &self.question) {
+            eprintln!("{error:#}");
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// By sandbox and site.
+    open: HashMap<(String, String), Open>,
+    /// How many questions were opened, ever.
+    opened: u64,
+    /// The sites each sandbox tried while it had `MOST_QUESTIONS` open, which got none.
+    folded: HashMap<String, HashSet<String>>,
+    /// "Keep it blocked", for as long as the sandbox lives.
+    refused: HashSet<(String, String)>,
+    /// What is in the action log already: sandbox, site, port, allowed.
+    logged: HashSet<(String, String, u16, bool)>,
+    attempts: VecDeque<Attempt>,
+    /// Open connections, by sandbox.
+    connections: HashMap<String, usize>,
+    answered: HashSet<String>,
+}
+
+/// The site filter.
+pub struct Filter<W: World> {
+    world: W,
+    rules: Mutex<rules::Watched>,
+    place: Place,
+    guests: Mutex<Vec<Guest>>,
+    looked_at: Mutex<Option<Instant>>,
+    state: Mutex<State>,
+    /// Held while a sandbox is given a site: one at a time.
+    granting: tokio::sync::Mutex<()>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A connection counted against its sandbox's share while it lives.
+struct Slot<'a, W: World> {
+    filter: &'a Filter<W>,
+    name: String,
+}
+
+impl<W: World> Drop for Slot<'_, W> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.filter.state);
+        if let Some(count) = state.connections.get_mut(&self.name) {
+            *count = count.saturating_sub(1);
+        }
+    }
+}
+
+impl<W: World> Filter<W> {
+    pub fn new(world: W, rules: rules::Watched, place: Place) -> Self {
+        Self {
+            world,
+            rules: Mutex::new(rules),
+            place,
+            guests: Mutex::new(Vec::new()),
+            looked_at: Mutex::new(None),
+            state: Mutex::new(State::default()),
+            granting: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Looks the sandboxes up again. Questions about one that is gone are withdrawn, and what
+    /// was refused for it is forgotten. One without an address is not gone: it may be stopped,
+    /// starting or being restored, and keeps both until it is deleted.
+    pub async fn look(&self) -> Result<()> {
+        *lock(&self.looked_at) = Some(Instant::now());
+        let guests = self.world.guests().await?;
+        let names: HashSet<String> = guests.iter().map(|guest| guest.name.clone()).collect();
+        *lock(&self.guests) = guests;
+        let gone: Vec<Open> = {
+            let mut state = lock(&self.state);
+            state.refused.retain(|(name, _)| names.contains(name));
+            state.logged.retain(|(name, ..)| names.contains(name));
+            state.folded.retain(|name, _| names.contains(name));
+            state
+                .connections
+                .retain(|name, count| *count > 0 || names.contains(name));
+            let keys: Vec<_> = state
+                .open
+                .keys()
+                .filter(|(name, _)| !names.contains(name))
+                .cloned()
+                .collect();
+            keys.iter().filter_map(|key| state.open.remove(key)).collect()
+        };
+        for open in gone {
+            self.close(open, "withdrawn", false);
+        }
+        Ok(())
+    }
+
+    /// The sandbox at `address`, if one is known there now.
+    fn known_at(&self, address: IpAddr) -> Option<Guest> {
+        lock(&self.guests)
+            .iter()
+            .find(|guest| guest.address == Some(address))
+            .cloned()
+    }
+
+    /// The sandbox at `address`, looking again when it is not known, at most once a second.
+    async fn guest(&self, address: IpAddr) -> Option<Guest> {
+        if let Some(guest) = self.known_at(address) {
+            return Some(guest);
+        }
+        let due = lock(&self.looked_at).is_none_or(|at| at.elapsed() >= LOOK_AT_MOST);
+        if due && let Err(error) = self.look().await {
+            eprintln!("could not look up the sandboxes: {error:#}");
+        }
+        self.known_at(address)
+    }
+
+    fn take_slot(&self, name: &str) -> Option<Slot<'_, W>> {
+        let mut state = lock(&self.state);
+        let count = state.connections.entry(name.to_owned()).or_default();
+        if *count >= MOST_PER_SANDBOX {
+            return None;
+        }
+        *count += 1;
+        Some(Slot {
+            filter: self,
+            name: name.to_owned(),
+        })
+    }
+
+    /// Takes the connections that come in on `listener`, all of them on `web`'s port.
+    pub async fn serve(self: Arc<Self>, listener: TcpListener, web: Web) {
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else {
+                // Out of files, say: not a reason to spin.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let filter = self.clone();
+            tokio::spawn(async move { filter.handle(stream, peer.ip(), web).await });
+        }
+    }
+
+    /// One connection from `peer`.
+    async fn handle(&self, mut stream: TcpStream, peer: IpAddr, web: Web) {
+        // Nothing that is not a Heron sandbox is told anything.
+        let Some(guest) = self.guest(peer).await else { return };
+        let Some(_slot) = self.take_slot(&guest.name) else {
+            return;
+        };
+        let port = web.port();
+        let (head, name) = match tokio::time::timeout(NAME_TIME, read_name(&mut stream, web)).await {
+            Ok(Ok(read)) => read,
+            _ => return,
+        };
+        let Some(host) = name.as_deref().and_then(rules::host_name) else {
+            self.blocked(&guest, "(no name)", port, Why::NoName, false);
+            refuse(&mut stream, web, "this site", Why::NoName, false).await;
+            return;
+        };
+        if let Err((why, asked)) = self.decide(&guest, &host, port).await {
+            self.blocked(&guest, &host, port, why, asked);
+            refuse(&mut stream, web, &host, why, asked).await;
+            return;
+        }
+        let addresses: Vec<SocketAddr> = match self.world.resolve(&host, port).await {
+            Ok(found) => found
+                .into_iter()
+                .filter(|found| self.world.may_dial(found.ip()))
+                .collect(),
+            // A name that does not resolve is the site's trouble, not a decision.
+            Err(_) => return,
+        };
+        if addresses.is_empty() {
+            self.blocked(&guest, &host, port, Why::PrivateAddress, false);
+            refuse(&mut stream, web, &host, Why::PrivateAddress, false).await;
+            return;
+        }
+        let Some(mut upstream) = dial(&addresses).await else {
+            return;
+        };
+        self.note(&guest.name, &host, port, true, None);
+        if upstream.write_all(&head).await.is_ok() {
+            splice(&mut stream, &mut upstream, IDLE_TIME).await;
+        }
+    }
+
+    /// Whether `guest` may reach `host`: `Err` says why not, and whether the user was asked.
+    async fn decide(&self, guest: &Guest, host: &str, port: u16) -> Result<(), (Why, bool)> {
+        // A rules file with a mistake blocks every site.
+        let Ok(rules) = lock(&self.rules).current() else {
+            return Err((Why::Rule, false));
+        };
+        let key = (guest.name.clone(), host.to_owned());
+        let reach = rules.reach(&guest.sites, host);
+        if reach == Reach::Allowed {
+            return Ok(());
+        }
+        if reach == Reach::Never {
+            return Err((Why::Rule, false));
+        }
+        if lock(&self.state).refused.contains(&key) {
+            return Err((Why::RefusedByUser, false));
+        }
+        match reach {
+            Reach::Unlisted(Rule::Ask) => {}
+            Reach::Quiet => return Err((Why::Quiet, false)),
+            _ => return Err((Why::NotListed, false)),
+        }
+        let Some(mut decided) = self.raise(guest, host, port) else {
+            return Err((Why::NotListed, false));
+        };
+        // Held while the user might answer: a yes in time lets this very connection through.
+        match tokio::time::timeout(rules.ask.hold(), decided.wait_for(Option::is_some)).await {
+            Ok(Ok(allowed)) if *allowed == Some(true) => Ok(()),
+            Ok(Ok(_)) => Err((Why::RefusedByUser, true)),
+            _ => Err((Why::NotListed, true)),
+        }
+    }
+
+    /// Asks the user whether `guest` may reach `host`, or counts one more try of the question
+    /// already open about it. Gives back where the answer is told; `None` when the sandbox has
+    /// `MOST_QUESTIONS` open already, and the site is only counted on the newest.
+    fn raise(&self, guest: &Guest, host: &str, port: u16) -> Option<watch::Receiver<Option<bool>>> {
+        let now = incus::now();
+        let key = (guest.name.clone(), host.to_owned());
+        let mut state = lock(&self.state);
+        let state = &mut *state;
+        if let Some(open) = state.open.get_mut(&key) {
+            let about = &mut open.question.about;
+            about.tries = Some(about.tries.unwrap_or(1) + 1);
+            about.last_tried_at = Some(now);
+            open.retell(&self.place.dir);
+            return Some(open.decided.subscribe());
+        }
+        let (count, noticed) = state
+            .open
+            .iter()
+            .filter(|((name, _), _)| *name == guest.name)
+            .fold((0, false), |(count, noticed), (_, open)| {
+                (count + 1, noticed || open.notice.is_some())
+            });
+        if count >= MOST_QUESTIONS {
+            let folded = state.folded.entry(guest.name.clone()).or_default();
+            folded.insert(host.to_owned());
+            let newest = state
+                .open
+                .iter_mut()
+                .filter(|((name, _), _)| *name == guest.name)
+                .map(|(_, open)| open)
+                .max_by_key(|open| open.number);
+            if let Some(newest) = newest {
+                let asked = newest.question.about.host.as_deref().unwrap_or_default();
+                newest.question.detail = site_detail(&guest.name, asked, folded.len());
+                newest.retell(&self.place.dir);
+            }
+            return None;
+        }
+        let (decided, told) = watch::channel(None);
+        let Ok(id) = asks::new_id() else { return Some(told) };
+        let question = Question {
+            v: asks::VERSION,
+            id,
+            asked_at: now,
+            gives_up_at: None,
+            asker: Asker::this_process(asks::PROXY_SOCKET),
+            about: About {
+                kind: Kind::Site,
+                tool: None,
+                call_id: None,
+                env_id: Some(guest.name.clone()),
+                host: Some(host.to_owned()),
+                port: Some(port),
+                rule: "network.blocked".to_owned(),
+                arguments: None,
+                tries: Some(1),
+                last_tried_at: Some(now),
+            },
+            agent: None,
+            open: Some(guest.name.clone()),
+            title: format!("Wants to reach {host}"),
+            detail: site_detail(&guest.name, host, 0),
+            choices: vec![
+                Choice::new("allow-sandbox", "Allow for this sandbox"),
+                Choice::new("allow-always", "Allow for every sandbox"),
+                Choice::new("deny", "Keep it blocked"),
+            ],
+            note: false,
+        };
+        if let Err(error) = asks::post(&self.place.dir, &question) {
+            eprintln!("{error:#}");
+            return Some(told);
+        }
+        if let Err(error) = audit::asked(&self.place.log, &question.asking()) {
+            eprintln!("{error:#}");
+        }
+        // One desktop notice a sandbox at a time: the rest are in the window.
+        let notice = if noticed { None } else { (self.place.tell)(&question) };
+        if let Some(folded) = state.folded.get_mut(&guest.name) {
+            folded.remove(host);
+        }
+        state.opened += 1;
+        state.open.insert(
+            key,
+            Open {
+                question,
+                number: state.opened,
+                decided,
+                told_at: Instant::now(),
+                answering: false,
+                notice,
+            },
+        );
+        Some(told)
+    }
+
+    /// Ends the question `open` with `answer`: its file goes, the log says so, and what is held
+    /// for it is let through or refused.
+    fn close(&self, open: Open, answer: &str, allowed: bool) {
+        let question = &open.question;
+        asks::remove(&self.place.dir, &question.id);
+        let millis = incus::now().saturating_sub(question.asked_at) * 1000;
+        if let Err(error) = audit::answered(&self.place.log, &question.asking(), answer, millis, None) {
+            eprintln!("{error:#}");
+        }
+        lock(&self.state).answered.insert(question.id.clone());
+        let _ = open.decided.send(Some(allowed));
+    }
+
+    /// The window's answer `choice` to the question `id`.
+    async fn answer(&self, id: &str, choice: &str) -> Value {
+        let found = {
+            let mut state = lock(&self.state);
+            let answered = state.answered.contains(id);
+            let open = state.open.iter_mut().find(|(_, open)| open.question.id == id);
+            match open {
+                Some((_, open)) if open.answering => return asks::refusal("already answered"),
+                Some((key, open)) => {
+                    if !open.question.choices.iter().any(|offered| offered.key == choice) {
+                        return asks::refusal(&format!("{choice:?} is not an answer to it"));
+                    }
+                    open.answering = true;
+                    key.clone()
+                }
+                None if answered => return asks::refusal("already answered"),
+                None => return asks::refusal("no such question"),
+            }
+        };
+        let (name, host) = &found;
+        let applied = match choice {
+            "allow-sandbox" => self.grant(name, host).await,
+            "allow-always" => {
+                let (path, host) = (lock(&self.rules).path().to_owned(), host.clone());
+                // It waits for the rules file's lock.
+                tokio::task::spawn_blocking(move || rules::allow_everywhere(&path, &host))
+                    .await
+                    .unwrap_or_else(|error| Err(error.into()))
+            }
+            _ => {
+                lock(&self.state).refused.insert(found.clone());
+                Ok(())
+            }
+        };
+        let open = {
+            let mut state = lock(&self.state);
+            if let Err(error) = applied {
+                // The question stays open, to be answered again.
+                if let Some(open) = state.open.get_mut(&found) {
+                    open.answering = false;
+                }
+                return asks::refusal(&format!("{error:#}"));
+            }
+            state.open.remove(&found)
+        };
+        if let Some(open) = open {
+            self.close(open, choice, choice != "deny");
+        }
+        json!({"ok": true})
+    }
+
+    /// Gives the sandbox `name` the site `host` for good, in Incus and in what the filter knows.
+    /// One at a time, each added to what Incus holds then: two answers at once would each add
+    /// their site to the same old list, and the later would drop the other's.
+    async fn grant(&self, name: &str, host: &str) -> Result<()> {
+        let _one = self.granting.lock().await;
+        let mut sites = self
+            .world
+            .guests()
+            .await?
+            .into_iter()
+            .find(|guest| guest.name == name)
+            .map(|guest| guest.sites)
+            .with_context(|| format!("{name} is gone"))?;
+        if !sites.iter().any(|site| site == host) {
+            sites.push(host.to_owned());
+        }
+        self.world.grant(name, &sites).await?;
+        for guest in lock(&self.guests).iter_mut().filter(|guest| guest.name == name) {
+            guest.sites.clone_from(&sites);
+        }
+        Ok(())
+    }
+
+    /// Writes into the action log that `name` reached `host` on `port`, or was blocked, unless
+    /// it says so already.
+    fn note(&self, name: &str, host: &str, port: u16, allowed: bool, why: Option<Why>) {
+        let new = lock(&self.state)
+            .logged
+            .insert((name.to_owned(), host.to_owned(), port, allowed));
+        if !new {
+            return;
+        }
+        let verdict = if allowed { "allowed" } else { "blocked" };
+        if let Err(error) = audit::site(&self.place.log, name, host, port, verdict, why.map(Why::word)) {
+            eprintln!("{error:#}");
+        }
+    }
+
+    /// Keeps a blocked attempt for `exec`'s note, and logs it the first time.
+    fn blocked(&self, guest: &Guest, host: &str, port: u16, why: Why, asked: bool) {
+        self.note(&guest.name, host, port, false, Some(why));
+        let mut state = lock(&self.state);
+        state.attempts.push_back(Attempt {
+            env_id: guest.name.clone(),
+            host: host.to_owned(),
+            port,
+            why,
+            asked,
+            at_ms: now_ms(),
+        });
+        while state.attempts.len() > KEPT_ATTEMPTS {
+            state.attempts.pop_front();
+        }
+    }
+
+    /// What was blocked for the sandbox `env_id` since `since_ms`: each site once, with how
+    /// often and why, as the last try was told.
+    fn blocked_since(&self, env_id: &str, since_ms: u64) -> Value {
+        let state = lock(&self.state);
+        let mut sites: Vec<(String, u16, u32, Why, bool)> = Vec::new();
+        let recent = state
+            .attempts
+            .iter()
+            .filter(|attempt| attempt.env_id == env_id && attempt.at_ms >= since_ms);
+        for attempt in recent {
+            match sites
+                .iter_mut()
+                .find(|(host, port, ..)| *host == attempt.host && *port == attempt.port)
+            {
+                Some(site) => {
+                    site.2 += 1;
+                    (site.3, site.4) = (attempt.why, attempt.asked);
+                }
+                None => sites.push((attempt.host.clone(), attempt.port, 1, attempt.why, attempt.asked)),
+            }
+        }
+        let blocked: Vec<Value> = sites
+            .into_iter()
+            .map(|(host, port, tries, why, asked)| {
+                json!({"host": host, "port": port, "tries": tries, "why": why.word(), "asked": asked, "says": why.note(asked)})
+            })
+            .collect();
+        json!({"ok": true, "blocked": blocked})
+    }
+
+    /// What comes in on `proxy.sock`.
+    async fn reply(&self, request: Request) -> Value {
+        match request {
+            Request::Hello => json!({"ok": true}),
+            Request::Answer { id, choice, .. } => self.answer(&id, &choice).await,
+            Request::Blocked { env_id, since_ms } => self.blocked_since(&env_id, since_ms),
+        }
+    }
+
+    /// Listens on `proxy.sock` in the questions' folder.
+    pub async fn listen(self: &Arc<Self>) -> Result<asks::Listening> {
+        let filter = self.clone();
+        let handler: asks::Handler = Arc::new(move |request| {
+            let filter = filter.clone();
+            Box::pin(async move { filter.reply(request).await })
+        });
+        let path = self.place.dir.join(asks::PROXY_SOCKET);
+        asks::listen(path, self.place.may_answer, handler).await
+    }
+}
+
+/// Reads from `stream` until the site it wants is known: the TLS server name or the HTTP host.
+/// Gives back what was read, to be sent on, and the name, if one came.
+async fn read_name(stream: &mut TcpStream, web: Web) -> io::Result<(Vec<u8>, Option<String>)> {
+    let mut read = Vec::with_capacity(2048);
+    let mut chunk = [0; 4096];
+    loop {
+        let sniffed = match web {
+            Web::Tls => server_name(&read),
+            Web::Http => http_host(&read),
+        };
+        match sniffed {
+            Sniffed::Name(name) => return Ok((read, Some(name))),
+            Sniffed::Nameless => return Ok((read, None)),
+            Sniffed::More if read.len() >= MOST_HELLO => return Ok((read, None)),
+            Sniffed::More => {}
+        }
+        let got = stream.read(&mut chunk).await?;
+        if got == 0 {
+            return Ok((read, None));
+        }
+        read.extend_from_slice(&chunk[..got]);
+    }
+}
+
+/// What a site question says: which sandbox tried which site, and how many more sites it tried
+/// that got no question of their own, while it had `MOST_QUESTIONS` open.
+fn site_detail(name: &str, host: &str, more: usize) -> String {
+    let said = format!("{name} tried to reach {host}. It is not on this sandbox's list of sites.");
+    let sites = if more == 1 { "site" } else { "sites" };
+    match more {
+        0 => said,
+        more => {
+            format!("{said} And {more} more {sites}: blocked without a question while it has {MOST_QUESTIONS} open.")
+        }
+    }
+}
+
+/// Tells the sandbox why: an HTTP page, or a TLS alert.
+async fn refuse(stream: &mut TcpStream, web: Web, host: &str, why: Why, asked: bool) {
+    let bytes = match web {
+        Web::Tls => TLS_ACCESS_DENIED.to_vec(),
+        Web::Http => {
+            let page = why.page(host, asked);
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nX-Heron-Blocked: {}\r\nContent-Type: text/plain; charset=utf-8\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                why.word(),
+                page.len()
+            )
+            .into_bytes()
+        }
+    };
+    let _ = stream.write_all(&bytes).await;
+    let _ = stream.shutdown().await;
+}
+
+/// The first of `addresses` that answers, with keepalive on.
+async fn dial(addresses: &[SocketAddr]) -> Option<TcpStream> {
+    for address in addresses {
+        let socket = match address {
+            SocketAddr::V4(_) => TcpSocket::new_v4(),
+            SocketAddr::V6(_) => TcpSocket::new_v6(),
+        };
+        let Ok(socket) = socket else { continue };
+        let _ = socket.set_keepalive(true);
+        if let Ok(Ok(stream)) = tokio::time::timeout(CONNECT_TIME, socket.connect(*address)).await {
+            return Some(stream);
+        }
+    }
+    None
+}
+
+/// Passes bytes both ways between `inside` and `outside` until both have closed, or until
+/// nothing has passed either way for `idle`: a quiet connection would otherwise keep its
+/// sandbox's share and two of the filter's files for good.
+async fn splice(inside: &mut TcpStream, outside: &mut TcpStream, idle: Duration) {
+    let start = tokio::time::Instant::now();
+    // When bytes last came from either side, in milliseconds since `start`.
+    let heard = AtomicU64::new(0);
+    let mut inside = Heard {
+        stream: inside,
+        start,
+        heard: &heard,
+    };
+    let mut outside = Heard {
+        stream: outside,
+        start,
+        heard: &heard,
+    };
+    let quiet = async {
+        loop {
+            let until = start + Duration::from_millis(heard.load(Ordering::Relaxed)) + idle;
+            if tokio::time::Instant::now() >= until {
+                return;
+            }
+            tokio::time::sleep_until(until).await;
+        }
+    };
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut inside, &mut outside) => {}
+        () = quiet => {}
+    }
+}
+
+/// A stream that notes when bytes last came out of it.
+struct Heard<'a> {
+    stream: &'a mut TcpStream,
+    start: tokio::time::Instant,
+    heard: &'a AtomicU64,
+}
+
+impl AsyncRead for Heard<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        let polled = Pin::new(&mut *self.stream).poll_read(context, buffer);
+        if matches!(polled, Poll::Ready(Ok(()))) && buffer.filled().len() > before {
+            let at = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.heard.store(at, Ordering::Relaxed);
+        }
+        polled
+    }
+}
+
+impl AsyncWrite for Heard<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.stream).poll_write(context, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.stream).poll_shutdown(context)
+    }
+}
+
+/// What the start of a connection says about the site it wants.
+#[derive(PartialEq, Eq, Debug)]
+pub enum Sniffed {
+    /// Not enough has come yet.
+    More,
+    Name(String),
+    /// It names none, or is not what the port is for.
+    Nameless,
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> Option<usize> {
+    Some(usize::from(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?)))
+}
+
+/// The server name a TLS ClientHello asks for. The hello may be spread over several records,
+/// each sent in several pieces: `More` until it is whole.
+pub fn server_name(data: &[u8]) -> Sniffed {
+    let mut handshake = Vec::new();
+    let mut at = 0;
+    loop {
+        if handshake.len() >= 4 {
+            // A ClientHello, with a 24-bit length.
+            if handshake[0] != 1 {
+                return Sniffed::Nameless;
+            }
+            let length = usize::from(handshake[1]) << 16 | usize::from(handshake[2]) << 8 | usize::from(handshake[3]);
+            if let Some(hello) = handshake.get(4..4 + length) {
+                return hello_name(hello).map_or(Sniffed::Nameless, Sniffed::Name);
+            }
+        }
+        let Some(header) = data.get(at..at + 5) else {
+            return Sniffed::More;
+        };
+        // Handshake records only, of TLS 1.0 or later.
+        if header[0] != 0x16 || header[1] != 3 {
+            return Sniffed::Nameless;
+        }
+        let Some(length) = u16_at(header, 3).filter(|length| (1..=16 * 1024).contains(length)) else {
+            return Sniffed::Nameless;
+        };
+        let Some(body) = data.get(at + 5..at + 5 + length) else {
+            return Sniffed::More;
+        };
+        handshake.extend_from_slice(body);
+        at += 5 + length;
+    }
+}
+
+/// The `server_name` extension of a ClientHello's body.
+fn hello_name(hello: &[u8]) -> Option<String> {
+    // Version (2) and random (32), then the session id.
+    let mut at = 34;
+    at += 1 + usize::from(*hello.get(at)?);
+    at += 2 + u16_at(hello, at)?;
+    at += 1 + usize::from(*hello.get(at)?);
+    let end = (at + 2 + u16_at(hello, at)?).min(hello.len());
+    at += 2;
+    while at + 4 <= end {
+        let (kind, length) = (u16_at(hello, at)?, u16_at(hello, at + 2)?);
+        let body = hello.get(at + 4..at + 4 + length)?;
+        if kind == 0 {
+            // A list of names; the first of type 0, a host name.
+            let mut inside = 2;
+            while inside + 3 <= body.len() {
+                let size = u16_at(body, inside + 1)?;
+                let name = body.get(inside + 3..inside + 3 + size)?;
+                if body[inside] == 0 {
+                    return Some(std::str::from_utf8(name).ok()?.to_owned());
+                }
+                inside += 3 + size;
+            }
+            return None;
+        }
+        at += 4 + length;
+    }
+    None
+}
+
+/// The host an HTTP request is for: that of an absolute URI, else its `Host` header, without
+/// the port.
+pub fn http_host(data: &[u8]) -> Sniffed {
+    let Some(end) = data.windows(4).position(|four| four == b"\r\n\r\n") else {
+        return Sniffed::More;
+    };
+    let Ok(head) = std::str::from_utf8(&data[..end]) else {
+        return Sniffed::Nameless;
+    };
+    let mut lines = head.split("\r\n");
+    let target = lines.next().and_then(|line| line.split(' ').nth(1)).unwrap_or("");
+    let absolute = ["http://", "https://"]
+        .iter()
+        .find_map(|scheme| target.strip_prefix(scheme))
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""));
+    let header = lines.find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim().eq_ignore_ascii_case("host").then_some(value.trim())
+    });
+    match absolute.or(header).map(without_port) {
+        Some(host) if !host.is_empty() => Sniffed::Name(host.to_owned()),
+        _ => Sniffed::Nameless,
+    }
+}
+
+/// `authority` without its user and port: `example.org` of `me@example.org:8080`.
+fn without_port(authority: &str) -> &str {
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    // An IPv6 address in brackets is no name; it is kept to its bracket, and refused.
+    if host.starts_with('[') {
+        return host.find(']').map_or(host, |end| &host[..=end]);
+    }
+    host.split(':').next().unwrap_or(host)
+}
+
+/// Whether `address` is out on the internet: not this PC, the local network, a link-local,
+/// shared, benchmarking, multicast or reserved address, in either family.
+pub fn public(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => public_v4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => public_v4(v4),
+            // NAT64's well-known prefix, 64:ff9b::/96, reaches the IPv4 address in its last bits.
+            None if v6.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0] => {
+                let [.., a, b, c, d] = v6.octets();
+                public_v4(Ipv4Addr::new(a, b, c, d))
+            }
+            None => {
+                let first = v6.segments()[0];
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || first & 0xfe00 == 0xfc00
+                    || first & 0xffc0 == 0xfe80)
+            }
+        },
+    }
+}
+
+fn public_v4(address: Ipv4Addr) -> bool {
+    let [a, b, ..] = address.octets();
+    !(a == 0
+        || a == 10
+        || a == 127
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..32).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 224)
+}
+
+/// One of this PC's own addresses with all of its bits, or a network one of its interfaces is
+/// on: a site that resolves into one reaches the PC, or a device beside it, such as the router.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Prefix {
+    network: IpAddr,
+    bits: u8,
+}
+
+impl Prefix {
+    fn holds(self, address: IpAddr) -> bool {
+        match (self.network, address.to_canonical()) {
+            (IpAddr::V4(network), IpAddr::V4(address)) => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(self.bits.min(32))).unwrap_or(0);
+                network.to_bits() & mask == address.to_bits() & mask
+            }
+            (IpAddr::V6(network), IpAddr::V6(address)) => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(self.bits.min(128))).unwrap_or(0);
+                network.to_bits() & mask == address.to_bits() & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+/// This PC's own addresses and the networks its interfaces are on, from `/proc`.
+fn nearby() -> Vec<Prefix> {
+    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+    let mut near = near_v4(&read("/proc/net/fib_trie"));
+    near.extend(near_v6(&read("/proc/net/if_inet6")));
+    near
+}
+
+/// From `/proc/net/fib_trie`, where each route's line follows its address's: each local
+/// address (`/32 host LOCAL`) and each network a link reaches directly (`/24 link UNICAST`).
+fn near_v4(trie: &str) -> Vec<Prefix> {
+    let mut near = Vec::new();
+    let mut last = None;
+    for line in trie.lines().map(str::trim) {
+        if let Some(address) = line.strip_prefix("|-- ") {
+            last = address.parse::<Ipv4Addr>().ok();
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        let (Some(address), Some(length), Some(scope), Some(kind)) = (
+            last,
+            words.next().and_then(|word| word.strip_prefix('/')),
+            words.next(),
+            words.next(),
+        ) else {
+            continue;
+        };
+        let near_here = matches!((scope, kind), ("host", "LOCAL") | ("link", "UNICAST"));
+        if let (true, Ok(bits @ 1..=32)) = (near_here, length.parse::<u8>()) {
+            near.push(Prefix {
+                network: IpAddr::V4(address),
+                bits,
+            });
+        }
+    }
+    near
+}
+
+/// From `/proc/net/if_inet6`: each address of an interface, with the length of its network's
+/// prefix in hexadecimal in the third column. One without a length stands for itself.
+fn near_v6(list: &str) -> Vec<Prefix> {
+    list.lines()
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace();
+            let address = u128::from_str_radix(columns.next()?, 16).ok()?;
+            let bits = u8::from_str_radix(columns.nth(1)?, 16).ok()?;
+            Some(Prefix {
+                network: IpAddr::V6(Ipv6Addr::from_bits(address)),
+                bits: if bits == 0 { 128 } else { bits.min(128) },
+            })
+        })
+        .collect()
+}
+
+/// The PC itself: the sandboxes Incus knows, the host's resolver, and the addresses near it.
+struct ThisPc {
+    near: Mutex<Vec<Prefix>>,
+}
+
+impl World for ThisPc {
+    async fn guests(&self) -> Result<Vec<Guest>> {
+        *lock(&self.near) = nearby();
+        let instances = incus::list().await?;
+        let sites = instances.iter().filter(|instance| instance.network() == Network::Sites);
+        Ok(sites
+            .map(|instance| Guest {
+                name: instance.name.clone(),
+                address: instance.address().and_then(|address| address.parse().ok()),
+                sites: instance.sites().into_iter().map(str::to_owned).collect(),
+            })
+            .collect())
+    }
+
+    async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        Ok(tokio::net::lookup_host((host, port)).await?.collect())
+    }
+
+    fn may_dial(&self, address: IpAddr) -> bool {
+        public(address) && !lock(&self.near).iter().any(|prefix| prefix.holds(address))
+    }
+
+    async fn grant(&self, name: &str, sites: &[String]) -> Result<()> {
+        incus::set_sites(name, sites).await
+    }
+}
+
+/// Follows Incus's lifecycle events in the sandboxes' project and looks the sandboxes up again
+/// after each, and every 30 seconds anyway.
+async fn keep_looking<W: World>(filter: Arc<Filter<W>>) {
+    let (poke, mut poked) = tokio::sync::mpsc::channel::<()>(1);
+    tokio::spawn(async move {
+        loop {
+            let monitor = tokio::process::Command::new("incus")
+                .args([
+                    "monitor",
+                    "--project",
+                    incus::PROJECT,
+                    "--type=lifecycle",
+                    "--format=json",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn();
+            if let Ok(mut monitor) = monitor
+                && let Some(out) = monitor.stdout.take()
+            {
+                let mut lines = BufReader::new(out).lines();
+                while let Ok(Some(_)) = lines.next_line().await {
+                    let _ = poke.try_send(());
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+    loop {
+        if let Err(error) = filter.look().await {
+            eprintln!("could not look up the sandboxes: {error:#}");
+        }
+        let _ = tokio::time::timeout(LOOK_EVERY, poked.recv()).await;
+        // One change often comes as several events: take them together.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while poked.try_recv().is_ok() {}
+    }
+}
+
+/// The address of the sandboxes' bridge, once it exists.
+async fn bridge_address() -> IpAddr {
+    let mut said = false;
+    loop {
+        match incus::sites_bridge_address().await {
+            Ok(Some(address)) => return address,
+            // Said once: it is looked for every 5 seconds until the user makes it.
+            Ok(None) if !said => {
+                said = true;
+                eprintln!(
+                    "the bridge {} does not exist yet; the user can make it with: sudo bash setup-incus.sh",
+                    incus::SITES_BRIDGE
+                );
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("{error:#}"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Binds `address`:`port`, trying again every 5 seconds until it works.
+async fn bind(address: IpAddr, port: u16) -> TcpListener {
+    loop {
+        match TcpListener::bind((address, port)).await {
+            Ok(listener) => return listener,
+            Err(error) => eprintln!("could not listen on {address}:{port}: {error}"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// `heron-server proxy`: the site filter, for as long as it runs.
+pub async fn run() -> Result<()> {
+    let place = Place::of_user()?;
+    asks::sweep(&place.dir);
+    let world = ThisPc {
+        near: Mutex::new(nearby()),
+    };
+    let filter = Arc::new(Filter::new(world, rules::Watched::of_user()?, place));
+    let _socket = filter.listen().await?;
+    tokio::spawn(keep_looking(filter.clone()));
+    let address = bridge_address().await;
+    let (tls, http) = tokio::join!(bind(address, TLS_PORT), bind(address, HTTP_PORT));
+    eprintln!("Heron's site filter listens on {address}:{TLS_PORT} and {address}:{HTTP_PORT}");
+    tokio::join!(filter.clone().serve(tls, Web::Tls), filter.serve(http, Web::Http));
+    Ok(())
+}
+
+/// Asks the site filter what it blocked for the sandbox `env_id` since `since_ms`, and says it
+/// in a few words for `exec`'s reply; `None` when nothing was blocked.
+pub async fn blocked_note(env_id: &str, since_ms: u64) -> Option<String> {
+    let socket = asks::dir().ok()?.join(asks::PROXY_SOCKET);
+    let request = Request::Blocked {
+        env_id: env_id.to_owned(),
+        since_ms,
+    };
+    let reply = asks::request(&socket, request).await.ok()?;
+    let blocked = reply.get("blocked")?.as_array()?;
+    let sites: Vec<String> = blocked
+        .iter()
+        .filter_map(|site| {
+            let host = site.get("host")?.as_str()?;
+            let says = site.get("says")?.as_str()?;
+            Some(format!("{host} ({says})"))
+        })
+        .collect();
+    (!sites.is_empty()).then(|| {
+        format!(
+            "blocked: {}. Only web addresses (http/https) to listed sites can be reached.",
+            sites.join(", ")
+        )
+    })
+}
+
+/// Whether the site filter runs: it answers on its socket.
+pub async fn running() -> bool {
+    let Ok(dir) = asks::dir() else { return false };
+    asks::request(&dir.join(asks::PROXY_SOCKET), Request::Hello)
+        .await
+        .is_ok_and(|reply| asks::accepted(&reply).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+
+    /// A folder of its own in the temporary one.
+    fn folder() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("heron-proxy-test-{}", heron_core::random_hex(12).unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    /// A ClientHello for `name` (none when `None`), padded with an extension of `padding`
+    /// bytes, in records of at most `record` bytes.
+    fn client_hello(name: Option<&str>, padding: usize, record: usize) -> Vec<u8> {
+        let mut extensions = Vec::new();
+        if let Some(name) = name {
+            let mut list = vec![0];
+            list.extend((name.len() as u16).to_be_bytes());
+            list.extend(name.as_bytes());
+            let mut body = (list.len() as u16).to_be_bytes().to_vec();
+            body.extend(list);
+            extensions.extend([0, 0]);
+            extensions.extend((body.len() as u16).to_be_bytes());
+            extensions.extend(body);
+        }
+        // Padding (21), as large hellos with post-quantum key shares make them.
+        extensions.extend([0, 21]);
+        extensions.extend((padding as u16).to_be_bytes());
+        extensions.extend(vec![0; padding]);
+        let mut hello = vec![3, 3];
+        hello.extend([7; 32]);
+        hello.extend([32]);
+        hello.extend([9; 32]);
+        hello.extend([0, 4, 0x13, 0x01, 0x13, 0x02]);
+        hello.extend([1, 0]);
+        hello.extend((extensions.len() as u16).to_be_bytes());
+        hello.extend(extensions);
+        let mut handshake = vec![1, 0];
+        handshake.extend((hello.len() as u16).to_be_bytes());
+        handshake.extend(hello);
+        handshake
+            .chunks(record)
+            .flat_map(|piece| {
+                let mut out = vec![0x16, 3, 1];
+                out.extend((piece.len() as u16).to_be_bytes());
+                out.extend(piece);
+                out
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_server_name_is_read_from_a_whole_client_hello_only() {
+        let hello = client_hello(Some("PyPI.org"), 100, 16 * 1024);
+        assert_eq!(server_name(&hello), Sniffed::Name("PyPI.org".into()));
+        // Every piece short of the whole asks for more.
+        for cut in [0, 3, 5, 40, hello.len() - 1] {
+            assert_eq!(server_name(&hello[..cut]), Sniffed::More, "cut at {cut}");
+        }
+        // About 1.8 KB in two records, as Chrome-like hellos with big key shares can come.
+        let big = client_hello(Some("files.pythonhosted.org"), 1600, 1000);
+        assert!(big.len() > 1700);
+        assert_eq!(server_name(&big[..1100]), Sniffed::More);
+        assert_eq!(server_name(&big), Sniffed::Name("files.pythonhosted.org".into()));
+        assert_eq!(server_name(&client_hello(None, 50, 16 * 1024)), Sniffed::Nameless);
+        assert_eq!(server_name(b"GET / HTTP/1.1\r\n\r\n"), Sniffed::Nameless);
+        assert_eq!(server_name(&[0x16, 3, 1, 0, 0]), Sniffed::Nameless, "an empty record");
+        let mut lying = client_hello(Some("a.org"), 10, 16 * 1024);
+        lying[5] = 2; // a ServerHello
+        assert_eq!(server_name(&lying), Sniffed::Nameless);
+    }
+
+    /// The ClientHello curl 8.23 with OpenSSL 4.1 sent for https://pypi.org on this PC, 1.6 KB
+    /// with its post-quantum key share.
+    #[test]
+    fn the_server_name_is_read_from_what_curl_sends() {
+        let recorded = include_bytes!("client-hello-curl.bin");
+        assert_eq!(server_name(recorded), Sniffed::Name("pypi.org".into()));
+    }
+
+    #[test]
+    fn the_host_is_read_from_an_http_request() {
+        let host = |request: &str| http_host(request.as_bytes());
+        assert_eq!(
+            host("GET / HTTP/1.1\r\nHost: deb.debian.org:80\r\nAccept: */*\r\n\r\n"),
+            Sniffed::Name("deb.debian.org".into())
+        );
+        assert_eq!(
+            host("GET http://me@example.org:8080/x?y HTTP/1.1\r\nHost: other.org\r\n\r\n"),
+            Sniffed::Name("example.org".into()),
+            "the absolute form wins"
+        );
+        assert_eq!(
+            host("GET / HTTP/1.1\r\nhOsT:a.org\r\n\r\n"),
+            Sniffed::Name("a.org".into())
+        );
+        assert_eq!(host("GET / HTTP/1.1\r\nHost: a.org\r\n"), Sniffed::More);
+        assert_eq!(host("GET / HTTP/1.0\r\n\r\n"), Sniffed::Nameless);
+        assert_eq!(
+            host("GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n"),
+            Sniffed::Name("[::1]".into())
+        );
+        assert_eq!(rules::host_name("[::1]"), None, "which is then refused");
+    }
+
+    #[test]
+    fn only_public_addresses_may_be_dialled() {
+        for private in [
+            "0.1.2.3",
+            "10.43.84.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.10",
+            "198.18.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:192.168.1.10",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!public(private.parse().unwrap()), "{private}");
+        }
+        for open in [
+            "151.101.0.223",
+            "172.32.0.1",
+            "100.128.0.1",
+            "2a04:4e42::223",
+            "::ffff:151.101.0.223",
+        ] {
+            assert!(public(open.parse().unwrap()), "{open}");
+        }
+        // 64:ff9b::/96 is NAT64's: it reaches the IPv4 address in its last bits.
+        assert!(!public("64:ff9b::c0a8:10a".parse().unwrap()), "192.168.1.10");
+        assert!(public("64:ff9b::9765:df".parse().unwrap()), "151.101.0.223");
+        let near = nearby();
+        assert!(near.iter().any(|prefix| prefix.holds("127.0.0.1".parse().unwrap())));
+    }
+
+    /// What this PC's own interfaces are on, from `/proc` as a PC with a public network at home
+    /// shows it: a site there would reach a device beside the PC.
+    #[test]
+    fn the_networks_this_pc_is_on_may_not_be_dialled() {
+        let trie = "\
+Main:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 0.0.0.0
+        /0 universe UNICAST
+     +-- 81.2.69.0/24 2 0 2
+        |-- 81.2.69.0
+           /24 link UNICAST
+        |-- 81.2.69.17
+           /32 host LOCAL
+        |-- 81.2.69.255
+           /32 link BROADCAST
+";
+        let interfaces = "\
+2a0204e8a1b200000211 garbage
+00000000000000000000000000000001 01 80 10 80       lo
+2a0204e8a1b200000211223344556677 02 40 00 00     eth0
+fe800000000000000211223344556677 02 40 20 80     eth0
+2a0204e8a1b2ffff0000000000000009 03 00 00 00      wg0
+";
+        let near: Vec<Prefix> = near_v4(trie).into_iter().chain(near_v6(interfaces)).collect();
+        let held = |address: &str| near.iter().any(|prefix| prefix.holds(address.parse().unwrap()));
+        for beside in [
+            "81.2.69.1",
+            "81.2.69.17",
+            "::ffff:81.2.69.200",
+            "2a02:4e8:a1b2::1",
+            "2a02:4e8:a1b2:0:ffff::1",
+            "2a02:4e8:a1b2:ffff::9",
+            "::1",
+        ] {
+            assert!(held(beside), "{beside}");
+        }
+        for away in [
+            "81.2.70.1",
+            "0.0.0.1",
+            "2a02:4e8:a1b2:1::1",
+            "2a02:4e8:a1b2:ffff::8",
+            "2a04:4e42::223",
+        ] {
+            assert!(!held(away), "{away}");
+        }
+    }
+
+    /// A stand-in PC: one sandbox, at 127.0.0.1 unless a test moves it, given `allowed.test`,
+    /// and every site name resolving to the stand-in upstream.
+    struct StandIn {
+        upstream: SocketAddr,
+        /// Where the sandbox is: `None` once it is deleted, `Some(None)` while it has no address.
+        there: Mutex<Option<Option<IpAddr>>>,
+        granted: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    const SANDBOX: &str = "debian-13-test01";
+
+    impl World for Arc<StandIn> {
+        async fn guests(&self) -> Result<Vec<Guest>> {
+            let sites = lock(&self.granted)
+                .last()
+                .map_or_else(|| vec!["allowed.test".to_owned()], |(_, sites)| sites.clone());
+            let there = *lock(&self.there);
+            Ok(there
+                .map(|address| Guest {
+                    name: SANDBOX.to_owned(),
+                    address,
+                    sites,
+                })
+                .into_iter()
+                .collect())
+        }
+
+        async fn resolve(&self, host: &str, _: u16) -> io::Result<Vec<SocketAddr>> {
+            match host {
+                "private.test" => Ok(vec!["192.168.1.10:80".parse().unwrap()]),
+                _ => Ok(vec![self.upstream]),
+            }
+        }
+
+        fn may_dial(&self, address: IpAddr) -> bool {
+            address.is_loopback()
+        }
+
+        async fn grant(&self, name: &str, sites: &[String]) -> Result<()> {
+            // As long as Incus takes, and more: long enough for a second answer to come.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            lock(&self.granted).push((name.to_owned(), sites.to_vec()));
+            Ok(())
+        }
+    }
+
+    /// An upstream that keeps what each connection sent first and answers `ok`.
+    async fn upstream() -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let kept = heard.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let kept = kept.clone();
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 64 * 1024];
+                    let got = stream.read(&mut buffer).await.unwrap_or(0);
+                    lock(&kept).push(buffer[..got].to_vec());
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+        (address, heard)
+    }
+
+    struct Running {
+        dir: PathBuf,
+        place: Place,
+        http: SocketAddr,
+        tls: SocketAddr,
+        stand_in: Arc<StandIn>,
+        filter: Arc<Filter<Arc<StandIn>>>,
+        heard: Arc<Mutex<Vec<Vec<u8>>>>,
+        _socket: asks::Listening,
+    }
+
+    /// The filter on 127.0.0.1, with the rules `rules` and the stand-in PC, telling nobody.
+    async fn running(rules: &str) -> Running {
+        running_telling(rules, |_| None).await
+    }
+
+    /// The same, telling the desktop with `tell`.
+    async fn running_telling(rules: &str, tell: fn(&Question) -> Option<Notice>) -> Running {
+        let dir = folder();
+        let rules_path = dir.join("rules.toml");
+        std::fs::write(&rules_path, rules).unwrap();
+        let place = Place {
+            dir: dir.join("asks"),
+            log: dir.join("actions.jsonl"),
+            may_answer: |_| true,
+            tell,
+        };
+        let (upstream, heard) = upstream().await;
+        let stand_in = Arc::new(StandIn {
+            upstream,
+            there: Mutex::new(Some(Some("127.0.0.1".parse().unwrap()))),
+            granted: Mutex::new(Vec::new()),
+        });
+        let filter = Arc::new(Filter::new(
+            stand_in.clone(),
+            rules::Watched::at(rules_path),
+            place.clone(),
+        ));
+        let socket = filter.listen().await.unwrap();
+        let (http, tls) = (
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        );
+        let (http_at, tls_at) = (http.local_addr().unwrap(), tls.local_addr().unwrap());
+        tokio::spawn(filter.clone().serve(http, Web::Http));
+        tokio::spawn(filter.clone().serve(tls, Web::Tls));
+        Running {
+            dir,
+            place,
+            http: http_at,
+            tls: tls_at,
+            stand_in,
+            filter,
+            heard,
+            _socket: socket,
+        }
+    }
+
+    /// Sends `bytes` to `at` and gives back all that comes back.
+    async fn exchange(at: SocketAddr, bytes: &[u8]) -> Vec<u8> {
+        let mut stream = TcpStream::connect(at).await.unwrap();
+        stream.write_all(bytes).await.unwrap();
+        let mut back = Vec::new();
+        let _ = stream.read_to_end(&mut back).await;
+        back
+    }
+
+    fn get(host: &str) -> Vec<u8> {
+        format!("GET / HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\n\r\n").into_bytes()
+    }
+
+    fn log(path: &Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn quick(hold_seconds: u32) -> String {
+        rules::DEFAULTS.replace("hold_seconds = 20", &format!("hold_seconds = {hold_seconds}"))
+    }
+
+    #[tokio::test]
+    async fn a_listed_site_goes_through_whole_and_is_logged_once() {
+        let filter = running(&quick(0)).await;
+        let request = get("allowed.test");
+        for _ in 0..2 {
+            let back = exchange(filter.http, &request).await;
+            assert!(back.ends_with(b"\r\n\r\nok"), "{}", String::from_utf8_lossy(&back));
+        }
+        assert_eq!(lock(&filter.heard)[0], request, "what was read for the name is sent on");
+        let hello = client_hello(Some("deb.debian.org"), 1600, 1000);
+        exchange(filter.tls, &hello).await;
+        assert_eq!(lock(&filter.heard)[2], hello, "every sandbox gets the debian list");
+        let sites: Vec<(String, String)> = log(&filter.place.log)
+            .iter()
+            .filter(|event| event["event"] == "site")
+            .map(|event| {
+                (
+                    event["host"].as_str().unwrap().to_owned(),
+                    event["verdict"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sites,
+            [
+                ("allowed.test".into(), "allowed".into()),
+                ("deb.debian.org".into(), "allowed".into())
+            ]
+        );
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_site_is_blocked_and_asked_about_once_however_often_it_is_tried() {
+        let filter = running(&quick(0)).await;
+        let back = String::from_utf8(exchange(filter.http, &get("Asked.Test")).await).unwrap();
+        assert!(
+            back.starts_with("HTTP/1.1 403 Forbidden\r\nX-Heron-Blocked: not-listed\r\n"),
+            "{back}"
+        );
+        assert!(back.ends_with(
+            "Heron blocked asked.test: it is not on this sandbox's list of sites. The user has been asked in \
+             Heron's window; once they allow it, try again.\n"
+        ));
+        let tls = exchange(filter.tls, &client_hello(Some("asked.test"), 10, 16 * 1024)).await;
+        assert_eq!(tls, TLS_ACCESS_DENIED, "a TLS client is told access denied");
+        tokio::time::sleep(RETELL).await;
+        exchange(filter.http, &get("asked.test")).await;
+        let questions = asks::open_questions(&filter.place.dir);
+        let [question] = &questions[..] else {
+            panic!("one question, got {questions:?}");
+        };
+        assert_eq!(question.about.host.as_deref(), Some("asked.test"));
+        assert_eq!(question.about.env_id.as_deref(), Some(SANDBOX));
+        assert_eq!(question.about.tries, Some(3), "the tries fold into it");
+        assert_eq!(question.title, "Wants to reach asked.test");
+        assert!(lock(&filter.heard).is_empty(), "nothing reached the site");
+        let events = log(&filter.place.log);
+        let kinds: Vec<&str> = events.iter().map(|event| event["event"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["asked", "site", "site"], "one question; blocked once per port");
+        assert_eq!(events[1]["why"], "not-listed");
+        // `exec`'s note: each site and port once, with how often, since the command began.
+        let request = Request::Blocked {
+            env_id: SANDBOX.to_owned(),
+            since_ms: 0,
+        };
+        let reply = asks::request(&filter.place.dir.join(asks::PROXY_SOCKET), request)
+            .await
+            .unwrap();
+        let blocked: Vec<(&str, u64, u64)> = reply["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|site| {
+                let host = site["host"].as_str().unwrap();
+                (host, site["port"].as_u64().unwrap(), site["tries"].as_u64().unwrap())
+            })
+            .collect();
+        assert_eq!(blocked, [("asked.test", 80, 2), ("asked.test", 443, 1)]);
+        let later = Request::Blocked {
+            env_id: SANDBOX.to_owned(),
+            since_ms: now_ms() + 1000,
+        };
+        let reply = asks::request(&filter.place.dir.join(asks::PROXY_SOCKET), later)
+            .await
+            .unwrap();
+        assert_eq!(reply["blocked"], json!([]), "nothing before the command began counts");
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_yes_while_it_is_held_lets_the_same_connection_through_and_stays() {
+        let filter = running(&quick(10)).await;
+        let held = tokio::spawn({
+            let at = filter.http;
+            async move { exchange(at, &get("asked.test")).await }
+        });
+        let question = loop {
+            if let [one] = &asks::open_questions(&filter.place.dir)[..] {
+                break one.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let answered = tokio::task::spawn_blocking({
+            let dir = filter.place.dir.clone();
+            move || asks::answer(&dir, asks::PROXY_SOCKET, &question.id, "allow-sandbox", None)
+        });
+        answered.await.unwrap().unwrap();
+        let back = held.await.unwrap();
+        assert!(back.ends_with(b"\r\n\r\nok"), "{}", String::from_utf8_lossy(&back));
+        assert_eq!(
+            *lock(&filter.stand_in.granted),
+            [(
+                SANDBOX.to_owned(),
+                vec!["allowed.test".to_owned(), "asked.test".to_owned()]
+            )]
+        );
+        assert!(
+            asks::open_questions(&filter.place.dir).is_empty(),
+            "the question is gone"
+        );
+        // The next connection needs no question.
+        assert!(exchange(filter.http, &get("asked.test")).await.ends_with(b"ok"));
+        let answers: Vec<Value> = log(&filter.place.log)
+            .into_iter()
+            .filter(|event| event["event"] == "answered")
+            .collect();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["answer"], "allow-sandbox");
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn keep_it_blocked_stays_quiet_and_private_names_never_pass() {
+        let filter = running(&quick(0)).await;
+        exchange(filter.http, &get("asked.test")).await;
+        let [question] = &asks::open_questions(&filter.place.dir)[..] else {
+            panic!("one question");
+        };
+        let id = question.id.clone();
+        let dir = filter.place.dir.clone();
+        tokio::task::spawn_blocking(move || asks::answer(&dir, asks::PROXY_SOCKET, &id, "deny", None))
+            .await
+            .unwrap()
+            .unwrap();
+        let back = String::from_utf8(exchange(filter.http, &get("asked.test")).await).unwrap();
+        assert!(back.contains("X-Heron-Blocked: refused-by-user"), "{back}");
+        assert!(asks::open_questions(&filter.place.dir).is_empty(), "no new question");
+        let private = rules::DEFAULTS.replace(
+            "every_sandbox = [\"debian\"]",
+            "every_sandbox = [\"debian\", \"private.test\"]",
+        );
+        std::fs::write(filter.dir.join("rules.toml"), private).unwrap();
+        let back = String::from_utf8(exchange(filter.http, &get("private.test")).await).unwrap();
+        assert!(back.contains("X-Heron-Blocked: private-address"), "{back}");
+        let back = String::from_utf8(exchange(filter.http, b"GET / HTTP/1.1\r\nHost: 1.2.3.4\r\n\r\n").await).unwrap();
+        assert!(back.contains("X-Heron-Blocked: no-name"), "{back}");
+        assert!(lock(&filter.heard).is_empty());
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    /// The question about `host` among those open in `dir`.
+    fn question_about(dir: &Path, host: &str) -> Question {
+        asks::open_questions(dir)
+            .into_iter()
+            .find(|question| question.about.host.as_deref() == Some(host))
+            .unwrap_or_else(|| panic!("no question about {host}"))
+    }
+
+    /// Answers the question `id` in `dir` with `choice`, as the window does.
+    async fn answer(dir: &Path, id: &str, choice: &'static str) -> Result<()> {
+        let (dir, id) = (dir.to_owned(), id.to_owned());
+        tokio::task::spawn_blocking(move || asks::answer(&dir, asks::PROXY_SOCKET, &id, choice, None))
+            .await
+            .unwrap()
+    }
+
+    /// The titles of the desktop notices `tell_and_count` showed.
+    static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn tell_and_count(question: &Question) -> Option<Notice> {
+        lock(&TOLD).push(question.title.clone());
+        let shown = std::process::Command::new("sleep").arg("60").spawn().ok()?;
+        Some(Notice::shown_by(shown))
+    }
+
+    /// A sandbox that tries name after name gets `MOST_QUESTIONS` questions, the rest folded
+    /// into the newest, and one desktop notice.
+    #[tokio::test]
+    async fn a_sandbox_has_a_few_questions_open_at_most_and_one_notice() {
+        let filter = running_telling(&quick(0), tell_and_count).await;
+        for at in 0..MOST_QUESTIONS {
+            exchange(filter.http, &get(&format!("flood{at}.test"))).await;
+        }
+        assert_eq!(asks::open_questions(&filter.place.dir).len(), MOST_QUESTIONS);
+        for more in ["more1.test", "more2.test", "more1.test"] {
+            // The newest question is written out again at most once a `RETELL`.
+            tokio::time::sleep(RETELL).await;
+            let back = String::from_utf8(exchange(filter.http, &get(more)).await).unwrap();
+            assert!(back.contains("X-Heron-Blocked: not-listed"), "{back}");
+            assert!(!back.contains("has been asked"), "{back}");
+        }
+        assert_eq!(
+            asks::open_questions(&filter.place.dir).len(),
+            MOST_QUESTIONS,
+            "none for the rest"
+        );
+        let newest = question_about(&filter.place.dir, &format!("flood{}.test", MOST_QUESTIONS - 1));
+        assert!(
+            newest.detail.ends_with(&format!(
+                "list of sites. And 2 more sites: blocked without a question while it has {MOST_QUESTIONS} open."
+            )),
+            "{}",
+            newest.detail
+        );
+        let first = question_about(&filter.place.dir, "flood0.test");
+        assert!(first.detail.ends_with("list of sites."), "{}", first.detail);
+        let told: Vec<String> = lock(&TOLD)
+            .iter()
+            .filter(|title| title.contains("flood") || title.contains("more"))
+            .cloned()
+            .collect();
+        assert_eq!(told, ["Wants to reach flood0.test"]);
+        // Once one is answered, the next site has a question of its own again.
+        answer(&filter.place.dir, &first.id, "deny").await.unwrap();
+        exchange(filter.http, &get("more2.test")).await;
+        question_about(&filter.place.dir, "more2.test");
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_without_an_address_keeps_its_questions_and_refusals_until_it_is_deleted() {
+        let filter = running(&quick(0)).await;
+        exchange(filter.http, &get("asked.test")).await;
+        exchange(filter.http, &get("refused.test")).await;
+        let refused = question_about(&filter.place.dir, "refused.test");
+        answer(&filter.place.dir, &refused.id, "deny").await.unwrap();
+        // Stopped, say: no address for a while.
+        *lock(&filter.stand_in.there) = Some(None);
+        filter.filter.look().await.unwrap();
+        let asked = question_about(&filter.place.dir, "asked.test");
+        answer(&filter.place.dir, &asked.id, "allow-sandbox").await.unwrap();
+        assert_eq!(
+            lock(&filter.stand_in.granted).last().unwrap().1,
+            ["allowed.test", "asked.test"]
+        );
+        // Started again: what the user said still holds.
+        *lock(&filter.stand_in.there) = Some(Some("127.0.0.1".parse().unwrap()));
+        filter.filter.look().await.unwrap();
+        let back = String::from_utf8(exchange(filter.http, &get("refused.test")).await).unwrap();
+        assert!(back.contains("X-Heron-Blocked: refused-by-user"), "{back}");
+        assert!(exchange(filter.http, &get("asked.test")).await.ends_with(b"ok"));
+        exchange(filter.http, &get("later.test")).await;
+        question_about(&filter.place.dir, "later.test");
+        // Deleted: its question is withdrawn, and what was refused for it forgotten.
+        *lock(&filter.stand_in.there) = None;
+        filter.filter.look().await.unwrap();
+        assert!(asks::open_questions(&filter.place.dir).is_empty());
+        assert!(lock(&filter.filter.state).refused.is_empty());
+        let answers: Vec<String> = log(&filter.place.log)
+            .iter()
+            .filter(|event| event["event"] == "answered")
+            .map(|event| event["answer"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(answers, ["deny", "allow-sandbox", "withdrawn"]);
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_sites_allowed_for_a_sandbox_at_once_are_both_kept() {
+        let filter = running(&quick(0)).await;
+        exchange(filter.http, &get("one.test")).await;
+        exchange(filter.http, &get("two.test")).await;
+        let (one, two) = (
+            question_about(&filter.place.dir, "one.test"),
+            question_about(&filter.place.dir, "two.test"),
+        );
+        let (first, second) = tokio::join!(
+            answer(&filter.place.dir, &one.id, "allow-sandbox"),
+            answer(&filter.place.dir, &two.id, "allow-sandbox"),
+        );
+        first.unwrap();
+        second.unwrap();
+        let mut kept = lock(&filter.stand_in.granted).last().unwrap().1.clone();
+        kept.sort();
+        assert_eq!(kept, ["allowed.test", "one.test", "two.test"]);
+        assert!(exchange(filter.http, &get("one.test")).await.ends_with(b"ok"));
+        assert!(exchange(filter.http, &get("two.test")).await.ends_with(b"ok"));
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_passes_nothing_for_a_while_is_closed() {
+        // The sandbox's end and the filter's inside one; the filter's outside one and the site's.
+        async fn pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let near = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            (near, listener.accept().await.unwrap().0)
+        }
+        let (mut sandbox, mut inside) = pair().await;
+        let (mut outside, mut site) = pair().await;
+        let idle = Duration::from_millis(500);
+        let spliced = tokio::spawn(async move { splice(&mut inside, &mut outside, idle).await });
+        // A byte one way or the other every 100 ms keeps it open well past `idle`.
+        let mut byte = [0];
+        for at in 0..10 {
+            if at % 2 == 0 {
+                sandbox.write_all(b"x").await.unwrap();
+                site.read_exact(&mut byte).await.unwrap();
+            } else {
+                site.write_all(b"y").await.unwrap();
+                sandbox.read_exact(&mut byte).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!spliced.is_finished(), "open while bytes pass");
+        // Then nothing passes: it is closed, and both ends hear it.
+        tokio::time::timeout(Duration::from_secs(5), spliced)
+            .await
+            .expect("closed when quiet")
+            .unwrap();
+        let mut rest = Vec::new();
+        assert_eq!(site.read_to_end(&mut rest).await.unwrap(), 0);
+        assert_eq!(sandbox.read_to_end(&mut rest).await.unwrap(), 0);
+    }
+}

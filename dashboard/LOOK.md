@@ -75,7 +75,22 @@ in both.
     what it may use, asks first, in words that say what is lost and what follows, and waits for
     "Yes, end it", "Yes, stop it", "Yes, delete it", "Yes, restore it" or "Yes, change it"; "No"
     leaves everything as it was. What loses nothing (pause, resume, start, take a snapshot, copy
-    a file out) is done at once.
+    a file out) is done at once. An agent's request to do something (run a command, change
+    files) is a question with flat buttons only, one for each answer it takes ("Yes", "Yes, for
+    the rest of this session", "No") and "Do not answer": no answer is pushed on the user. An
+    answer that grants more than the one request says all it grants and for how long ("Yes, and
+    allow every edit for the rest of this session", "… in this project for good (saved in your
+    Claude Code settings)"); one that cannot be said plainly is not offered, nor is opencode's
+    "always", which would stop it asking in the whole project for good. A request for more
+    permissions lists each thing the agent could then do ("It may reach the internet"), then the
+    reason it gives. A helper's question says which helper asks ("Its helper "Find the parser"
+    wants to run a command: ls"). Typing to an agent in another program's terminal is done only
+    when Heron can tell that it shows no question there, where Enter would pick an answer;
+    otherwise the view says why in the soft ink instead of offering the field ("It asks you
+    something in Tern: answer it there first."). Heron looks again once the words are pasted,
+    and presses Enter only when still no question shows; else it leaves them there and says to
+    answer in Tern, then press Enter there. A program is called by its own name: "OMP", "Claude
+    Code", "Codex", "opencode".
 12. **A field is a hollow, and so are a card's facts.** A field lies a step darker than its
     view, with round corners and no frame; the text cursor says which field is being typed
     into. Under a card's name its facts lie in a hollow pressed into the card: the card's
@@ -208,6 +223,24 @@ in both.
     names mint as "added" and pink as "taken away". Clicking any line number adds a review
     comment sent back to the agent; "Undo this file" and every copy finish choice ("Bring it
     in", "Keep its branch", "Throw it away") ask first.
+
+23. **Heron's own questions ask like an agent's, and nudge no answer.** Its sandbox server asks
+    before a tool call the user's rules say to ask about ("Give a new sandbox the whole
+    internet?"); its site filter asks when a sandbox tries a site it was not given ("Wants to
+    reach pypi.org"). Each is a yellow card under "Asks you", named after the agent or the
+    sandbox that asks, "asked 2 min ago, answer it here"; the sandbox's own card turns the
+    asking yellow too. In the view, under "It asks you", the question's words lie in a hollow:
+    the title, then what it is about in the softer ink. Under it one plain line says when it
+    ends ("Refused by itself in 9 min if you do not answer") or how often the sandbox tried
+    ("Tried 3 times, last 2 min ago. Its commands get "access denied" until you allow it.").
+    A tool question has a field "Say why (the agent reads it)". The answers are flat buttons
+    side by side ("Allow", "Allow for this session", "Deny"; "Allow for this sandbox", "Allow
+    for every sandbox", "Keep it blocked"): none is yellow, so that a yes is never the easy
+    click. A sandbox has at most 8 site questions open; a site it tries beyond them is blocked
+    without one, and the newest says so: "And 3 more sites: blocked without a question while it
+    has 8 open." A sandbox's card says "3 sites" on a plate when it may reach only named sites,
+    and its story lists each site it reached or was kept from, once: "reached pypi.org
+    (https)", "blocked example.org (https): not on its list".
 
 ## Not allowed
 

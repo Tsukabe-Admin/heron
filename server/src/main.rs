@@ -1,3 +1,4 @@
+mod proxy;
 mod server;
 
 use std::time::Instant;
@@ -18,7 +19,8 @@ async fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         None | Some("serve") => server::serve().await,
         Some("reap") => reap().await,
-        Some(other) => bail!("unknown command {other:?}; use `serve` (the default) or `reap`"),
+        Some("proxy") => proxy::run().await,
+        Some(other) => bail!("unknown command {other:?}; use `serve` (the default), `reap` or `proxy`"),
     }
 }
 

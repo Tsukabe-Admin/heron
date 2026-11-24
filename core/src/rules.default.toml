@@ -1,0 +1,38 @@
+# What agents may do with Heron's sandboxes. Read again whenever it changes.
+# Each rule is "allow" (done at once), "ask" (shown under "Asks you" in Heron's window, and the
+# agent waits for your answer) or "deny" (refused at once).
+
+[tools]                      # a tool not named here is allowed
+list_templates = "allow"
+spawn_env      = "allow"
+exec           = "allow"
+read_file      = "allow"
+write_file     = "allow"
+snapshot       = "allow"
+restore        = "allow"
+destroy        = "allow"
+list_envs      = "allow"
+
+[network]
+internet  = "ask"    # spawn_env network = "internet": the whole internet
+sites     = "allow"  # spawn_env network = "sites", when every site it names is in [sites].allowed
+new_sites = "ask"    # … when it names a site that is not
+blocked   = "ask"    # a sandbox tries a site it was not given: "ask" or "deny" (blocked at once either way)
+
+[ask]
+wait_minutes = 10    # how long a tool call waits for your answer; then it is refused
+hold_seconds = 20    # how long a blocked connection is held open while you might answer
+
+[sites]
+every_sandbox = ["debian"]                          # reachable by every "sites" sandbox
+allowed       = ["python", "rust", "node", "github"] # an agent may name these without asking
+never         = []                                   # never reachable, whatever else says
+quiet         = ["windows-background"]               # blocked without a question (still listed)
+
+[lists]              # a list name stands for all of its sites
+debian = ["deb.debian.org", "security.debian.org"]
+python = ["pypi.org", "files.pythonhosted.org"]
+rust   = ["crates.io", "index.crates.io", "static.crates.io", "static.rust-lang.org"]
+node   = ["registry.npmjs.org"]
+github = ["github.com", "api.github.com", "codeload.github.com", "*.githubusercontent.com"]
+windows-background = ["*.msftconnecttest.com", "*.windowsupdate.com", "*.events.data.microsoft.com"]

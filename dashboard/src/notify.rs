@@ -86,6 +86,23 @@ impl Watch {
         }
         let mut news = Vec::new();
         for item in items {
+            // A sandbox asks only about a site it tried: one notice for however many it tried
+            // since the last look, like an agent's.
+            if let Detail::Incus { asks, .. } = &item.detail {
+                let mut fresh = None;
+                for ask in asks {
+                    let known = self.told.get(&item.id).is_some_and(|at| at.contains(&ask.at));
+                    if known || ask.at < self.since {
+                        continue;
+                    }
+                    self.told.entry(item.id.clone()).or_default().push(ask.at);
+                    fresh = fresh.or(Some(ask));
+                }
+                if !first && let Some(ask) = fresh {
+                    news.push(asked(item, ask));
+                }
+                continue;
+            }
             let Detail::Agent { asks, worker, pane, .. } = &item.detail else {
                 continue;
             };
@@ -265,9 +282,10 @@ impl Watch {
 fn asked(item: &Item, ask: &Ask) -> Notice {
     let words = match &ask.prompt {
         Prompt::Form { html } => Form::parse(html).headline(),
-        Prompt::Pick { title, .. } | Prompt::Confirm { title, .. } | Prompt::Write { title, .. } => {
-            title.lines().next().unwrap_or_default().to_owned()
-        }
+        Prompt::Pick { title, .. }
+        | Prompt::Confirm { title, .. }
+        | Prompt::Write { title, .. }
+        | Prompt::Rule { title, .. } => title.lines().next().unwrap_or_default().to_owned(),
     };
     Notice {
         item: item.id.clone(),
@@ -486,6 +504,56 @@ mod tests {
         // It drops off the wall for a look and comes back with the same question.
         assert!(watch.news(&[], &[], &[], 1010).is_empty());
         assert!(watch.news(&asks, &[], &[], 1012).is_empty());
+    }
+
+    /// A sandbox that tries several sites between two looks makes one notice, not one a site.
+    #[test]
+    fn a_sandbox_that_asks_about_several_sites_at_once_is_told_of_once() {
+        let ask = |at: u64, host: &str| Ask {
+            id: Some(format!("q-{at}")),
+            at,
+            prompt: Prompt::Rule {
+                socket: "proxy.sock".to_owned(),
+                title: format!("Wants to reach {host}"),
+                detail: String::new(),
+                choices: Vec::new(),
+                note: false,
+                gives_up_at: None,
+                tries: Some(1),
+                last_tried_at: Some(at),
+            },
+        };
+        let sandbox = |asks: Vec<Ask>| Item {
+            id: "incus:ai-sandbox/debian-13-ab12cd".to_owned(),
+            source: Source::Incus,
+            kind: Kind::Machine,
+            isolation: Isolation::Container,
+            name: "debian-13-ab12cd".to_owned(),
+            running: true,
+            started_by: "omp".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: "running".to_owned(),
+            active: false,
+            since: None,
+            detail: Detail::Incus {
+                project: "ai-sandbox".to_owned(),
+                template: None,
+                task: None,
+                expires_at: None,
+                snapshots: Vec::new(),
+                limits: crate::model::Limits::default(),
+                asks,
+            },
+            ending: None,
+        };
+        let mut watch = Watch::default();
+        assert!(watch.news(&[sandbox(Vec::new())], &[], &[], 1000).is_empty());
+        let three = sandbox(vec![ask(1001, "a.org"), ask(1002, "b.org"), ask(1003, "c.org")]);
+        let news = watch.news(std::slice::from_ref(&three), &[], &[], 1004);
+        assert_eq!(news.len(), 1, "{news:?}");
+        assert_eq!(news[0].body, "Wants to reach a.org");
+        assert!(watch.news(&[three], &[], &[], 1006).is_empty(), "none again");
     }
 
     #[test]

@@ -1,0 +1,891 @@
+//! opencode's side of a keeper: `opencode serve --stdio` runs a small web server of its own on
+//! a free local port, says where in its first line, takes a password from its environment, and
+//! ends when its standard input closes. The keeper follows its events (`GET /api/event`, a
+//! stream of `data: {json}` lines), makes a session that asks before shell commands and edits,
+//! and hands it the task. Its forms (its `question` tool among them) are answered as forms; its
+//! requests for permission as picks. Its helpers (opencode's subagents) work in sessions of
+//! their own, made from its session; their questions are put to the user as the agent's, saying
+//! which helper asks. Sessions land in the user's own opencode database, so `opencode -s <id>`
+//! opens one later.
+
+use std::{
+    collections::HashMap,
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
+    process::Command,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use base64::Engine;
+use serde_json::{Value, json};
+
+use super::{Method, Order, Out, Phase, Report, Speaker, questions, refusal};
+use crate::model::{Ask, Prompt};
+
+/// What it asks first: shell commands and edits, as the user chose for the agents Heron starts.
+/// Everything else is as opencode's own rules say. Its actions as opencode 2.3.2 names them.
+const ASK_FIRST: [&str; 2] = ["shell", "edit"];
+/// The answers to a request for permission, and what opencode is told for each. Not its
+/// "always": that saves an approval for the whole project in the user's own opencode, for good,
+/// so that it would no longer ask in any session there, theirs included.
+const DECISIONS: [(&str, &str); 2] = [("Yes, this once", "once"), ("No", "reject")];
+/// How long a call may take to be taken, and to be answered.
+const CONNECTING: Duration = Duration::from_secs(2);
+const ANSWERING: Duration = Duration::from_secs(30);
+/// The most bytes read from one answer.
+const MAX_BODY: u64 = 16 * 1024 * 1024;
+/// How long it may take to start and list its models.
+const LISTING: Duration = Duration::from_secs(30);
+
+pub struct Opencode {
+    folder: String,
+    /// `(provider, model)`.
+    model: Option<(String, String)>,
+    /// Said before the task: it has no other way to be told something for the whole session.
+    note: Option<String>,
+    task: String,
+    session: Option<String>,
+    /// The sessions of its helpers (opencode's subagents, and theirs), by id, with what each is
+    /// called: they ask the user too, and are answered on their own session.
+    helpers: HashMap<String, Option<String>>,
+    working: bool,
+    /// What each open question was asked with, by its form's or request's id.
+    asks: HashMap<String, Asked>,
+}
+
+/// An open question: the session that asks it, the agent's own or a helper's, and what it is.
+struct Asked {
+    session: String,
+    kind: Kind,
+}
+
+enum Kind {
+    Form { fields: Value },
+    Permission,
+}
+
+impl Opencode {
+    pub fn new(folder: &str, model: Option<&str>, note: Option<&str>) -> Self {
+        Self {
+            folder: folder.to_owned(),
+            model: model.and_then(|model| {
+                let (provider, model) = model.split_once('/')?;
+                Some((provider.to_owned(), model.to_owned()))
+            }),
+            note: note.map(str::to_owned),
+            task: String::new(),
+            session: None,
+            helpers: HashMap::new(),
+            working: false,
+            asks: HashMap::new(),
+        }
+    }
+
+    fn path(&self, rest: &str) -> Result<String> {
+        let session = self.session.as_deref().context("It has not started yet.")?;
+        Ok(format!("/api/session/{session}{rest}"))
+    }
+
+    /// A session that was made or changed: one of its helpers, when it was made from the agent's
+    /// own session or from a helper's. opencode 2.3.2's events carry the session's fields; those
+    /// of its older API carry them in `info`.
+    fn helper(&mut self, data: &Value) {
+        let field = |key: &str| data[key].as_str().or(data["info"][key].as_str());
+        let (Some(id), Some(parent)) = (field("sessionID").or(data["info"]["id"].as_str()), field("parentID")) else {
+            return;
+        };
+        if self.session.as_deref() != Some(parent) && !self.helpers.contains_key(parent) {
+            return;
+        }
+        // Named by its title, which opencode makes from what it was given to do; else by its kind.
+        let named = field("title")
+            .or(field("agent"))
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let name = named
+            .map(str::to_owned)
+            .or_else(|| self.helpers.get(id).cloned().flatten());
+        self.helpers.insert(id.to_owned(), name);
+    }
+
+    /// An event of its server, about this session, a helper's, or another.
+    fn event(&mut self, event: &Value, report: &mut Report, now: u64) {
+        let data = &event["data"];
+        let kind = event["type"].as_str().unwrap_or_default();
+        if matches!(kind, "session.created" | "session.updated") {
+            self.helper(data);
+            return;
+        }
+        let Some(session) = data["sessionID"].as_str().or(data["form"]["sessionID"].as_str()) else {
+            return;
+        };
+        // Who asks, in the question's words. What a helper does or says is its own: only its
+        // questions are the user's.
+        let own = self.session.as_deref() == Some(session);
+        let who = match self.helpers.get(session) {
+            _ if own => "It".to_owned(),
+            Some(Some(name)) => format!("Its helper \"{name}\""),
+            Some(None) => "Its helper".to_owned(),
+            None => return,
+        };
+        match kind {
+            "session.execution.started" if own => {
+                self.working = true;
+                report.enter(Phase::Working, now);
+            }
+            "session.execution.succeeded" | "session.execution.interrupted" if own => {
+                self.working = false;
+                report.enter(Phase::Waiting, now);
+            }
+            "session.execution.failed" if own => {
+                self.working = false;
+                let error = &data["error"];
+                let why = error["message"].as_str().or(error["data"]["message"].as_str());
+                report.said = Some(format!("It stopped on an error: {}", why.unwrap_or("it failed")));
+                report.enter(Phase::Waiting, now);
+            }
+            "session.text.ended" if own => {
+                if let Some(text) = data["text"].as_str().map(str::trim).filter(|text| !text.is_empty()) {
+                    report.said = Some(text.to_owned());
+                }
+            }
+            "form.created" => {
+                let mut form = data["form"].clone();
+                // The window names a form by its title.
+                if let Some(asked) = form.as_object_mut().filter(|_| !own) {
+                    let title = asked.get("title").and_then(Value::as_str).map(str::trim);
+                    let title = match title.filter(|title| !title.is_empty()) {
+                        Some(title) => format!("{who} asks: {title}"),
+                        None => format!("{who} asks you something."),
+                    };
+                    asked.insert("title".to_owned(), title.into());
+                }
+                let (Some(id), Some(html)) = (form["id"].as_str(), questions::opencode_form(&form)) else {
+                    return;
+                };
+                let fields = form["fields"].clone();
+                self.asks.insert(
+                    id.to_owned(),
+                    Asked {
+                        session: session.to_owned(),
+                        kind: Kind::Form { fields },
+                    },
+                );
+                report.asks.push(Ask {
+                    id: Some(id.to_owned()),
+                    at: now,
+                    prompt: Prompt::Form { html },
+                });
+            }
+            "permission.asked" => {
+                let Some(id) = data["id"].as_str() else { return };
+                let resources = data["resources"].as_array().into_iter().flatten();
+                let resources: Vec<&str> = resources.filter_map(Value::as_str).collect();
+                let mut title = match (data["action"].as_str().unwrap_or_default(), resources.as_slice()) {
+                    ("shell", [..]) if !resources.is_empty() => {
+                        format!("{who} wants to run a command: {}", resources.join("; "))
+                    }
+                    ("edit", [..]) if !resources.is_empty() => {
+                        format!("{who} wants to change {}", resources.join(", "))
+                    }
+                    (action, []) => format!("{who} wants to {action}."),
+                    (action, resources) => format!("{who} wants to {action}: {}", resources.join(", ")),
+                };
+                if let Some(message) = data["message"].as_str().filter(|message| !message.trim().is_empty()) {
+                    title.push('\n');
+                    title.push_str(message);
+                }
+                self.asks.insert(
+                    id.to_owned(),
+                    Asked {
+                        session: session.to_owned(),
+                        kind: Kind::Permission,
+                    },
+                );
+                report.asks.push(Ask {
+                    id: Some(id.to_owned()),
+                    at: now,
+                    prompt: Prompt::Pick {
+                        title,
+                        options: DECISIONS.iter().map(|(words, _)| (*words).to_owned()).collect(),
+                    },
+                });
+            }
+            "form.replied" | "form.cancelled" => {
+                let id = data["id"].as_str();
+                report.asks.retain(|ask| ask.id.as_deref() != id);
+            }
+            "permission.replied" => {
+                let id = data["requestID"].as_str();
+                report.asks.retain(|ask| ask.id.as_deref() != id);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Speaker for Opencode {
+    fn open(&mut self, task: &str, _: &mut Report, _: u64) -> Vec<Out> {
+        self.task = match &self.note {
+            Some(note) => format!("{note}\n\n{task}"),
+            None => task.to_owned(),
+        };
+        let rules: Vec<Value> = ASK_FIRST
+            .iter()
+            .map(|action| json!({"action": action, "resource": "*", "effect": "ask"}))
+            .collect();
+        let mut session = json!({"location": {"directory": self.folder}, "permissions": rules});
+        if let Some((provider, model)) = &self.model {
+            session["model"] = json!({"providerID": provider, "id": model});
+        }
+        vec![Out::Call {
+            method: Method::Post,
+            path: "/api/session".to_owned(),
+            body: Some(session),
+            tag: Some("session"),
+        }]
+    }
+
+    fn hear(&mut self, frame: &Value, report: &mut Report, now: u64) -> Vec<Out> {
+        // An answered question is taken out of the report by the keeper once the answer went out.
+        self.asks
+            .retain(|id, _| report.asks.iter().any(|ask| ask.id.as_ref() == Some(id)));
+        if frame["heron"] != "answer" {
+            self.event(frame, report, now);
+            return Vec::new();
+        }
+        let status = frame["status"].as_u64().unwrap_or(0) as u16;
+        let fine = (200..300).contains(&status);
+        let body = &frame["body"];
+        match frame["tag"].as_str().unwrap_or_default() {
+            "session" => match body["data"]["id"].as_str() {
+                Some(session) if fine => {
+                    self.session = Some(session.to_owned());
+                    vec![Out::Call {
+                        method: Method::Post,
+                        path: format!("/api/session/{session}/prompt"),
+                        body: Some(json!({ "text": self.task })),
+                        tag: Some("prompt"),
+                    }]
+                }
+                _ => vec![Out::Quit(format!(
+                    "opencode refused to start: {}",
+                    refusal(status, body)
+                ))],
+            },
+            "prompt" if !fine => {
+                report.said = Some(format!("opencode refused it: {}", refusal(status, body)));
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn order(&mut self, order: &Order, _: &mut Report, _: u64) -> Result<Vec<Out>> {
+        let call = |method, path, body| Out::Call {
+            method,
+            path,
+            body,
+            tag: None,
+        };
+        Ok(match order {
+            Order::Say { text } => {
+                let mut said = json!({ "text": text });
+                // Taken in at its next step when it works.
+                if self.working {
+                    said["delivery"] = "steer".into();
+                }
+                vec![call(Method::Post, self.path("/prompt")?, Some(said))]
+            }
+            Order::Stop => vec![call(Method::Post, self.path("/interrupt")?, None)],
+            Order::Answer { id, reply } => {
+                let cancelled = reply.get("cancelled") == Some(&Value::Bool(true));
+                let asked = self.asks.get(id).context("It no longer asks that.")?;
+                // On the session that asks: opencode takes a helper's answer on the helper's only.
+                let path = |rest: String| format!("/api/session/{}{rest}", asked.session);
+                match &asked.kind {
+                    Kind::Form { .. } if cancelled => vec![call(
+                        Method::Delete,
+                        path(format!("/form/{id}?message=The%20user%20chose%20not%20to%20answer.")),
+                        None,
+                    )],
+                    Kind::Form { fields } => {
+                        let data = reply
+                            .get("data")
+                            .and_then(Value::as_object)
+                            .context("the answer has no data")?;
+                        let answer = questions::opencode_answer(fields, data).map_err(anyhow::Error::msg)?;
+                        vec![call(
+                            Method::Post,
+                            path(format!("/form/{id}/reply")),
+                            Some(json!({ "answer": answer })),
+                        )]
+                    }
+                    Kind::Permission => {
+                        let picked = match cancelled {
+                            true => "No",
+                            false => reply.get("value").and_then(Value::as_str).unwrap_or_default(),
+                        };
+                        let decision = DECISIONS
+                            .iter()
+                            .find(|(words, _)| *words == picked)
+                            .map(|(_, decision)| *decision)
+                            .with_context(|| format!("{picked:?} is not one of its answers"))?;
+                        vec![call(
+                            Method::Post,
+                            path(format!("/permission/{id}/reply")),
+                            Some(json!({ "decision": decision })),
+                        )]
+                    }
+                }
+            }
+            Order::End => Vec::new(),
+        })
+    }
+}
+
+/// opencode's server: where it listens, and the password it was started with.
+pub struct Server {
+    address: SocketAddr,
+    authorization: String,
+}
+
+impl Server {
+    pub fn new(address: SocketAddr, password: &str) -> Self {
+        let token = base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"));
+        Self {
+            address,
+            authorization: format!("Basic {token}"),
+        }
+    }
+
+    /// The head of a request: HTTP/1.0, so the answer ends when the server closes the
+    /// connection and comes in one piece.
+    fn head(&self, method: Method, path: &str, body: Option<&str>) -> String {
+        let method = match method {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Delete => "DELETE",
+        };
+        let mut head = format!(
+            "{method} {path} HTTP/1.0\r\nHost: localhost\r\nAuthorization: {}\r\nConnection: close\r\n",
+            self.authorization
+        );
+        if let Some(body) = body {
+            head.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            ));
+        }
+        head.push_str("\r\n");
+        head
+    }
+
+    fn connect(&self, request: &str, patience: Option<Duration>) -> Result<TcpStream> {
+        let mut stream = TcpStream::connect_timeout(&self.address, CONNECTING)
+            .with_context(|| format!("nothing answers on port {}", self.address.port()))?;
+        stream.set_read_timeout(patience)?;
+        stream.set_write_timeout(Some(CONNECTING))?;
+        stream.write_all(request.as_bytes())?;
+        Ok(stream)
+    }
+
+    /// Makes one call, and gives back the status and body of the answer: JSON when it is JSON,
+    /// else its words; `null` for none.
+    pub fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<(u16, Value)> {
+        let body = body.map(Value::to_string);
+        let request = self.head(method, path, body.as_deref()) + body.as_deref().unwrap_or_default();
+        let stream = self.connect(&request, Some(ANSWERING))?;
+        let mut answer = Vec::new();
+        stream
+            .take(MAX_BODY + 1)
+            .read_to_end(&mut answer)
+            .context("it stopped answering")?;
+        ensure!(answer.len() as u64 <= MAX_BODY, "its answer is too large");
+        let answer = String::from_utf8_lossy(&answer);
+        let (head, body) = answer.split_once("\r\n\r\n").context("its answer is not HTTP")?;
+        Ok((status(head)?, read_body(body)))
+    }
+
+    /// The stream of its events, from now on. Ends when the server closes it.
+    pub fn events(&self) -> Result<Events> {
+        let request = self.head(Method::Get, "/api/event", None);
+        let stream = self.connect(&request, None)?;
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            ensure!(reader.read_line(&mut line)? > 0, "it closed the stream at once");
+            if line.trim_end().is_empty() {
+                break;
+            }
+            head.push_str(&line);
+        }
+        let status = status(&head)?;
+        ensure!(status == 200, "it answered {status} for its events");
+        Ok(Events { reader })
+    }
+}
+
+fn status(head: &str) -> Result<u16> {
+    let first = head.lines().next().unwrap_or_default();
+    let status = first.split_whitespace().nth(1).and_then(|code| code.parse().ok());
+    match status {
+        Some(status) if first.starts_with("HTTP/1.") => Ok(status),
+        _ => bail!("its answer is not HTTP: {first}"),
+    }
+}
+
+fn read_body(body: &str) -> Value {
+    match body.trim() {
+        "" => Value::Null,
+        body => serde_json::from_str(body).unwrap_or_else(|_| Value::String(body.to_owned())),
+    }
+}
+
+/// Server-sent events: `data:` lines, as many as one event takes, ended by an empty line;
+/// lines that start with `:` are only there to keep the connection open.
+pub struct Events {
+    reader: BufReader<TcpStream>,
+}
+
+impl Iterator for Events {
+    type Item = Value;
+
+    fn next(&mut self) -> Option<Value> {
+        read_event(&mut self.reader)
+    }
+}
+
+fn read_event(reader: &mut impl BufRead) -> Option<Value> {
+    let mut data = String::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            if let Ok(event) = serde_json::from_str::<Value>(&data) {
+                return Some(event);
+            }
+            data.clear();
+        } else if let Some(more) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(more.strip_prefix(' ').unwrap_or(more));
+        }
+    }
+}
+
+/// The chat models it can use, as `provider/model`: opencode is started on its own for a moment
+/// and asked. Spends no tokens.
+pub fn models() -> Result<Vec<String>> {
+    let password = format!("{}{}", heron_core::random_hex(12)?, heron_core::random_hex(12)?);
+    let mut command = Command::new("opencode");
+    command
+        .args(["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"])
+        .env("OPENCODE_SERVER_PASSWORD", &password)
+        .current_dir(std::env::temp_dir())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = command.spawn().context("could not run opencode")?;
+    let listed = (|| {
+        let output = child.stdout.take().context("opencode has no output")?;
+        let (said, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = BufReader::new(output).read_line(&mut line);
+            let _ = said.send(line);
+        });
+        let line = heard.recv_timeout(LISTING).context("opencode did not start in time")?;
+        let url: Value = serde_json::from_str(&line).context("opencode did not say where it listens")?;
+        let address = url["url"]
+            .as_str()
+            .and_then(|url| url.strip_prefix("http://"))
+            .and_then(|address| address.trim_end_matches('/').parse().ok())
+            .context("opencode did not say where it listens")?;
+        let (status, body) = Server::new(address, &password).call(Method::Get, "/api/model", None)?;
+        ensure!(status == 200, "opencode refused: {}", refusal(status, &body));
+        Ok(chat_models(&body))
+    })();
+    // Closing its input ends it.
+    drop(child.stdin.take());
+    let _ = child.kill();
+    let _ = child.wait();
+    listed
+}
+
+/// The chat models in what `GET /api/model` answered.
+fn chat_models(listed: &Value) -> Vec<String> {
+    let models = listed["data"].as_array().into_iter().flatten();
+    let mut models: Vec<String> = models
+        .filter(|model| model["type"] == "chat")
+        .filter_map(|model| Some(format!("{}/{}", model["providerID"].as_str()?, model["id"].as_str()?)))
+        .collect();
+    models.sort();
+    models.dedup();
+    models
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::TcpListener, thread};
+
+    use super::*;
+    use crate::worker::{
+        answer_frame,
+        tests::{reply, report},
+    };
+
+    fn opencode() -> Opencode {
+        Opencode::new("/tmp/w", Some("opencode/flint-40b-free"), None)
+    }
+
+    /// An event as its server sends it.
+    fn event(kind: &str, data: Value) -> Value {
+        json!({"id": "evt_1", "created": 1, "type": kind, "location": {"directory": "/tmp/w"}, "data": data})
+    }
+
+    fn call(out: &Out) -> (Method, &str, Option<&Value>) {
+        match out {
+            Out::Call { method, path, body, .. } => (*method, path.as_str(), body.as_ref()),
+            other => panic!("not a call: {other:?}"),
+        }
+    }
+
+    /// A turn with a question and a request for permission, in the events of opencode 2.3.2's
+    /// OpenAPI document.
+    #[test]
+    fn a_turn_with_a_form_and_a_permission_is_followed_from_start_to_end() {
+        let (mut opencode, mut report) = (opencode(), report());
+        let opened = opencode.open("say hi", &mut report, 100);
+        let (method, path, body) = call(&opened[0]);
+        assert_eq!((method, path), (Method::Post, "/api/session"));
+        assert_eq!(
+            body,
+            Some(&json!({"location": {"directory": "/tmp/w"},
+                "model": {"providerID": "opencode", "id": "flint-40b-free"},
+                "permissions": [{"action": "shell", "resource": "*", "effect": "ask"},
+                    {"action": "edit", "resource": "*", "effect": "ask"}]}))
+        );
+        let made = answer_frame(
+            "session",
+            200,
+            json!({"data": {"id": "ses_1", "title": "x", "location": {"directory": "/tmp/w"}}}),
+        );
+        let prompted = opencode.hear(&made, &mut report, 101);
+        assert_eq!(
+            call(&prompted[0]),
+            (
+                Method::Post,
+                "/api/session/ses_1/prompt",
+                Some(&json!({"text": "say hi"}))
+            )
+        );
+        let events = [
+            event("server.connected", json!({})),
+            event("session.execution.started", json!({"sessionID": "ses_1"})),
+            // Another session's, of the same server.
+            event("session.execution.succeeded", json!({"sessionID": "ses_2"})),
+            event(
+                "permission.asked",
+                json!({"id": "per_1", "sessionID": "ses_1", "action": "shell", "resources": ["rm -rf build"],
+                "save": ["rm *"], "source": {"type": "tool"}}),
+            ),
+            event(
+                "form.created",
+                json!({"form": {"id": "frm_1", "sessionID": "ses_1", "title": "Red or blue?",
+                "metadata": {"kind": "question"}, "fields": [{"key": "colour", "type": "string", "title": "Colour",
+                "custom": true, "options": [{"value": "red", "label": "Red"}, {"value": "blue", "label": "Blue"}]}]}}),
+            ),
+            event(
+                "session.text.ended",
+                json!({"sessionID": "ses_1", "assistantMessageID": "m1", "text": " Hi! "}),
+            ),
+        ];
+        for (at, frame) in events.iter().enumerate() {
+            assert!(opencode.hear(frame, &mut report, 102 + at as u64).is_empty());
+        }
+        assert_eq!((report.phase, report.since), (Phase::Working, 103));
+        assert_eq!(report.said.as_deref(), Some("Hi!"));
+        assert_eq!(report.asks.len(), 2);
+        assert_eq!(
+            report.asks[0].prompt,
+            Prompt::Pick {
+                title: "It wants to run a command: rm -rf build".to_owned(),
+                options: vec!["Yes, this once".to_owned(), "No".to_owned()],
+            }
+        );
+
+        let mut answered = |id: &str, with: Value| {
+            let order = Order::Answer {
+                id: id.to_owned(),
+                reply: reply(with),
+            };
+            let outs = opencode.order(&order, &mut report, 110).unwrap();
+            let (method, path, body) = call(&outs[0]);
+            (method, path.to_owned(), body.cloned())
+        };
+        assert_eq!(
+            answered("per_1", json!({"value": "Yes, this once"})),
+            (
+                Method::Post,
+                "/api/session/ses_1/permission/per_1/reply".to_owned(),
+                Some(json!({"decision": "once"}))
+            )
+        );
+        assert_eq!(
+            answered("frm_1", json!({"data": {"colour": "green"}})),
+            (
+                Method::Post,
+                "/api/session/ses_1/form/frm_1/reply".to_owned(),
+                Some(json!({"answer": {"colour": "green"}}))
+            )
+        );
+        assert_eq!(
+            answered("frm_1", json!({"cancelled": true})),
+            (
+                Method::Delete,
+                "/api/session/ses_1/form/frm_1?message=The%20user%20chose%20not%20to%20answer.".to_owned(),
+                None
+            )
+        );
+        // Its "always" would stop it asking in the whole project for good, in the user's own
+        // opencode too: it is not one of the answers.
+        let always = Order::Answer {
+            id: "per_1".to_owned(),
+            reply: reply(json!({"value": "Yes, always"})),
+        };
+        assert!(opencode.order(&always, &mut report, 110).is_err());
+
+        for frame in [
+            event(
+                "permission.replied",
+                json!({"sessionID": "ses_1", "requestID": "per_1", "reply": "once"}),
+            ),
+            event("form.cancelled", json!({"id": "frm_1", "sessionID": "ses_1"})),
+            event(
+                "session.execution.failed",
+                json!({"sessionID": "ses_1", "error": {"type": "api", "message": "rate limited"}}),
+            ),
+        ] {
+            opencode.hear(&frame, &mut report, 120);
+        }
+        assert!(report.asks.is_empty());
+        assert_eq!((report.phase, report.since), (Phase::Waiting, 120));
+        assert_eq!(report.said.as_deref(), Some("It stopped on an error: rate limited"));
+    }
+
+    /// A helper (opencode's `task` tool hands work to a subagent, in a session made from the
+    /// agent's, with the agent's rules) asks before its commands, and a helper of the helper asks
+    /// a question: both are the user's, named by the helper, and answered on its own session.
+    /// What the helpers do and say is not the agent's.
+    #[test]
+    fn its_helpers_ask_too_and_are_answered_on_their_own_sessions() {
+        let (mut opencode, mut report) = (opencode(), report());
+        opencode.session = Some("ses_1".to_owned());
+        let events = [
+            event("session.execution.started", json!({"sessionID": "ses_1"})),
+            event(
+                "session.created",
+                json!({"sessionID": "ses_2", "parentID": "ses_1", "projectID": "prj", "slug": "s",
+                "title": "Find the parser", "agent": "explore", "version": "2.3.2"}),
+            ),
+            // Its helper's helper, in the shape of opencode's older events; and another agent's.
+            event(
+                "session.updated",
+                json!({"sessionID": "ses_3", "info": {"id": "ses_3", "parentID": "ses_2", "title": ""}}),
+            ),
+            event(
+                "session.created",
+                json!({"sessionID": "ses_9", "parentID": "ses_8", "title": "Not ours"}),
+            ),
+            event(
+                "permission.asked",
+                json!({"id": "per_2", "sessionID": "ses_2", "action": "shell", "resources": ["ls -a"],
+                "save": ["ls *"], "source": {"type": "tool"}}),
+            ),
+            event(
+                "form.created",
+                json!({"form": {"id": "frm_3", "sessionID": "ses_3", "title": "Red or blue?",
+                "fields": [{"key": "colour", "type": "string", "title": "Colour", "custom": true,
+                "options": [{"value": "red", "label": "Red"}, {"value": "blue", "label": "Blue"}]}]}}),
+            ),
+            event(
+                "permission.asked",
+                json!({"id": "per_9", "sessionID": "ses_9", "action": "shell", "resources": ["rm x"]}),
+            ),
+            event(
+                "session.text.ended",
+                json!({"sessionID": "ses_2", "assistantMessageID": "m2", "text": "Found it."}),
+            ),
+            event("session.execution.succeeded", json!({"sessionID": "ses_2"})),
+        ];
+        for (at, frame) in events.iter().enumerate() {
+            assert!(opencode.hear(frame, &mut report, 200 + at as u64).is_empty());
+        }
+        assert_eq!(
+            (report.phase, report.since, report.said.as_deref()),
+            (Phase::Working, 200, None)
+        );
+        assert_eq!(report.asks.len(), 2, "{:?}", report.asks);
+        assert_eq!(
+            report.asks[0].prompt,
+            Prompt::Pick {
+                title: "Its helper \"Find the parser\" wants to run a command: ls -a".to_owned(),
+                options: vec!["Yes, this once".to_owned(), "No".to_owned()],
+            }
+        );
+        // Its helper's helper has no name: the question says only that a helper asks.
+        assert!(
+            matches!(&report.asks[1].prompt, Prompt::Form { html }
+                if html.contains("<legend>Its helper asks: Red or blue?</legend>")),
+            "{:?}",
+            report.asks[1].prompt
+        );
+
+        let mut answered = |id: &str, with: Value| {
+            let order = Order::Answer {
+                id: id.to_owned(),
+                reply: reply(with),
+            };
+            let outs = opencode.order(&order, &mut report, 210).unwrap();
+            let (method, path, body) = call(&outs[0]);
+            (method, path.to_owned(), body.cloned())
+        };
+        assert_eq!(
+            answered("per_2", json!({"cancelled": true})),
+            (
+                Method::Post,
+                "/api/session/ses_2/permission/per_2/reply".to_owned(),
+                Some(json!({"decision": "reject"}))
+            )
+        );
+        assert_eq!(
+            answered("frm_3", json!({"data": {"colour": "blue"}})),
+            (
+                Method::Post,
+                "/api/session/ses_3/form/frm_3/reply".to_owned(),
+                Some(json!({"answer": {"colour": "blue"}}))
+            )
+        );
+        opencode.hear(
+            &event(
+                "permission.replied",
+                json!({"sessionID": "ses_2", "requestID": "per_2", "reply": "reject"}),
+            ),
+            &mut report,
+            220,
+        );
+        assert_eq!(report.asks.len(), 1);
+        assert_eq!(report.asks[0].id.as_deref(), Some("frm_3"));
+    }
+
+    #[test]
+    fn it_is_told_into_its_work_and_stopped() {
+        let (mut opencode, mut report) = (opencode(), report());
+        assert!(opencode.order(&Order::Stop, &mut report, 0).is_err());
+        opencode.session = Some("ses_1".to_owned());
+        let say = Order::Say {
+            text: "and tests".to_owned(),
+        };
+        let idle = opencode.order(&say, &mut report, 1).unwrap();
+        assert_eq!(call(&idle[0]).2, Some(&json!({"text": "and tests"})));
+        opencode.hear(
+            &event("session.execution.started", json!({"sessionID": "ses_1"})),
+            &mut report,
+            2,
+        );
+        let busy = opencode.order(&say, &mut report, 3).unwrap();
+        assert_eq!(
+            call(&busy[0]).2,
+            Some(&json!({"text": "and tests", "delivery": "steer"}))
+        );
+        let stopped = opencode.order(&Order::Stop, &mut report, 4).unwrap();
+        assert_eq!(call(&stopped[0]), (Method::Post, "/api/session/ses_1/interrupt", None));
+    }
+
+    #[test]
+    fn a_session_it_will_not_make_ends_it() {
+        let (mut opencode, mut report) = (opencode(), report());
+        opencode.open("say hi", &mut report, 0);
+        let refused = answer_frame(
+            "session",
+            400,
+            json!({"_tag": "InvalidRequestError", "message": "unknown model"}),
+        );
+        assert_eq!(
+            opencode.hear(&refused, &mut report, 1),
+            [Out::Quit("opencode refused to start: unknown model".to_owned())]
+        );
+    }
+
+    /// Recorded from `opencode serve --stdio` 2.3.2 on 2026-11-23, answering an HTTP/1.0 call.
+    #[test]
+    fn a_call_and_the_stream_of_events_are_read_as_its_server_sends_them() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for answer in [
+                "HTTP/1.1 204 No Content\r\nvary: Origin\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\ncache-control: no-cache, no-transform\r\ncontent-type: text/event-stream\r\n\
+                 Connection: close\r\n\r\ndata: {\"id\":\"evt_1\",\"type\":\"server.connected\",\"data\":{}}\n\n\
+                 : heartbeat\n\ndata: {\"id\":\"evt_2\",\"type\":\"session.execution.started\",\n\
+                 data: \"data\":{\"sessionID\":\"ses_1\"}}\n\n",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let read = stream.read(&mut request).unwrap();
+                requests.push(String::from_utf8_lossy(&request[..read]).into_owned());
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+            requests
+        });
+        let opencode = Server::new(address, "sekret123");
+        let (status, body) = opencode
+            .call(
+                Method::Post,
+                "/api/session/ses_1/permission/per_1/reply",
+                Some(&json!({"decision": "once"})),
+            )
+            .unwrap();
+        assert_eq!((status, body), (204, Value::Null));
+        let events: Vec<Value> = opencode.events().unwrap().collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["data"]["sessionID"], "ses_1");
+        let requests = server.join().unwrap();
+        // "opencode:sekret123", as Basic authorization takes it.
+        assert!(
+            requests[0].contains("Authorization: Basic b3BlbmNvZGU6c2VrcmV0MTIz\r\n"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].ends_with("\r\n\r\n{\"decision\":\"once\"}"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with("GET /api/event HTTP/1.0\r\n"),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[test]
+    fn only_chat_models_are_listed() {
+        let listed = json!({"location": {"directory": "/tmp"}, "data": [
+            {"id": "flint-40b-free", "modelID": "flint-40b-free", "providerID": "opencode", "type": "chat"},
+            {"id": "gemini-3.5-flash", "providerID": "google", "type": "chat"},
+            {"id": "embed", "providerID": "google", "type": "embedding"}]});
+        assert_eq!(
+            chat_models(&listed),
+            ["google/gemini-3.5-flash", "opencode/flint-40b-free"]
+        );
+    }
+}

@@ -99,13 +99,23 @@ pub enum Item {
         at: SystemTime,
         env_id: String,
     },
+    /// Heron's site filter let the sandbox reach a site, or blocked it: the first time each.
+    Site {
+        at: SystemTime,
+        env_id: String,
+        host: String,
+        port: u16,
+        allowed: bool,
+        /// Why it was blocked, as the filter says it: `not-listed`, `refused-by-user`.
+        why: Option<String>,
+    },
 }
 
 impl Item {
     pub fn env_id(&self) -> Option<&str> {
         match self {
             Item::Action(action) => action.env_id.as_deref(),
-            Item::Reaped { env_id, .. } => Some(env_id),
+            Item::Reaped { env_id, .. } | Item::Site { env_id, .. } => Some(env_id),
         }
     }
 }
@@ -162,6 +172,22 @@ impl History {
                     }
                 }
                 Event::Reaped { env_id, .. } => self.items.push(Item::Reaped { at: time, env_id }),
+                Event::Site {
+                    env_id,
+                    host,
+                    port,
+                    verdict,
+                    why,
+                } => self.items.push(Item::Site {
+                    at: time,
+                    env_id,
+                    host,
+                    port,
+                    allowed: verdict == "allowed",
+                    why,
+                }),
+                // What was asked and answered shows where it is asked, not in the story.
+                Event::Asked { .. } | Event::Answered { .. } => {}
             }
         }
         let extra = self.items.len().saturating_sub(KEPT);
@@ -296,7 +322,7 @@ mod tests {
             .of("debian-13-abc123")
             .map(|item| match item {
                 Item::Action(action) => action.what.as_str(),
-                Item::Reaped { .. } => "reaped",
+                Item::Reaped { .. } | Item::Site { .. } => "reaped",
             })
             .collect();
         assert_eq!(seen, ["$ make -j8 …", "new sandbox from debian-13 with internet"]);
@@ -375,7 +401,7 @@ mod tests {
             .of("e")
             .map(|item| match item {
                 Item::Action(action) => action.what.as_str(),
-                Item::Reaped { .. } => "",
+                Item::Reaped { .. } | Item::Site { .. } => "",
             })
             .collect();
         assert_eq!(
@@ -448,7 +474,7 @@ mod tests {
                     Verdict::ExitCode(code) => (action.what.as_str(), Some(code)),
                     _ => (action.what.as_str(), None),
                 },
-                Item::Reaped { .. } => ("reaped", None),
+                Item::Reaped { .. } | Item::Site { .. } => ("reaped", None),
             })
             .collect();
         assert_eq!(

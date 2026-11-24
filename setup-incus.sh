@@ -4,6 +4,7 @@
 set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo "Run with sudo."; exit 1; }
 USER_NAME=${SUDO_USER:?Run via sudo from your normal account}
+HERE=$(cd "$(dirname "$0")" && pwd)
 step() { printf '\n==> %s\n' "$*"; }
 
 step "0. Running kernel must have its modules on disk"
@@ -105,6 +106,61 @@ incus network set incusbr0 security.acls=no-private \
 # The ACL does not filter traffic between two guests on the same bridge; port isolation does.
 incus profile device set default eth0 security.port_isolation=true
 
+step "8c. Sites-only sandboxes: a second bridge whose only way out is Heron's site filter"
+# Its guests get an address but no route out: no NAT, and the host does not route for them.
+incus network show heronbr1 >/dev/null 2>&1 ||
+  incus network create heronbr1 ipv4.address=10.43.84.1/24 ipv4.nat=false ipv4.routing=false ipv6.address=none
+# Every name answers with the bridge itself; nothing is asked upstream, so no DNS leaks out.
+incus network set heronbr1 raw.dnsmasq="$(printf 'no-resolv\naddress=/#/10.43.84.1\nlocal=/#/\n')"
+# Out of the bridge only to the site filter's two ports on the bridge's own address.
+incus network acl show heron-sites >/dev/null 2>&1 || incus network acl create heron-sites
+incus network acl edit heron-sites <<'EOF'
+egress:
+- action: allow
+  destination: 10.43.84.1/32
+  protocol: tcp
+  destination_port: 8143,8180
+  state: enabled
+EOF
+incus network set heronbr1 security.acls=heron-sites \
+  security.acls.default.egress.action=reject security.acls.default.ingress.action=allow
+# DHCP, and DNS and the site filter on the bridge's own address only. Not "to any port 53":
+# Incus lets a guest's DNS through to every address of this PC, and incusbr0's resolver on
+# 10.43.83.1 answers any name by asking the internet, which would let a sandbox that should
+# reach only named sites send and fetch data in DNS queries.
+ufw allow in on heronbr1 to any port 67 proto udp
+ufw delete allow in on heronbr1 to any port 53 >/dev/null 2>&1 || true
+ufw allow in on heronbr1 to 10.43.84.1 port 53
+ufw allow in on heronbr1 to 10.43.84.1 port 8143,8180 proto tcp
+# The web of those guests (ports 443 and 80 of the bridge, where every name points) goes to the
+# site filter, which runs as the user's own service heron-proxy (./install.sh installs it).
+# The chain `host` keeps them from the rest of this PC whatever UFW and Incus allow: anything
+# else they send to this PC, incusbr0's resolver among it, is dropped.
+install -Dm644 /dev/stdin /etc/heron/redirect.nft <<'EOF'
+table inet heron
+delete table inet heron
+table inet heron {
+	chain web {
+		type nat hook prerouting priority dstnat; policy accept;
+		iifname "heronbr1" ip daddr 10.43.84.1 tcp dport 80 redirect to :8180
+		iifname "heronbr1" ip daddr 10.43.84.1 tcp dport 443 redirect to :8143
+	}
+	chain host {
+		type filter hook input priority filter; policy accept;
+		iifname != "heronbr1" accept
+		ct state established,related accept
+		ip daddr { 10.43.84.1, 255.255.255.255 } udp dport 67 accept
+		ip daddr 10.43.84.1 udp dport 53 accept
+		ip daddr 10.43.84.1 tcp dport { 53, 8143, 8180 } accept
+		drop
+	}
+}
+EOF
+install -Dm644 "$HERE/systemd/heron-redirect.service" /etc/systemd/system/heron-redirect.service
+systemctl daemon-reload
+systemctl enable heron-redirect.service
+systemctl restart heron-redirect.service
+
 wait_exec() { # instance, seconds, command...
   local name=$1 secs=$2; shift 2
   for ((i = 0; i < secs; i++)); do
@@ -126,5 +182,54 @@ incus delete -f smoke-vm 2>/dev/null || true
 incus launch images:debian/13 smoke-vm --vm -c limits.memory=1GiB -c limits.cpu=2
 wait_exec smoke-vm 120 bash -c "uname -r && $net_check"
 incus delete -f smoke-vm
+
+step "11. Smoke test: a sites-only container"
+incus delete -f smoke-sites 2>/dev/null || true
+incus launch images:debian/13 smoke-sites --network heronbr1
+# Every name is the bridge, and nothing else can be reached: not the internet, and not
+# incusbr0's resolver, which would answer any name from the internet.
+wait_exec smoke-sites 60 bash -c 'getent hosts example.org | grep -q "^10\.43\.84\.1 " && echo DNS-OK'
+other_resolver=$(incus network get incusbr0 ipv4.address | cut -d/ -f1)
+for way_out in 1.1.1.1/443 "$other_resolver/53"; do
+  if incus exec smoke-sites -- timeout 5 bash -c "exec 3<>/dev/tcp/$way_out" 2>/dev/null; then
+    echo "FAILED: smoke-sites reached $way_out directly"; incus delete -f smoke-sites; exit 1
+  fi
+done
+echo "BLOCKED-OK: no way out but the site filter"
+incus delete -f smoke-sites
+
+step "12. Smoke test: the web through the site filter"
+# The filter lets through only sandboxes Heron made, so this one is made as Heron makes them: in
+# its project, which wants every instance to name its limits, and given one site.
+if ! ss -ltnH 'sport = :8180' | grep -q 10.43.84.1; then
+  echo "NOT CHECKED: Heron's site filter does not run yet. Run ./install.sh as $USER_NAME, then run this script again."
+elif ! incus project show ai-sandbox >/dev/null 2>&1; then
+  echo "NOT CHECKED: Heron has not made its Incus project yet. Start one sandbox through Heron, then run this script again."
+else
+  incus delete -f --project ai-sandbox smoke-web 2>/dev/null || true
+  if ! incus launch images:debian/13 smoke-web --project ai-sandbox --network heronbr1 \
+    -c limits.cpu=1 -c limits.memory=512MiB -d root,size=4GiB \
+    -c user.heron.network=sites -c user.heron.sites=deb.debian.org; then
+    echo "FAILED: could not start smoke-web in Heron's project (its budget may be full: delete a sandbox, then run this again)"
+    exit 1
+  fi
+  # The site's own answer, not the filter's refusal: that one says X-Heron-Blocked.
+  web='exec 3<>/dev/tcp/deb.debian.org/80 && printf "HEAD / HTTP/1.1\r\nHost: deb.debian.org\r\nConnection: close\r\n\r\n" >&3 && cat <&3'
+  reached() { [[ $answer == "HTTP/1."[01]" "* && $answer != *X-Heron-Blocked* ]]; }
+  answer=
+  for ((i = 0; i < 30; i++)); do
+    answer=$(incus exec --project ai-sandbox smoke-web -- timeout 10 bash -c "$web" 2>/dev/null) || true
+    reached && break
+    sleep 1
+  done
+  incus delete -f --project ai-sandbox smoke-web
+  if ! reached; then
+    echo "FAILED: smoke-web did not reach deb.debian.org through the site filter. It got:"
+    printf '%s\n' "${answer:-nothing}" | tr -d '\r' | head -5
+    echo "  The filter's log, as $USER_NAME: journalctl --user -u heron-proxy -n 50"
+    exit 1
+  fi
+  echo "WEB-OK: deb.debian.org through the site filter"
+fi
 
 step "Done. Log out and back in (or reboot) so '$USER_NAME' gets the incus-admin group."

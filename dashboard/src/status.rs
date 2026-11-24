@@ -159,7 +159,7 @@ impl Now {
         let mut counted = HashSet::new();
         for report in reports.iter().filter(|report| report.phase != Phase::Ended) {
             agents += 1;
-            counted.extend(report.omp);
+            counted.extend(report.pid);
             if !report.asks.is_empty() {
                 asks += 1;
             } else if report.phase == Phase::Waiting {
@@ -418,7 +418,7 @@ mod tests {
         let worker = Report {
             id: "ab12".to_owned(),
             keeper: 2,
-            omp: Some(40),
+            pid: Some(40),
             folder: "/w".to_owned(),
             task: "t".to_owned(),
             harness: Harness::Omp,

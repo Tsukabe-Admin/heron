@@ -23,11 +23,18 @@ use crate::config::{Budget, Kind, Template};
 
 pub const PROJECT: &str = "ai-sandbox";
 const INTERNET_PROFILE: &str = "internet";
+const SITES_PROFILE: &str = "sites";
 const AGENT_DISC_PROFILE: &str = "agent-disc";
+/// The bridge of "sites" sandboxes, whose only way out is Heron's site filter. `setup-incus.sh`
+/// makes it, with sudo; until then a "sites" sandbox cannot be made.
+pub const SITES_BRIDGE: &str = "heronbr1";
 
 const KEY_TEMPLATE: &str = "user.heron.template";
 const KEY_EXPIRES_AT: &str = "user.heron.expires_at";
 const KEY_NETWORK: &str = "user.heron.network";
+/// What a "sites" sandbox was given, as given: `python,github,example.org`. Lists are looked up
+/// when a connection is decided, so that a list changed in the rules applies to it at once.
+const KEY_SITES: &str = "user.heron.sites";
 const KEY_TASK: &str = "user.heron.task";
 const KEY_STARTED_BY: &str = "user.heron.started_by";
 const KEY_TERN_PANE: &str = "user.heron.tern_pane";
@@ -37,8 +44,9 @@ const KEY_REST: &str = "user.heron.rest";
 pub const IDLE_STOP: &str = "idle_stop";
 
 /// Profiles are rewritten from these on every spawn, so this file is their single source.
-/// A sandbox gets `default` only (no network card at all) unless internet was requested,
-/// and `agent-disc` when its template says the guest takes the Incus agent from a disc.
+/// A sandbox gets `default` only (no network card at all) unless it asked for a network:
+/// `internet` for the whole internet, `sites` for named sites through Heron's site filter.
+/// It gets `agent-disc` when its template says the guest takes the Incus agent from a disc.
 const DEFAULT_PROFILE_YAML: &str = "\
 description: Managed by Heron. Root disk only, no network.
 devices:
@@ -56,6 +64,16 @@ devices:
     type: nic
     security.port_isolation: \"true\"
 ";
+const SITES_PROFILE_YAML: &str = "\
+description: Managed by Heron. Only the sites it was given, through Heron's site filter.
+devices:
+  eth0:
+    name: eth0
+    network: heronbr1
+    type: nic
+    security.port_isolation: \"true\"
+    security.ipv4_filtering: \"true\"
+";
 const AGENT_DISC_PROFILE_YAML: &str = "\
 description: Managed by Heron. The disc a Windows guest loads the Incus agent from at every start.
 devices:
@@ -68,6 +86,36 @@ const PROFILES: [(&str, &str); 3] = [
     (INTERNET_PROFILE, INTERNET_PROFILE_YAML),
     (AGENT_DISC_PROFILE, AGENT_DISC_PROFILE_YAML),
 ];
+
+/// The profiles to write: the `sites` one only when its bridge exists, since a profile that
+/// names a missing network would make Incus refuse every spawn.
+fn profiles(sites_bridge: bool) -> Vec<(&'static str, &'static str)> {
+    let sites = sites_bridge.then_some((SITES_PROFILE, SITES_PROFILE_YAML));
+    PROFILES.into_iter().chain(sites).collect()
+}
+
+/// What network a sandbox has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Network {
+    /// No network card at all.
+    #[default]
+    None,
+    /// The web, to the sites it was given only, through Heron's site filter.
+    Sites,
+    /// The whole internet, but not the local network or other sandboxes.
+    Internet,
+}
+
+impl Network {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Sites => "sites",
+            Self::Internet => "internet",
+        }
+    }
+}
 
 const SHORT: Duration = Duration::from_secs(60);
 /// The first launch of a template downloads its image.
@@ -294,8 +342,28 @@ pub async fn project_exists() -> Result<bool> {
     Ok(names("project").await?.iter().any(|name| name == PROJECT))
 }
 
-/// Create the project and its two profiles if missing, and reset the project's limits and the
-/// profiles to what this program defines.
+/// Whether the bridge of "sites" sandboxes exists: `setup-incus.sh` makes it, with sudo.
+pub async fn sites_bridge_exists() -> Result<bool> {
+    Ok(names("network").await?.iter().any(|name| name == SITES_BRIDGE))
+}
+
+/// The address of the bridge of "sites" sandboxes, `10.43.84.1`; `None` while it does not exist.
+pub async fn sites_bridge_address() -> Result<Option<std::net::IpAddr>> {
+    if !sites_bridge_exists().await? {
+        return Ok(None);
+    }
+    let get = ["network", "get", SITES_BRIDGE, "ipv4.address"];
+    let cidr = admin(&get, None, SHORT, "could not read the bridge's address").await?;
+    let address = cidr.trim().split('/').next().unwrap_or("");
+    let address = address
+        .parse()
+        .with_context(|| format!("the bridge {SITES_BRIDGE} has no IPv4 address ({:?})", cidr.trim()))?;
+    Ok(Some(address))
+}
+
+/// Create the project and its profiles if missing, and reset the project's limits and the
+/// profiles to what this program defines. The `sites` profile is written only once its bridge
+/// exists.
 pub async fn ensure_project(budget: &Budget) -> Result<()> {
     if !project_exists().await? {
         // Shares the image cache of the default project, but keeps its own profiles.
@@ -321,7 +389,7 @@ pub async fn ensure_project(budget: &Budget) -> Result<()> {
     args.extend(limits.iter().map(String::as_str));
     admin(&args, None, SHORT, "could not apply the budget to the Incus project").await?;
     let existing = names("profile").await?;
-    for (profile, yaml) in PROFILES {
+    for (profile, yaml) in profiles(sites_bridge_exists().await?) {
         if !existing.iter().any(|name| name == profile) {
             admin(
                 &["profile", "create", profile],
@@ -466,10 +534,19 @@ impl Instance {
         self.config.get(KEY_EXPIRES_AT)?.parse().ok()
     }
 
-    pub fn internet(&self) -> bool {
-        self.config
-            .get(KEY_NETWORK)
-            .is_some_and(|network| network == "internet")
+    /// What network it was given when it was made.
+    pub fn network(&self) -> Network {
+        match self.config.get(KEY_NETWORK).map(String::as_str) {
+            Some("internet") => Network::Internet,
+            Some("sites") => Network::Sites,
+            _ => Network::None,
+        }
+    }
+
+    /// What a "sites" sandbox was given, as given: list names and sites.
+    pub fn sites(&self) -> Vec<&str> {
+        let given = self.config.get(KEY_SITES).map_or("", String::as_str);
+        given.split(',').filter(|entry| !entry.is_empty()).collect()
     }
 
     pub fn task(&self) -> Option<&str> {
@@ -880,6 +957,15 @@ impl Origin {
             tern_pane: tern_pane.filter(|pane| !pane.is_empty() && pane.bytes().all(|byte| byte.is_ascii_digit())),
         }
     }
+
+    /// The programs above, nearest first: `40001:omp,39990:bash`.
+    pub fn ancestors(&self) -> &str {
+        &self.ancestors
+    }
+
+    pub fn tern_pane(&self) -> Option<&str> {
+        self.tern_pane.as_deref()
+    }
 }
 
 /// A process's name and its parent, from `/proc/<pid>/stat`: "pid (name) state parent …".
@@ -934,15 +1020,33 @@ pub fn new_env_id(template_name: &str) -> Result<String> {
     Ok(format!("{template_name}-{}", crate::random_hex(6)?))
 }
 
-pub async fn launch(
-    id: &str,
-    template_name: &str,
-    template: &Template,
-    internet: bool,
-    expires_at: u64,
-    task: Option<&str>,
-    origin: &Origin,
-) -> Result<()> {
+/// What a new sandbox is made from and given.
+pub struct Making<'a> {
+    pub template_name: &'a str,
+    pub template: &'a Template,
+    pub network: Network,
+    /// For a "sites" sandbox: the list names and sites it may reach.
+    pub sites: &'a [String],
+    /// When the timer deletes it, in seconds since 1970.
+    pub expires_at: u64,
+    pub task: Option<&'a str>,
+    pub origin: &'a Origin,
+}
+
+pub async fn launch(id: &str, making: &Making<'_>) -> Result<()> {
+    admin(
+        &launch_args(id, making, now()),
+        None,
+        LAUNCH,
+        "could not start the sandbox",
+    )
+    .await?;
+    Ok(())
+}
+
+/// The arguments of `incus launch` that make the sandbox `id`, used from `now` on.
+fn launch_args(id: &str, making: &Making<'_>, now: u64) -> Vec<String> {
+    let template = making.template;
     let mut args: Vec<String> = ["launch", &template.image, id, "--quiet", "--profile", "default"]
         .map(String::from)
         .to_vec();
@@ -952,24 +1056,29 @@ pub async fn launch(
     if template.agent_disc {
         args.extend(["--profile".into(), AGENT_DISC_PROFILE.into()]);
     }
-    if internet {
-        args.extend(["--profile".into(), INTERNET_PROFILE.into()]);
+    match making.network {
+        Network::None => {}
+        Network::Sites => args.extend(["--profile".into(), SITES_PROFILE.into()]),
+        Network::Internet => args.extend(["--profile".into(), INTERNET_PROFILE.into()]),
     }
     let config = [
         ("limits.cpu", template.cpus.to_string()),
         ("limits.memory", format!("{}MiB", template.memory_mib)),
-        (KEY_TEMPLATE, template_name.to_owned()),
-        (KEY_EXPIRES_AT, expires_at.to_string()),
-        (KEY_NETWORK, if internet { "internet" } else { "none" }.to_owned()),
-        (KEY_USED_AT, now().to_string()),
+        (KEY_TEMPLATE, making.template_name.to_owned()),
+        (KEY_EXPIRES_AT, making.expires_at.to_string()),
+        (KEY_NETWORK, making.network.word().to_owned()),
+        (KEY_USED_AT, now.to_string()),
     ];
+    let sites = making.sites.join(",");
+    let origin = making.origin;
     let optional = [
         (
             KEY_STARTED_BY,
             Some(origin.ancestors.as_str()).filter(|list| !list.is_empty()),
         ),
         (KEY_TERN_PANE, origin.tern_pane.as_deref()),
-        (KEY_TASK, task),
+        (KEY_TASK, making.task),
+        (KEY_SITES, (making.network == Network::Sites).then_some(sites.as_str())),
     ];
     let config = config.iter().map(|(key, value)| (*key, value.as_str()));
     for (key, value) in config.chain(optional.into_iter().filter_map(|(key, value)| Some((key, value?)))) {
@@ -979,21 +1088,20 @@ pub async fn launch(
     if let Some(bus) = &template.root_bus {
         args.extend(["--device".into(), format!("root,io.bus={bus}")]);
     }
-    admin(&args, None, LAUNCH, "could not start the sandbox").await?;
-    Ok(())
+    args
 }
 
-/// Wait until the template's `ready` command succeeds and, if internet was requested, an IPv4
+/// Wait until the template's `ready` command succeeds and, if it was given a network, an IPv4
 /// address is assigned. The shell answering is not enough: a VM's agent is up seconds before
 /// start-up jobs such as growing the root disk have finished.
-pub async fn wait_ready(id: &str, template: &Template, internet: bool) -> Result<()> {
+pub async fn wait_ready(id: &str, template: &Template, network: Network) -> Result<()> {
     let give_up = Instant::now() + Duration::from_secs(template.boot_timeout_secs);
     let probe = template.command_line(template.ready.clone(), 10);
     loop {
         let started = exec(id, &probe, None, Duration::from_secs(15))
             .await
             .is_ok_and(|out| out.code == Some(0));
-        if started && (!internet || instance(id).await?.address().is_some()) {
+        if started && (network == Network::None || instance(id).await?.address().is_some()) {
             return Ok(());
         }
         ensure!(
@@ -1112,8 +1220,8 @@ pub async fn snapshot_save(sandbox: &Instance, template: &Template, name: &str) 
 }
 
 /// Restores a snapshot. A snapshot holds the sandbox's settings as they were, its time limit
-/// among them; the limit it has now is put back afterwards, so that going back in time does not
-/// give it more or less of it.
+/// and the sites it may reach among them; what it has now is put back afterwards: going back
+/// in time gives it no more or less time, and takes back no site the user allowed it since.
 pub async fn snapshot_restore(id: &str, name: &str) -> Result<()> {
     check_env_id(id)?;
     check_snapshot_name(name)?;
@@ -1123,7 +1231,7 @@ pub async fn snapshot_restore(id: &str, name: &str) -> Result<()> {
 }
 
 /// Restores the snapshot `name` of the sandbox `id` with `run` (see `change_with`), then puts
-/// back the time limit it has in `before`, the sandbox as it was before.
+/// back the time limit and the sites it has in `before`, the sandbox as it was before.
 async fn restore_with(
     id: &str,
     name: &str,
@@ -1132,13 +1240,30 @@ async fn restore_with(
 ) -> Result<()> {
     let restore = scoped(["snapshot", "restore", id, name].map(String::from));
     run(&restore, "could not restore the snapshot").await?;
-    let keep = Change {
-        expires_at: before.expires_at(),
-        ..Change::default()
-    };
-    change_with(id, &keep, None, run)
+    let keep: Vec<(&str, String)> = [
+        before.expires_at().map(|at| (KEY_EXPIRES_AT, at.to_string())),
+        before.config.get(KEY_SITES).map(|sites| (KEY_SITES, sites.clone())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if keep.is_empty() {
+        return Ok(());
+    }
+    run(&set_line(id, &keep), "Incus did not make the change")
         .await
-        .context("restored, but could not put its time limit back")
+        .context("restored, but could not put its time limit and its sites back")
+}
+
+/// Gives the "sites" sandbox `id` the sites `sites`, list names and sites, in place of those it
+/// had: the site filter reads them at its next look.
+pub async fn set_sites(id: &str, sites: &[String]) -> Result<()> {
+    check_env_id(id)?;
+    admin_line(
+        &set_line(id, &[(KEY_SITES, sites.join(","))]),
+        "could not give it the site",
+    )
+    .await
 }
 
 pub async fn delete(id: &str) -> Result<()> {
@@ -1400,23 +1525,89 @@ mod tests {
     }
 
     #[test]
-    fn a_restored_snapshot_keeps_the_time_limit_the_sandbox_has_now() {
-        let before = sandbox(serde_json::json!({"user.heron.expires_at": "1795400000"}));
-        let restored = |refused: &[&str]| {
+    fn a_restored_snapshot_keeps_the_time_limit_and_the_sites_the_sandbox_has_now() {
+        let restored = |config: serde_json::Value, refused: &[&str]| {
+            let before = sandbox(config);
             let mut ran = Vec::new();
             let run = async |line: &[String], what: &str| fake_incus(&mut ran, refused, line, what).await;
             let outcome = at_once(restore_with("debian-13-ab12cd", "before-upgrade", &before, run));
             (outcome.map_err(|error| format!("{error:#}")), ran)
         };
+        let timed = serde_json::json!({"user.heron.expires_at": "1795400000"});
         let restore = "--project ai-sandbox snapshot restore debian-13-ab12cd before-upgrade";
         let keep = "--project ai-sandbox config set debian-13-ab12cd user.heron.expires_at=1795400000";
-        assert_eq!(restored(&[]), (Ok(()), vec![restore.to_owned(), keep.to_owned()]));
-        let (outcome, ran) = restored(&["user.heron"]);
+        assert_eq!(
+            restored(timed.clone(), &[]),
+            (Ok(()), vec![restore.to_owned(), keep.to_owned()])
+        );
+        let (outcome, ran) = restored(timed, &["user.heron"]);
         assert_eq!(ran, [restore, keep]);
         assert!(
             outcome
                 .unwrap_err()
-                .starts_with("restored, but could not put its time limit back")
+                .starts_with("restored, but could not put its time limit and its sites back")
+        );
+        // A site the user allowed after the snapshot stays allowed.
+        let granted = serde_json::json!({
+            "user.heron.expires_at": "1795400000",
+            "user.heron.network": "sites",
+            "user.heron.sites": "python,example.org"
+        });
+        let keep_both = format!("{keep} user.heron.sites=python,example.org");
+        assert_eq!(restored(granted, &[]), (Ok(()), vec![restore.to_owned(), keep_both]));
+        // One made by hand has neither: nothing is put back.
+        assert_eq!(restored(serde_json::json!({}), &[]), (Ok(()), vec![restore.to_owned()]));
+    }
+
+    /// A profile that names a missing network makes Incus refuse every spawn, so the `sites`
+    /// profile is written only once its bridge exists.
+    #[test]
+    fn the_sites_profile_is_written_only_when_its_bridge_exists() {
+        let names = |bridge| profiles(bridge).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(names(false), ["default", "internet", "agent-disc"]);
+        assert_eq!(names(true), ["default", "internet", "agent-disc", "sites"]);
+        assert!(SITES_PROFILE_YAML.contains(&format!("network: {SITES_BRIDGE}")));
+        assert!(SITES_PROFILE_YAML.contains("security.ipv4_filtering: \"true\""));
+    }
+
+    #[test]
+    fn a_sites_sandbox_is_made_with_its_profile_and_keeps_what_it_was_given() {
+        let config = crate::config::Config::load().unwrap();
+        let origin = Origin {
+            ancestors: "40001:omp".to_owned(),
+            tern_pane: None,
+        };
+        let sites = ["python".to_owned(), "example.org".to_owned()];
+        let args = |network| {
+            let making = Making {
+                template_name: "debian-13",
+                template: config.template("debian-13").unwrap(),
+                network,
+                sites: &sites,
+                expires_at: 1_795_400_000,
+                task: None,
+                origin: &origin,
+            };
+            launch_args("debian-13-ab12cd", &making, 1_795_399_000).join(" ")
+        };
+        let with_sites = args(Network::Sites);
+        assert!(with_sites.contains("--profile default --profile sites --config"));
+        assert!(with_sites.contains("--config user.heron.network=sites"));
+        assert!(with_sites.contains("--config user.heron.sites=python,example.org"));
+        let internet = args(Network::Internet);
+        assert!(internet.contains("--profile internet") && !internet.contains("user.heron.sites"));
+        assert!(!args(Network::None).contains("--profile internet"));
+        let made =
+            sandbox(serde_json::json!({"user.heron.network": "sites", "user.heron.sites": "python,example.org"}));
+        assert_eq!(
+            (made.network(), made.sites()),
+            (Network::Sites, vec!["python", "example.org"])
+        );
+        assert_eq!(sandbox(serde_json::json!({})).network(), Network::None);
+        assert!(
+            sandbox(serde_json::json!({"user.heron.network": "internet"}))
+                .sites()
+                .is_empty()
         );
     }
 

@@ -1113,6 +1113,7 @@ name = "heron"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "heron-core",
  "humantime",
  "iced",
@@ -1140,6 +1141,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]
@@ -1150,6 +1152,7 @@ dependencies = [
  "heron-core",
  "rmcp",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -3334,6 +3337,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

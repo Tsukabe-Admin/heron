@@ -1,8 +1,10 @@
 //! What the MCP server and the dashboard share.
 
+pub mod asks;
 pub mod audit;
 pub mod config;
 pub mod incus;
+pub mod rules;
 
 use std::path::PathBuf;
 
@@ -15,6 +17,15 @@ pub fn state_dir() -> Result<PathBuf> {
         None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".local/state"),
     };
     Ok(state_dir.join("heron"))
+}
+
+/// Where the user's settings for Heron live: `~/.config/heron`, or under `$XDG_CONFIG_HOME`.
+pub fn config_dir() -> Result<PathBuf> {
+    let config_dir = match std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config"),
+    };
+    Ok(config_dir.join("heron"))
 }
 
 /// `len` random hexadecimal digits (at most 12) from the kernel.

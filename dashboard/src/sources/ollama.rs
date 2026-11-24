@@ -36,6 +36,31 @@ pub fn unload(model: &str) -> Result<()> {
     http::ask(WHO, usual(), &unloading(model), UNLOAD_PATIENCE).map(drop)
 }
 
+/// The models the Ollama at its usual address has that can call tools, which an agent needs:
+/// those Codex is offered. Asking loads none of them.
+pub fn tool_models() -> Result<Vec<String>> {
+    let installed = tags(&http::get(WHO, usual(), "/api/tags")?)?;
+    let calls_tools = |model: &str| {
+        let request = http::post("/api/show", &serde_json::json!({ "model": model }));
+        http::ask(WHO, usual(), &request, http::PATIENCE).is_ok_and(|body| uses_tools(&body))
+    };
+    Ok(installed
+        .into_iter()
+        .map(|model| model.name)
+        .filter(|name| calls_tools(name))
+        .collect())
+}
+
+/// Whether `/api/show` says the model can call tools.
+fn uses_tools(body: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Show {
+        #[serde(default)]
+        capabilities: Vec<String>,
+    }
+    serde_json::from_str::<Show>(body).is_ok_and(|show| show.capabilities.iter().any(|can| can == "tools"))
+}
+
 fn usual() -> SocketAddr {
     runtimes::local("127.0.0.1", PORT)
 }
@@ -192,6 +217,15 @@ fn seconds_since_1970(time: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `/api/show` answered for three models of this PC, on 2026-11-23, shortened.
+    #[test]
+    fn only_a_model_that_calls_tools_is_offered_to_an_agent() {
+        assert!(uses_tools(r#"{"capabilities":["completion","tools","thinking"]}"#));
+        assert!(!uses_tools(r#"{"capabilities":["completion"]}"#));
+        assert!(!uses_tools(r#"{"capabilities":["embedding"]}"#));
+        assert!(!uses_tools("not json"));
+    }
 
     #[test]
     fn a_time_with_a_fraction_and_a_zone_becomes_seconds() {

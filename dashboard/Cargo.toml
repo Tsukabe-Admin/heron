@@ -41,6 +41,8 @@ pulldown-cmark = { version = "0.13", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 # The times in the agents' session files are written as RFC 3339.
 humantime.workspace = true
+# opencode's server takes its password as Basic authorization.
+base64.workspace = true
 
 [dev-dependencies]
 iced_test = "=0.14.0"

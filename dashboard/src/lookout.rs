@@ -29,7 +29,7 @@ use crate::{
     samples::{self, Recorder, Store},
     sight::{self, Facts, Load},
     sources::{
-        docker, feed, gpu, ollama, omp,
+        asks, docker, feed, gpu, ollama, omp,
         procs::{self, Scanner},
         tern, workers,
     },
@@ -71,9 +71,11 @@ enum Src {
     Ollama,
     Cards,
     Workers,
+    /// Heron's own questions, in a folder whose changes tell when to look again.
+    Asks,
 }
 
-const ALL: [Src; 7] = [
+const ALL: [Src; 8] = [
     Src::Processes,
     Src::Tern,
     Src::Incus,
@@ -81,6 +83,7 @@ const ALL: [Src; 7] = [
     Src::Ollama,
     Src::Cards,
     Src::Workers,
+    Src::Asks,
 ];
 
 /// How the window asks the lookout to look again at once, after it has ended something or
@@ -94,6 +97,7 @@ pub fn look_again() {
         let _ = poke.send(Src::Processes);
         let _ = poke.send(Src::Workers);
         let _ = poke.send(Src::Ollama);
+        let _ = poke.send(Src::Asks);
     }
 }
 
@@ -161,11 +165,17 @@ fn run(sender: &mpsc::UnboundedSender<Update>) {
     let mut news: HashSet<Src> = ALL.into();
     let mut shown = None;
     let mut workers_at = workers::changed_at();
+    let mut asks_at = asks::changed_at();
     while !sender.is_closed() {
         let changed = workers::changed_at();
         if changed != workers_at {
             workers_at = changed;
             news.insert(Src::Workers);
+        }
+        let asked = asks::changed_at();
+        if asked != asks_at {
+            asks_at = asked;
+            news.insert(Src::Asks);
         }
         // A log that cannot be read is tried again on the next round.
         let entries = log.as_mut().and_then(|log| log.read_new().ok()).unwrap_or_default();
@@ -380,8 +390,9 @@ impl Lookout {
             Src::Tern if facts.panes.is_ok() => SELDOM,
             Src::Incus if facts.instances.is_ok() => SELDOM,
             Src::Docker if facts.containers.is_ok() => SELDOM,
-            // A keeper that dies says nothing: the process table is looked at as often.
-            Src::Workers => GLANCE,
+            // A keeper that dies says nothing: the process table is looked at as often. Nor
+            // does a server or a site filter that dies with a question open.
+            Src::Workers | Src::Asks => GLANCE,
             _ => NOW_AND_THEN,
         }
     }
@@ -425,6 +436,7 @@ impl Lookout {
                 self.facts.workers = workers::reports();
                 self.read_deeds();
             }
+            Src::Asks => self.facts.rule_asks = asks::questions(),
             Src::Docker => self.facts.containers = docker::containers().map_err(said),
             Src::Incus => {
                 self.facts.instances = self.runtime.block_on(incus::list_everything()).map_err(said);

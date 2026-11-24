@@ -4,13 +4,19 @@
 
 use std::collections::{HashMap, HashSet};
 
-use heron_core::incus::{self, Instance};
+use heron_core::{
+    asks::Question,
+    incus::{self, Instance},
+};
 
 use crate::{
+    harness::Harness,
     model::{
-        Ask, Detail, Ending, Helper, Isolation, Item, Kind, Limits, Loaded, Source, Uses, Worker, plain, two_digits,
+        Ask, Detail, Ending, Helper, Isolation, Item, Kind, Limits, Loaded, NetworkUse, Source, Uses, Worker, plain,
+        two_digits,
     },
     sources::{
+        asks,
         docker::{self, Container},
         gpu,
         omp::Deed,
@@ -63,6 +69,8 @@ pub struct Facts {
     pub questions: HashMap<String, Ask>,
     /// The agents Heron started, as their keepers report them.
     pub workers: Vec<Report>,
+    /// Heron's own questions: what its sandbox server and its site filter ask.
+    pub rule_asks: Vec<Question>,
 }
 
 impl Default for Facts {
@@ -81,6 +89,7 @@ impl Default for Facts {
             deeds: HashMap::new(),
             questions: HashMap::new(),
             workers: Vec::new(),
+            rule_asks: Vec::new(),
         }
     }
 }
@@ -148,7 +157,7 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
         }),
         memory_mib: Some(two_digits(tree.iter().map(|proc| proc.memory_kib).sum::<u64>() >> 10)),
         gpu_mib: gpu_of(tree),
-        network: Some(network),
+        network: Some(if network { NetworkUse::Full } else { NetworkUse::None }),
     };
 
     let helpers_of = |pid: u32| -> Vec<Helper> {
@@ -243,12 +252,15 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
         });
     }
 
-    // The agents Heron started. Their OMP runs without a terminal, so it is not found above.
+    // The agents Heron started. Their harness runs without a terminal, so it is not found above.
     for report in &facts.workers {
         let running = report.phase != Phase::Ended;
-        let omp = report.omp.filter(|_| running).and_then(|pid| procs.get(pid));
-        let tree = omp.map(|proc| procs.tree(proc.pid)).unwrap_or_default();
-        let deed = report.session_file.as_ref().and_then(|file| facts.deeds.get(file));
+        let harness = report.pid.filter(|_| running).and_then(|pid| procs.get(pid));
+        let tree = harness.map(|proc| procs.tree(proc.pid)).unwrap_or_default();
+        // The window reads a session file the way OMP writes one: another harness's transcript
+        // is not passed on.
+        let session_file = report.session_file.clone().filter(|_| report.harness == Harness::Omp);
+        let deed = session_file.as_ref().and_then(|file| facts.deeds.get(file));
         let asking = !report.asks.is_empty();
         items.push(Item {
             id: format!("worker:{}", report.id),
@@ -259,7 +271,7 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
             running,
             started_by: "Heron".to_owned(),
             owner: None,
-            uses: match omp {
+            uses: match harness {
                 Some(_) => uses_of(&tree, true),
                 None => Uses::default(),
             },
@@ -273,13 +285,13 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
             active: matches!(report.phase, Phase::Starting | Phase::Working) && !asking,
             since: Some(report.asks.first().map_or(report.since, |ask| ask.at)),
             detail: Detail::Agent {
-                harness: "omp".to_owned(),
-                pid: report.omp.unwrap_or(0),
+                harness: report.harness.key().to_owned(),
+                pid: report.pid.unwrap_or(0),
                 folder: Some(report.folder.clone()),
                 pane: None,
-                session_file: report.session_file.clone(),
+                session_file,
                 last_deed: deed.map(|deed| format!("{} {}", deed.tool, deed.what)),
-                helpers: omp.map(|proc| helpers_of(proc.pid)).unwrap_or_default(),
+                helpers: harness.map(|proc| helpers_of(proc.pid)).unwrap_or_default(),
                 asks: report.asks.clone(),
                 worker: Some(Worker {
                     id: report.id.clone(),
@@ -392,7 +404,7 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                 cpu_percent: load.cpu_percent.map(rounded_percent),
                 memory_mib: load.memory_mib.map(two_digits),
                 gpu_mib: None,
-                network: instance.template().map(|_| instance.internet()),
+                network: instance.template().map(|_| network_use(instance)),
             },
             now: instance.status.to_lowercase(),
             // A sandbox is in use while a command runs in it, which the action log says; any
@@ -412,6 +424,7 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                     memory_mib: instance.memory_mib(),
                     disk_gib: instance.disk_gib(),
                 },
+                asks: Vec::new(),
             },
             id,
             // Only the sandboxes of Heron's own project are the window's to delete.
@@ -439,7 +452,11 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                 cpu_percent: load.cpu_percent.map(rounded_percent),
                 memory_mib: load.memory_mib.map(two_digits),
                 gpu_mib: None,
-                network: Some(container.has_network()),
+                network: Some(if container.has_network() {
+                    NetworkUse::Full
+                } else {
+                    NetworkUse::None
+                }),
             },
             now: container.status.clone(),
             active: container.is_running() && load.cpu_percent.is_some_and(|percent| percent >= BUSY_PERCENT),
@@ -458,10 +475,20 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
         });
     }
 
+    asks::attach(&mut items, &facts.rule_asks);
     // The order of the wall: least kept apart first; in each group what runs before what
     // does not, agents before models before machines.
     items.sort_by(|a, b| (a.isolation, !a.running, a.kind, &a.name).cmp(&(b.isolation, !b.running, b.kind, &b.name)));
     items
+}
+
+/// What network a sandbox the server made was given: "sites" counts what it was given.
+fn network_use(instance: &Instance) -> NetworkUse {
+    match instance.network() {
+        incus::Network::None => NetworkUse::None,
+        incus::Network::Sites => NetworkUse::Sites(u32::try_from(instance.sites().len()).unwrap_or(u32::MAX)),
+        incus::Network::Internet => NetworkUse::Full,
+    }
 }
 
 /// Small loads are shown as they are; large ones in steps, so that the last digit of a busy
@@ -665,6 +692,7 @@ mod tests {
             deeds: HashMap::new(),
             questions: HashMap::new(),
             workers: Vec::new(),
+            rule_asks: Vec::new(),
         }
     }
 
@@ -752,7 +780,7 @@ mod tests {
         facts.workers.push(Report {
             id: "ab12".to_owned(),
             keeper: 80,
-            omp: Some(81),
+            pid: Some(81),
             folder: "/home/u/work".to_owned(),
             task: "\n  Pick a colour for the logo\nthen draw it".to_owned(),
             harness: crate::harness::Harness::Omp,
@@ -783,6 +811,40 @@ mod tests {
             ("worker:ab12", "Heron", "asks you something", false)
         );
         assert_eq!(worker.ending, Some(Ending::Worker { id: "ab12".to_owned() }));
+    }
+
+    /// A Claude Code agent Heron started is named by its program, and its transcript is not
+    /// passed on to be read as an OMP session.
+    #[test]
+    fn an_agent_heron_started_is_known_by_its_program() {
+        let mut facts = machine();
+        facts.workers.push(Report {
+            id: "cd34".to_owned(),
+            keeper: 80,
+            pid: Some(81),
+            folder: "/home/u/work".to_owned(),
+            task: "Say hi".to_owned(),
+            harness: Harness::Claude,
+            model: None,
+            started_at: 900,
+            session_file: Some("/home/u/.claude/projects/-home-u-work/u-1.jsonl".to_owned()),
+            phase: Phase::Waiting,
+            since: 900,
+            asks: Vec::new(),
+            said: None,
+            ended: None,
+        });
+        let items = assemble(&facts);
+        let Detail::Agent {
+            harness,
+            pid,
+            session_file,
+            ..
+        } = &named(&items, "Say hi").detail
+        else {
+            panic!("not an agent");
+        };
+        assert_eq!((harness.as_str(), *pid, session_file), ("claude", 81, &None));
     }
 
     #[test]
@@ -823,7 +885,7 @@ mod tests {
         assert_eq!(by_pane.owner.as_deref(), Some("process:20"));
         assert_eq!(
             (by_pane.isolation, by_pane.uses.network),
-            (Isolation::Container, Some(false))
+            (Isolation::Container, Some(NetworkUse::None))
         );
         assert_eq!(named(&items, "by-parent").owner.as_deref(), Some("process:30"));
         assert_eq!(named(&items, "orphan").started_by, "a session of claude that has ended");
@@ -882,7 +944,7 @@ mod tests {
             (runtime.isolation, runtime.started_by.as_str()),
             (Isolation::Container, "Docker container ollama")
         );
-        assert_eq!(runtime.uses.network, Some(false));
+        assert_eq!(runtime.uses.network, Some(NetworkUse::None));
         let machine = items.iter().find(|item| item.id == "docker:ollama").unwrap();
         assert_eq!(
             (machine.kind, machine.running, machine.started_by.as_str()),

@@ -31,7 +31,9 @@ ready = 'state=$(systemctl is-system-running --wait 2>/dev/null); [ "$state" = r
 cpus = 2
 memory_mib = 2048
 disk_gib = 10
-# May the AI ask for internet access? The default is always no network.
+# May the AI ask for a network at all: named web sites, or the whole internet? The default is
+# always no network. Which of those needs the user's yes first is up to the rules in
+# ~/.config/heron/rules.toml, which are read at run time.
 internet = true
 default_ttl_minutes = 30
 max_ttl_minutes = 240

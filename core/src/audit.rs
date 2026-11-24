@@ -2,7 +2,9 @@
 //!
 //! Every tool call writes a `call` event before anything happens and a `result` event when it
 //! is over, linked by `call_id`. A `call` with no `result` means the server died in between.
-//! The reaper writes a `reaped` event for each sandbox it deletes.
+//! The reaper writes a `reaped` event for each sandbox it deletes. A question to the user writes
+//! `asked`, and `answered` when it ends; Heron's site filter writes `site` the first time a
+//! sandbox reaches, or is blocked from, a site.
 //!
 //! Each event is written with a single append, so several servers can share the file.
 //! When a month is over, the first event of the next one moves the file aside to
@@ -255,6 +257,69 @@ pub fn reaped(env_id: &str, overdue_secs: u64) -> Result<()> {
     append("reaped", Reaped { env_id, overdue_secs })
 }
 
+/// What a question to the user was about, as the log keeps it: the `asked` event, and the
+/// `answered` one that follows it.
+#[derive(Serialize, Clone, Default, PartialEq, Debug)]
+pub struct Asking {
+    pub question_id: String,
+    /// The tool call that waits on it; `None` for a site.
+    pub call_id: Option<String>,
+    /// The rule that asks, as the rules file names it: `network.internet`, `network.blocked`.
+    pub rule: String,
+    pub env_id: Option<String>,
+    pub host: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Answer<'a> {
+    #[serde(flatten)]
+    asking: &'a Asking,
+    /// `allow`, `allow-session`, `allow-sandbox`, `allow-always`, `deny`, `timed-out` or
+    /// `withdrawn`.
+    answer: &'a str,
+    ms: u64,
+    note: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Site<'a> {
+    env_id: &'a str,
+    host: &'a str,
+    port: u16,
+    verdict: &'a str,
+    why: Option<&'a str>,
+}
+
+/// Records in the log at `log` that the user was asked.
+pub fn asked(log: &Path, asking: &Asking) -> Result<()> {
+    append_to(log, SystemTime::now(), "asked", asking)
+}
+
+/// Records in the log at `log` how a question ended, `millis` after it was asked.
+pub fn answered(log: &Path, asking: &Asking, answer: &str, millis: u64, note: Option<&str>) -> Result<()> {
+    let note = note.map(|note| shorten(note, MAX_SUMMARY_CHARS));
+    let fields = Answer {
+        asking,
+        answer,
+        ms: millis,
+        note: note.as_deref(),
+    };
+    append_to(log, SystemTime::now(), "answered", fields)
+}
+
+/// Records in the log at `log` that Heron's site filter let the sandbox `env_id` reach `host` on
+/// `port`, or blocked it (`verdict`), and why when it blocked it.
+pub fn site(log: &Path, env_id: &str, host: &str, port: u16, verdict: &str, why: Option<&str>) -> Result<()> {
+    let fields = Site {
+        env_id,
+        host,
+        port,
+        verdict,
+        why,
+    };
+    append_to(log, SystemTime::now(), "site", fields)
+}
+
 /// One line of the log, read back.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Entry {
@@ -285,6 +350,36 @@ pub enum Event {
     Reaped {
         env_id: String,
         overdue_secs: u64,
+    },
+    /// The user was asked before a tool call, or about a site a sandbox tried.
+    Asked {
+        question_id: String,
+        call_id: Option<String>,
+        rule: String,
+        env_id: Option<String>,
+        host: Option<String>,
+    },
+    /// How a question ended: the user's answer, or that none came.
+    Answered {
+        question_id: String,
+        call_id: Option<String>,
+        answer: String,
+        ms: u64,
+        note: Option<String>,
+        env_id: Option<String>,
+        host: Option<String>,
+    },
+    /// Heron's site filter let a sandbox reach a site, or blocked it: once per sandbox, site,
+    /// port and verdict.
+    Site {
+        env_id: String,
+        host: String,
+        port: u16,
+        /// `allowed` or `blocked`.
+        verdict: String,
+        /// Why it was blocked: `not-listed`, `rule`, `refused-by-user`, `no-name`,
+        /// `private-address`, `quiet`.
+        why: Option<String>,
     },
 }
 

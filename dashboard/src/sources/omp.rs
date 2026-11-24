@@ -13,7 +13,10 @@ use std::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::model::{Ask, Prompt};
+use crate::{
+    model::{Ask, Prompt},
+    worker::questions::{self, Choice, Question},
+};
 
 /// How much of the end of the file of deeds is read: room for a few dozen entries.
 const TAIL_BYTES: u64 = 96 * 1024;
@@ -105,7 +108,7 @@ pub fn open_question(session_file: &str) -> Option<Ask> {
 
 /// The form an `ask` call shows, from its arguments as OMP reads them: the HTML itself, as
 /// `html` or as the whole of the arguments, or the older list of `questions`, which OMP turns
-/// into a form the way this does. `None` when OMP finds no form in them.
+/// into a form the way `questions::form` does. `None` when OMP finds no form in them.
 fn form_of(arguments: &Value) -> Option<String> {
     if let Some(html) = arguments.as_str() {
         return Some(html.to_owned());
@@ -118,69 +121,38 @@ fn form_of(arguments: &Value) -> Option<String> {
     if questions.is_empty() {
         return None;
     }
-    let mut form = String::from("<form>");
+    let mut asked = Vec::new();
     for (at, question) in questions.iter().enumerate() {
         let question = question.as_object()?;
-        let asked = question.get("question")?.as_str()?;
-        let name = match question.get("id").and_then(Value::as_str) {
-            Some(id) if !id.is_empty() => escape(id),
-            _ => format!("q{}", at + 1),
-        };
-        // Several answers can be ticked, or one picked.
-        let kind = match question.get("multi") {
-            Some(Value::Bool(true)) => "checkbox",
-            _ => "radio",
-        };
-        let recommended = question.get("recommended").and_then(Value::as_f64);
-        let options = question.get("options").and_then(Value::as_array);
-        let mut answers = String::new();
-        for (place, option) in options.into_iter().flatten().enumerate() {
+        let mut choices = Vec::new();
+        for option in question.get("options").and_then(Value::as_array).into_iter().flatten() {
             let (label, about) = match option {
                 Value::Object(option) => (option.get("label")?, option.get("description")),
                 other => (other, None),
             };
-            let label = escape(label.as_str()?);
-            let about = about
-                .and_then(Value::as_str)
-                .map(|about| format!(" — {}", escape(about)));
-            let checked = if recommended == Some(place as f64) {
-                " checked"
-            } else {
-                ""
-            };
-            answers.push_str(&format!(
-                r#"<label><input type="{kind}" name="{name}" value="{label}"{checked}> {label}{}</label>"#,
-                about.unwrap_or_default()
-            ));
+            choices.push(Choice {
+                label: label.as_str()?.to_owned(),
+                about: about.and_then(Value::as_str).map(str::to_owned),
+            });
         }
-        // A question without answers to pick from takes words.
-        if answers.is_empty() {
-            answers = format!(r#"<textarea name="{name}"></textarea>"#);
-        }
-        form.push_str(&format!(
-            "<fieldset><legend>{}</legend>{answers}</fieldset>",
-            escape(asked)
-        ));
+        asked.push(Question {
+            name: match question.get("id").and_then(Value::as_str) {
+                Some(id) if !id.is_empty() => id.to_owned(),
+                _ => format!("q{}", at + 1),
+            },
+            asked: question.get("question")?.as_str()?.to_owned(),
+            choices,
+            // Several answers can be ticked, or one picked.
+            multi: matches!(question.get("multi"), Some(Value::Bool(true))),
+            recommended: question
+                .get("recommended")
+                .and_then(Value::as_f64)
+                .filter(|place| place.fract() == 0.0 && *place >= 0.0)
+                .map(|place| place as usize),
+            secret: false,
+        });
     }
-    form.push_str("</form>");
-    Some(form)
-}
-
-/// `text` with the characters that mean something in HTML written as entities, as OMP's
-/// runtime (Bun) writes them.
-fn escape(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#x27;"),
-            c => escaped.push(c),
-        }
-    }
-    escaped
+    Some(questions::form(&asked))
 }
 
 /// Which model the agent of a session runs on, and what it said last.

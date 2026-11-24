@@ -116,7 +116,7 @@ jq -r --arg a "${sandboxes[0]}" --arg b "${sandboxes[1]}" --arg c "$container" \
 same "kinds: container, vm, container" \
   "$(jq -r --arg a "${sandboxes[0]}" --arg b "${sandboxes[1]}" --arg c "$container" \
     '[$a, $b, $c][] as $name | .items[] | select(.name == $name) | "\(.isolation) \(.running) \(.uses.network)"' <<<"$sight")" \
-  $'container true false\nvm true false\ncontainer true false'
+  $'container true none\nvm true none\ncontainer true none'
 if [[ -n $this_tab ]]; then
   same "sandboxes carry this tab's name" \
     "$(jq -r --arg a "${sandboxes[0]}" --arg b "${sandboxes[1]}" '.items[] | select(.name == $a or .name == $b) | .started_by' <<<"$sight" | sort -u)" \

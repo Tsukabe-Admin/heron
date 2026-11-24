@@ -116,6 +116,10 @@ pub fn start(
 ) -> Result<(String, Option<String>)> {
     ensure!(Path::new(folder).is_dir(), "There is no folder {folder}.");
     ensure!(!task.trim().is_empty(), "Write what it should do.");
+    ensure!(
+        model.is_some() || !harness.needs_model(),
+        "Pick one of your Ollama models: {harness} runs on those for now."
+    );
     let id = heron_core::random_hex(8)?;
     let abs = std::path::absolute(folder).context("could not tell where the folder is")?;
     let can_copy = own_copy && crate::copy::facts(&abs).is_some_and(|facts| facts.head.is_some());
@@ -271,6 +275,18 @@ mod tests {
         let output = child.stdout.as_mut().unwrap();
         BufReader::new(output).read_line(&mut String::new()).unwrap();
         child
+    }
+
+    /// Codex is not started on its own choice of model, one of OpenAI's, which needs a login:
+    /// nothing is made or started for it.
+    #[test]
+    fn codex_is_started_only_on_a_model_picked() {
+        let folder = std::env::temp_dir();
+        let error = start(folder.to_str().unwrap(), "say hi", Harness::Codex, None, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Pick one of your Ollama models: Codex runs on those for now."
+        );
     }
 
     /// OMP is started in the folder and given it again as `--cwd`: written from where the window

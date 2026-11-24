@@ -11,6 +11,8 @@
 mod changes_view;
 mod history_view;
 mod next_key;
+mod rule_ask;
+mod tell_view;
 
 pub use history_view::{Sources, Start};
 
@@ -53,12 +55,12 @@ use crate::{
     holding,
     look::{self, FIELD_PAD, Mode, ON_VIEW, ON_VIEW_SOFT, Press, Square, Tone, cut, fact, name, title, typed},
     lookout::{self, Update},
-    model::{Ask, Detail, Ending, Gauge, Health, Isolation, Item, Kind, Meter, Prompt, Sight, Trace},
+    model::{Ask, Detail, Ending, Gauge, Health, Isolation, Item, Kind, Meter, NetworkUse, Prompt, Sight, Trace},
     notify::{self, Notice, Watch},
     past, prose,
     samples::{self, Series, Span, Spread},
     sight,
-    sources::{ollama, omp, workers},
+    sources::{ollama, omp, tern, workers},
     status,
     switches::{Switch, Switches},
     view::{self, Seen, Want},
@@ -187,8 +189,8 @@ pub enum Message {
         key: String,
         reply: Option<Map<String, Value>>,
     },
-    /// Leaves a question unanswered. OMP then ends the agent's turn: it stops, and waits for
-    /// the user to tell it more.
+    /// Leaves a question unanswered. OMP and Codex then end the agent's turn; Claude Code and
+    /// opencode are told the user said no, and go on without it.
     Decline(String),
     /// How sending an answer went.
     Answered {
@@ -325,6 +327,22 @@ pub enum Message {
     Visit(String),
     /// Something on the History page.
     Past(history_view::Act),
+    /// What is typed as why under one of Heron's own questions, by the question's key.
+    RuleNote(String, String),
+    /// Answers one of Heron's own questions, by its key, with the key of the answer picked.
+    RuleAnswer {
+        key: String,
+        choice: String,
+    },
+    /// Has what is written for an agent in a Tern pane typed into it, by its item's id; the
+    /// field is `Saying`'s, under the item's id.
+    Tell(String),
+    /// What was written for an agent in Tern that was not typed: its item's id, the text, and why.
+    Untold {
+        item: String,
+        text: String,
+        problem: String,
+    },
 }
 
 pub struct App {
@@ -464,6 +482,19 @@ pub struct App {
     /// `copy::sweep` and `copy::records`. Nothing in tests, so that the real ones are never read.
     sweeper: fn() -> Vec<copy::Orphan>,
     copy_records: fn() -> Vec<copy::Copy>,
+    /// What is typed as why under each of Heron's own questions, by the question's key.
+    rule_notes: HashMap<String, String>,
+    /// How an answer reaches whoever asked one of Heron's own questions: `sources::asks::answer`.
+    /// Tests put their own here, so that nothing is sent.
+    asker: fn(&str, &str, &str, Option<&str>) -> anyhow::Result<()>,
+    /// This window's share of the lock that tells Heron's askers a window is open, so that they
+    /// show no desktop notice of their own. `None` in tests.
+    window_lock: Option<std::fs::File>,
+    /// How a reply is typed into an agent's Tern pane: `tern::tell`. Tests put their own here,
+    /// so that nothing is typed.
+    teller: fn(&tern::Agent, &str) -> anyhow::Result<tern::Told>,
+    /// The programs a new task can be given to: those installed.
+    programs: Vec<Harness>,
 }
 
 /// Function that starts an agent: its id, and a note when its changes count since the last commit.
@@ -600,6 +631,11 @@ impl App {
             finisher: finish_copy,
             sweeper: Vec::new,
             copy_records: Vec::new,
+            rule_notes: HashMap::new(),
+            asker: crate::sources::asks::answer,
+            window_lock: None,
+            teller: tern::tell,
+            programs: Harness::installed(),
         };
         if app.open == Some(Open::NewTask) {
             app.draft.folders = app.folders();
@@ -631,6 +667,9 @@ impl App {
         if self.open == Some(Open::NewTask) {
             self.draft.folders = self.folders();
         }
+        self.window_lock = heron_core::asks::window_lock()
+            .and_then(|lock| heron_core::asks::hold_window(&lock))
+            .ok();
         self
     }
 
@@ -1106,7 +1145,9 @@ impl App {
             Message::Models(harness, listed) => {
                 let models = match listed {
                     Ok(models) => {
-                        let all = std::iter::once(DEFAULT_MODEL.to_owned()).chain(models).collect();
+                        // A program that needs a model picked is not offered its own choice.
+                        let own = (!harness.needs_model()).then(|| DEFAULT_MODEL.to_owned());
+                        let all = own.into_iter().chain(models).collect();
                         Models::Ready(combo_box::State::new(all))
                     }
                     Err(problem) => Models::Failed(problem),
@@ -1210,6 +1251,13 @@ impl App {
                 lookout::look_again();
                 Task::none()
             }
+            Message::RuleNote(key, note) => {
+                self.rule_notes.insert(key, note);
+                Task::none()
+            }
+            Message::RuleAnswer { key, choice } => self.answer_rule(key, choice),
+            Message::Tell(item) => self.type_in_tern(item),
+            Message::Untold { item, text, problem } => self.untyped(item, text, problem),
         };
         self.now = SystemTime::now();
         self.keep_awake();
@@ -1223,7 +1271,9 @@ impl App {
             .things()
             .iter()
             .flat_map(|item| match &item.detail {
-                Detail::Agent { asks, .. } => asks.iter().map(|ask| (ask_key(item, ask), ask.clone())).collect(),
+                Detail::Agent { asks, .. } | Detail::Incus { asks, .. } => {
+                    asks.iter().map(|ask| (ask_key(item, ask), ask.clone())).collect()
+                }
                 _ => Vec::new(),
             })
             .collect();
@@ -1245,6 +1295,7 @@ impl App {
         self.forms.retain(|key, _| open.contains(key));
         self.writings.retain(|key, _| open.contains(key));
         self.sent.retain(|key| open.contains(key));
+        self.rule_notes.retain(|key, _| open.contains(key));
     }
 
     /// Sends an agent Heron started the answer to one of its questions.
@@ -1294,7 +1345,7 @@ impl App {
                 Map::from_iter([("value".to_owned(), Value::String(text.trim_end().to_owned()))])
             }
             // A pick, a yes or a no is sent by its own click.
-            (None, Prompt::Pick { .. } | Prompt::Confirm { .. }) => return None,
+            (None, Prompt::Pick { .. } | Prompt::Confirm { .. } | Prompt::Rule { .. }) => return None,
         };
         Some((item, worker, Order::Answer { id: ask_id, reply }))
     }
@@ -1524,8 +1575,9 @@ impl App {
     fn model_picker(&self) -> Element<'_, Message> {
         match self.models.get(&self.draft.harness) {
             Some(Models::Ready(models)) => {
-                let picked = self.draft.model.clone().unwrap_or_else(|| DEFAULT_MODEL.to_owned());
-                combo_box(models, "Type to search", Some(&picked), Message::Model)
+                let own = (!self.draft.harness.needs_model()).then(|| DEFAULT_MODEL.to_owned());
+                let picked = self.draft.model.clone().or(own);
+                combo_box(models, "Type to search", picked.as_ref(), Message::Model)
                     .padding(FIELD_PAD)
                     .size(look::SMALL)
                     .font(look::DEFAULT_FONT)
@@ -1534,7 +1586,10 @@ impl App {
                     .into()
             }
             Some(Models::Failed(problem)) => fact(
-                format!("Its models could not be listed ({problem}); it will use its own choice."),
+                match self.draft.harness.needs_model() {
+                    true => format!("Its models could not be listed ({problem}), and it needs one picked."),
+                    false => format!("Its models could not be listed ({problem}); it will use its own choice."),
+                },
                 ON_VIEW,
             )
             .wrapping(Wrapping::WordOrGlyph)
@@ -1801,10 +1856,11 @@ impl App {
         }
     }
 
-    /// Every open question on the wall, with the agent that asks it.
+    /// Every open question on the wall, with what asks it: an agent, or a sandbox that tried a
+    /// site.
     fn questions(&self) -> impl Iterator<Item = (&Item, &Ask)> {
         self.things().iter().flat_map(|item| match &item.detail {
-            Detail::Agent { asks, .. } => asks.iter().map(|ask| (item, ask)).collect(),
+            Detail::Agent { asks, .. } | Detail::Incus { asks, .. } => asks.iter().map(|ask| (item, ask)).collect(),
             _ => Vec::new(),
         })
     }
@@ -1821,9 +1877,10 @@ impl App {
                 .get(&ask_key(item, ask))
                 .map(|(form, _)| form.headline())
                 .unwrap_or_default(),
-            Prompt::Pick { title, .. } | Prompt::Confirm { title, .. } | Prompt::Write { title, .. } => {
-                title.lines().next().unwrap_or_default().to_owned()
-            }
+            Prompt::Pick { title, .. }
+            | Prompt::Confirm { title, .. }
+            | Prompt::Write { title, .. }
+            | Prompt::Rule { title, .. } => title.lines().next().unwrap_or_default().to_owned(),
         }
     }
 
@@ -2246,6 +2303,7 @@ impl App {
             ago => format!("asked {ago} ago"),
         };
         let place = match &item.detail {
+            _ if matches!(ask.prompt, Prompt::Rule { .. }) => format!("{asked}, answer it here"),
             Detail::Agent { worker: Some(_), .. } => format!("{asked}, answer it here"),
             _ => format!("{asked}, answer it in {}", item.started_by),
         };
@@ -2321,7 +2379,7 @@ impl App {
         let is_open = self.open_thing().is_some_and(|open| open.id == item.id);
         match &item.detail {
             _ if is_open => Square::Open,
-            Detail::Agent { asks, .. } if !asks.is_empty() => Square::Asks,
+            Detail::Agent { asks, .. } | Detail::Incus { asks, .. } if !asks.is_empty() => Square::Asks,
             Detail::Agent {
                 worker: Some(worker), ..
             } if !item.running && worker.ended.is_some() => Square::Ended,
@@ -2341,7 +2399,7 @@ impl App {
         };
         let waited = |since: u64| look::span(self.now_secs().saturating_sub(since));
         match &item.detail {
-            Detail::Agent { asks, .. } if !asks.is_empty() => quiet(
+            Detail::Agent { asks, .. } | Detail::Incus { asks, .. } if !asks.is_empty() => quiet(
                 format!("asks you something, {}", waited(asks[0].at)),
                 Some((self.headline(item, &asks[0]), false)),
             ),
@@ -2532,6 +2590,7 @@ impl App {
                         }
                     }
                 }
+                page = self.tell_in_tern(page, item);
                 let deeds = session.map(|(deeds, _)| deeds).filter(|deeds| !deeds.is_empty());
                 page = page.push(match deeds {
                     Some(deeds) => part("What it did last", self.deeds(deeds, inside)),
@@ -2618,7 +2677,11 @@ impl App {
                 }
                 page = self.could_load(page, runtime, *pid, inside);
             }
-            Detail::Incus { project, .. } => {
+            Detail::Incus { project, asks, .. } => {
+                // What it asks comes first.
+                for ask in asks {
+                    page = self.asked(page, item, ask, None);
+                }
                 page = self.limits_part(page, item);
                 page = self.actions(page, item);
                 page = self.ports_part(page, item, room);
@@ -2805,7 +2868,9 @@ impl App {
                 worker,
                 ..
             } => {
-                facts.push(("Program", plain(harness.clone())));
+                // A program Heron can start is called by its name: "Claude Code", not `claude`.
+                let program = Harness::from_key(harness).map_or_else(|| harness.clone(), |harness| harness.to_string());
+                facts.push(("Program", plain(program)));
                 // What its session says it runs on, before what it was told to run on.
                 let model = words
                     .and_then(|words| words.model.as_deref())
@@ -3679,6 +3744,7 @@ impl App {
             .spacing(BETWEEN)
         };
         match &ask.prompt {
+            Prompt::Rule { .. } => page = self.rule_question(page, &key, ask),
             Prompt::Form { .. } => {
                 if let Some((form, Some(answers))) = self.forms.get(&key) {
                     let changes = key.clone();
@@ -3786,7 +3852,7 @@ impl App {
         page = page
             .push(heading("Program"))
             .push(
-                pick_list(Harness::ALL, Some(draft.harness), Message::Harness)
+                pick_list(self.programs.as_slice(), Some(draft.harness), Message::Harness)
                     .padding(FIELD_PAD)
                     .text_size(look::SMALL)
                     .font(look::DEFAULT_FONT)
@@ -4193,7 +4259,7 @@ impl App {
         let room = room - 2.0 * look::HOLLOW_PAD[1];
         let (at, sandbox) = match happening {
             Happening::Action(action) => (action.at, action.env_id.as_deref()),
-            Happening::Reaped { at, env_id } => (*at, Some(env_id.as_str())),
+            Happening::Reaped { at, env_id } | Happening::Site { at, env_id, .. } => (*at, Some(env_id.as_str())),
         };
         let mut when = ago(self.now.duration_since(at).unwrap_or_default().as_secs());
         if let (true, Some(sandbox)) = (in_log, sandbox) {
@@ -4203,6 +4269,17 @@ impl App {
             Happening::Reaped { .. } => column![
                 fact(cut(&when, look::fits(room, look::SMALL)), ON_VIEW_SOFT),
                 fact("deleted: its time was up", ON_VIEW)
+            ],
+            Happening::Site {
+                host,
+                port,
+                allowed,
+                why,
+                ..
+            } => column![
+                fact(cut(&when, look::fits(room, look::SMALL)), ON_VIEW_SOFT),
+                fact(rule_ask::site_words(host, *port, *allowed, why.as_deref()), ON_VIEW)
+                    .wrapping(Wrapping::WordOrGlyph)
             ],
             Happening::Action(action) => {
                 let (ended, tone) = ending(action, self.now);
@@ -4667,8 +4744,8 @@ fn place(env_id: &str) -> String {
     }
 }
 
-/// The reply to a question left unanswered. OMP ends the agent's turn on it: the agent stops,
-/// and waits for the user to tell it more.
+/// The reply to a question left unanswered, in OMP's words, which each harness's keeper puts in
+/// its own.
 fn unanswered() -> Map<String, Value> {
     Map::from_iter([("cancelled".to_owned(), Value::Bool(true))])
 }
@@ -4762,8 +4839,11 @@ fn numbers(item: &Item, brief: bool) -> Vec<String> {
         true => format!("{} GPU", look::memory(mib)),
         false => format!("{} on a graphics card", look::memory(mib)),
     }));
-    if uses.network == Some(false) {
-        numbers.push("no network".to_owned());
+    match uses.network {
+        Some(NetworkUse::None) => numbers.push("no network".to_owned()),
+        Some(NetworkUse::Sites(1)) => numbers.push("1 site".to_owned()),
+        Some(NetworkUse::Sites(count)) => numbers.push(format!("{count} sites")),
+        Some(NetworkUse::Full) | None => {}
     }
     numbers
 }
@@ -4927,6 +5007,7 @@ mod tests {
                     memory_mib: Some(2048),
                     disk_gib: Some(10),
                 },
+                asks: Vec::new(),
             },
             ending: Some(Ending::Sandbox { name: name.to_owned() }),
         }
@@ -5576,6 +5657,44 @@ mod tests {
         assert!(shows(
             &app,
             "Its models could not be listed (no omp); it will use its own choice."
+        ));
+    }
+
+    /// The list of programs for a new task holds only the programs installed: with Ctrl held,
+    /// the wheel over a list picks the program after the one picked, as Iced's lists do.
+    #[test]
+    fn a_new_task_is_offered_only_the_programs_that_are_installed() {
+        use iced_test::core::keyboard;
+        let mut app = App::new(Some(Open::NewTask), Mode::LightGrey);
+        app.programs = vec![Harness::Omp, Harness::Opencode];
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut renderer = renderer();
+        let (_, picked) = redraw(&app, Cache::default(), &mut renderer, |ui, renderer, messages| {
+            let heading = found(ui, renderer, "Program").into_iter().next().expect("the heading");
+            let above = heading.visible_bounds().expect("the heading shows");
+            let on_list = iced::Point::new(above.x + 20.0, above.y + above.height + look::S8 + 12.0);
+            let ctrl = Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL));
+            let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            });
+            simulate(ui, renderer, messages, mouse::Cursor::Available(on_list), [ctrl, wheel]);
+        });
+        assert!(matches!(&picked[..], [Message::Harness(Harness::Opencode)]));
+    }
+
+    /// Codex runs on a model picked from the user's own (Ollama's): when they cannot be listed,
+    /// the view does not say it will use its own choice, which would be one of OpenAI's.
+    #[test]
+    fn codex_is_not_offered_its_own_choice_of_model() {
+        let mut app = App::new(Some(Open::NewTask), Mode::LightGrey);
+        app.draft.harness = Harness::Codex;
+        let _ = app.update(Message::Models(
+            Harness::Codex,
+            Err("Ollama does not answer".to_owned()),
+        ));
+        assert!(shows(
+            &app,
+            "Its models could not be listed (Ollama does not answer), and it needs one picked."
         ));
     }
 
@@ -6596,6 +6715,7 @@ mod resting_tests {
                 expires_at: None,
                 snapshots: Vec::new(),
                 limits: Limits::default(),
+                asks: Vec::new(),
             },
             ending: Some(Ending::Sandbox {
                 name: "debian-13-abc123".to_owned(),
