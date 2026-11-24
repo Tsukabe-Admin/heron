@@ -2505,7 +2505,7 @@ fn pane<'a>(content: impl Into<Element<'a, Message>>, pad: f32, id: Option<&'sta
 
 /// One of a few choices that lie side by side, like the tabs: the one picked lies pressed
 /// into the view like a hollow, the others are flat buttons.
-fn choice<'a>(words: impl text::IntoFragment<'a>, picked: bool, message: Message) -> Element<'a, Message> {
+pub(super) fn choice<'a>(words: impl text::IntoFragment<'a>, picked: bool, message: Message) -> Element<'a, Message> {
     match picked {
         true => {
             // A flat button is 32 tall and stands on a pixel; the hollow's lips take three.

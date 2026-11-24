@@ -49,7 +49,9 @@ use crate::{
     lookout::{self, Update},
     model::{Ask, Detail, Ending, Gauge, Health, Isolation, Item, Kind, Meter, Prompt, Sight, Trace},
     notify::{self, Notice, Watch},
-    past, prose, sight,
+    past, prose,
+    samples::{self, Series, Span, Spread},
+    sight,
     sources::{ollama, omp, workers},
     switches::{Switch, Switches},
     view::{self, Seen, Want},
@@ -258,6 +260,11 @@ pub enum Message {
     /// closes it again.
     Inspect(Gauge),
     Uninspect,
+    /// Picks how far back the panel's waves reach.
+    Span(Span),
+    /// What the panel draws over a span longer than five minutes, as read from what was
+    /// written down, or why it could not be read; and the span it is of.
+    Spread(Span, Result<Spread, String>),
     /// Opens a link from what an agent wrote, in the desktop's own program for it.
     Visit(String),
     /// Something on the History page.
@@ -335,6 +342,17 @@ pub struct App {
     changing: Option<(String, Edit)>,
     /// The dial whose card stands open over the window, showing what holds its memory.
     inspecting: Option<Gauge>,
+    /// How far back the panel's waves reach.
+    span: Span,
+    /// What the panel draws over a span longer than five minutes, once read, and the span it
+    /// is of.
+    spread: Option<(Span, Result<Spread, String>)>,
+    /// The waves over that span, as last drawn: how busy, and how full.
+    busy_over: canvas::Cache,
+    full_over: canvas::Cache,
+    /// How what was written down over a span is read: `samples::read_spread`. Tests put their
+    /// own here, so that nothing is read from the real place.
+    spreader: fn(u64, SystemTime) -> anyhow::Result<Spread>,
     /// The thing whose view is open, once it has gone from the wall: its id and its name as
     /// last seen. Its view still goes by them.
     vanished: Option<(String, String)>,
@@ -426,6 +444,11 @@ impl App {
             typed_limits: HashMap::new(),
             changing: None,
             inspecting: None,
+            span: Span::Live,
+            spread: None,
+            busy_over: canvas::Cache::new(),
+            full_over: canvas::Cache::new(),
+            spreader: samples::read_spread,
             vanished: None,
             keeper: workers::order,
             ender: end::end,
@@ -547,6 +570,21 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Span(span) => {
+                self.span = span;
+                self.read_spread()
+            }
+            Message::Spread(span, spread) => {
+                // What was read for a span no longer picked is old news.
+                if span == self.span {
+                    self.spread = Some((span, spread));
+                    self.busy_over.clear();
+                    self.full_over.clear();
+                }
+                Task::none()
+            }
+            // A minute is over: a longer span shows it.
+            Message::Watch(Update::Recorded) => self.read_spread(),
             Message::Visit(link) => {
                 // Waited for on a thread of its own, so that it leaves no process behind.
                 thread::spawn(move || {
@@ -1408,13 +1446,15 @@ impl App {
     }
 
     /// The panel under the top line, in two groups, each with its heading: how busy the
-    /// processor and each graphics card were over the last five minutes, as waves with their
-    /// legend, and how full the PC's memory and each card's are, as dials. A wave and a dial of
-    /// the same colour are of the same thing. In a `short` window the waves are lower and lose
-    /// their time labels, and the dials are smaller and lose their totals, so that the cards
-    /// still show under the panel. A card is named in full in the legend where `width`, the
-    /// wall's, leaves room for that. While the PC is kept awake, the memory's heading says so
-    /// at its right, shorter where there is no room.
+    /// processor and each graphics card were, as waves with their legend, and how full the PC's
+    /// memory and each card's are, as dials. A wave and a dial of the same colour are of the
+    /// same thing. Under both, how far back the waves reach: the last five minutes, which the
+    /// window holds itself, or the last hour, 24 hours or 7 days of what was written down; over
+    /// those the memories are waves too, in place of the dials. In a `short` window the waves
+    /// are lower and lose their time labels, and the dials are smaller and lose their totals,
+    /// so that the cards still show under the panel. A card is named in full in the legend
+    /// where `width`, the wall's, leaves room for that. While the PC is kept awake, the
+    /// memory's heading says so at its right, shorter where there is no room.
     fn panel<'a>(&'a self, sight: &'a Sight, short: bool, width: f32) -> Element<'a, Message> {
         let now = |trace: &Trace| {
             trace
@@ -1422,7 +1462,10 @@ impl App {
                 .last()
                 .map_or_else(|| "…".to_owned(), |busy| format!("{busy}%"))
         };
-        let heading = if short { "How busy, 5 min" } else { "How busy" };
+        let heading = match short {
+            true => format!("How busy, {}", self.span.words()),
+            false => "How busy".to_owned(),
+        };
         let waves_room = (width - 2.0 * MARGIN - 2.0 * look::S20 - look::S32) * 0.62;
         let in_full: f32 = sight
             .busy
@@ -1444,25 +1487,18 @@ impl App {
                     .align_y(Center)
                     .into()
             });
-        let plot = canvas(graph::Waves {
-            traces: &sight.busy,
-            cache: &self.waves,
-        })
-        .width(Fill)
-        .height(if short { WAVES_SHORT } else { WAVES });
-        let plot: Element<'a, Message> = match short {
-            true => plot.into(),
-            false => {
-                let ticks = ["5 min ago", "4 min", "3 min", "2 min", "1 min", "now"]
-                    .into_iter()
-                    .enumerate()
-                    .flat_map(|(at, words)| {
-                        let gap = (at > 0).then(|| space().width(Fill).into());
-                        gap.into_iter().chain([fact(words, ON_VIEW_SOFT).into()])
-                    });
-                column![plot, Row::with_children(ticks)].spacing(look::S8).into()
-            }
+        let height = if short { WAVES_SHORT } else { WAVES };
+        let plot: Element<'a, Message> = match self.span {
+            Span::Live => canvas(graph::Waves {
+                traces: &sight.busy,
+                cache: &self.waves,
+            })
+            .width(Fill)
+            .height(height)
+            .into(),
+            _ => self.over(|spread| spread.busy.as_slice(), &self.busy_over, height),
         };
+        let plot = self.timed(plot, short, waves_room);
         let gap = if short { look::S8 } else { look::S12 };
         let waves = column![
             row![
@@ -1493,10 +1529,23 @@ impl App {
             let words = if fits(AWAKE) { AWAKE } else { "Kept awake" };
             memory_heading = memory_heading.push(space().width(Fill)).push(fact(words, ON_VIEW_SOFT));
         }
-        let memory = column![memory_heading, Row::with_children(dials).spacing(look::S8)]
+        let memory_face = match self.span {
+            Span::Live => Row::with_children(dials).spacing(look::S8).into(),
+            _ => {
+                let plot = self.over(|spread| spread.memory.as_slice(), &self.full_over, height);
+                self.timed(plot, short, memory_room)
+            }
+        };
+        let memory = column![memory_heading, memory_face]
             .spacing(gap)
             .width(Length::FillPortion(38));
-        let face = container(row![waves, memory].spacing(look::S32))
+        let spans = Span::ALL.map(|span| history_view::choice(span.words(), span == self.span, Message::Span(span)));
+        let face = column![
+            row![waves, memory].spacing(look::S32),
+            Row::with_children(spans).spacing(look::S8)
+        ]
+        .spacing(if short { look::S12 } else { look::S16 });
+        let face = container(face)
             .padding([look::S16, look::S20])
             .width(Fill)
             .style(look::panel);
@@ -1504,6 +1553,59 @@ impl App {
             .padding(Padding::ZERO.top(1))
             .style(look::panel_rim)
             .into()
+    }
+
+    /// `plot` with the times of the span picked under it, as many as fit in `room`; in a
+    /// `short` window without them.
+    fn timed<'a>(&self, plot: Element<'a, Message>, short: bool, room: f32) -> Element<'a, Message> {
+        match short {
+            true => plot,
+            false => column![plot, times(self.span, room)].spacing(look::S8).into(),
+        }
+    }
+
+    /// The waves over the span picked, longer than five minutes, of what `which` takes from
+    /// what was read for it, drawn into `cache`, `height` tall; until there are any, why not,
+    /// in their place.
+    fn over<'a>(
+        &'a self,
+        which: fn(&Spread) -> &[Series],
+        cache: &'a canvas::Cache,
+        height: f32,
+    ) -> Element<'a, Message> {
+        let words = match self.spread.as_ref().filter(|(span, _)| *span == self.span) {
+            None => "Reading what was recorded…".to_owned(),
+            Some((_, Err(why))) => format!("Could not read what was recorded: {why}"),
+            Some((_, Ok(spread))) if spread.is_empty() => {
+                format!("Nothing was recorded in {}.", self.span.in_words())
+            }
+            Some((_, Ok(spread))) => {
+                let series = which(spread);
+                return canvas(graph::Stretch { series, cache })
+                    .width(Fill)
+                    .height(height)
+                    .into();
+            }
+        };
+        container(fact(words, ON_VIEW_SOFT).wrapping(Wrapping::Word))
+            .width(Fill)
+            .height(height)
+            .align_y(Center)
+            .into()
+    }
+
+    /// Reads, in the background, what the panel draws over the span picked, when that is
+    /// longer than five minutes.
+    fn read_spread(&self) -> Task<Message> {
+        let span = self.span;
+        if span == Span::Live {
+            return Task::none();
+        }
+        let spreader = self.spreader;
+        Task::perform(
+            background(move || spreader(span.minutes(), SystemTime::now()).map_err(|error| format!("{error:#}"))),
+            move |spread| Message::Spread(span, spread),
+        )
     }
 
     /// What is going on, in one line: what could not be looked at, else how many agents there
@@ -3014,6 +3116,25 @@ fn part<'a>(label: &'a str, content: impl Into<Element<'a, Message>>) -> Element
     column![heading(label), look::sunk(content, Square::Open)].into()
 }
 
+/// The times under the waves of `span`, `room` wide: all of them where they fit with room
+/// between them, else only the first and "now".
+fn times<'a>(span: Span, room: f32) -> Element<'a, Message> {
+    let all = span.times();
+    let needed: f32 = all
+        .iter()
+        .map(|words| look::takes(words.len(), look::SMALL) + look::S16)
+        .sum();
+    let shown = match needed <= room {
+        true => all.to_vec(),
+        false => vec![all[0], all[all.len() - 1]],
+    };
+    let ticks = shown.into_iter().enumerate().flat_map(|(at, words)| {
+        let gap = (at > 0).then(|| space().width(Fill).into());
+        gap.into_iter().chain([fact(words, ON_VIEW_SOFT).into()])
+    });
+    Row::with_children(ticks).into()
+}
+
 /// How full a memory is: a ring filled in `colour` with the gigabytes in use in its middle,
 /// and under it the memory's name, which one it is, and how much there is (not in a `short`
 /// window); under a graphics card's, how warm it is and the power it draws (not in a `short`
@@ -3856,6 +3977,59 @@ mod tests {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut wide = iced_test::Simulator::with_size(iced::Settings::default(), Size::new(1600.0, 900.0), app.view());
         assert!(wide.find("RTX 2080 Ti (card 0) 6%").is_ok());
+    }
+
+    #[test]
+    fn the_span_picker_draws_the_last_day_from_what_was_recorded_and_five_minutes_bring_the_dials_back() {
+        let mut app = with_panel();
+        // Nothing read from the real place: a day of the processor, card 0 and their memories,
+        // the first hour of it not recorded.
+        app.spreader = |minutes, _| {
+            let mut values = vec![Some(40.0); minutes as usize];
+            values[..60].fill(None);
+            let series = |card| Series {
+                card,
+                values: values.clone(),
+            };
+            Ok(Spread {
+                busy: vec![series(None), series(Some(0))],
+                memory: vec![series(None), series(Some(0))],
+            })
+        };
+        assert!(shows(&app, "5 min ago") && shows(&app, "this PC"));
+        // The span picked lies pressed in, and is not a button.
+        assert!(clicks(&app, "5 min").is_empty());
+        let picked = clicks(&app, "24 h");
+        assert!(matches!(&picked[..], [Message::Span(Span::Day)]));
+        let read = app.update(Message::Span(Span::Day));
+        assert!(shows(&app, "Reading what was recorded…"));
+        let read = outputs(read);
+        assert!(matches!(&read[..], [Message::Spread(Span::Day, Ok(_))]));
+        feed(&mut app, read);
+        for words in ["24 h ago", "18 h", "12 h", "6 h", "Processor 31%", "Memory in use"] {
+            assert!(shows(&app, words), "the day's panel does not show {words:?}");
+        }
+        // The memories are waves over the day too, in place of their dials.
+        assert!(!shows(&app, "this PC") && !shows(&app, "5 min ago"));
+
+        // An hour in which nothing was recorded says so.
+        app.spreader = |minutes, _| {
+            Ok(Spread {
+                busy: vec![Series {
+                    card: None,
+                    values: vec![None; minutes as usize],
+                }],
+                memory: Vec::new(),
+            })
+        };
+        let read = outputs(app.update(Message::Span(Span::Hour)));
+        feed(&mut app, read);
+        assert!(shows(&app, "Nothing was recorded in the last hour."));
+
+        let back = clicks(&app, "5 min");
+        assert!(matches!(&back[..], [Message::Span(Span::Live)]));
+        feed(&mut app, back);
+        assert!(shows(&app, "this PC") && shows(&app, "5 min ago"));
     }
 
     #[test]

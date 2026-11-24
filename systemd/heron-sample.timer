@@ -1,0 +1,9 @@
+[Unit]
+Description=Write down every minute how busy this PC was, while Heron's window is closed
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

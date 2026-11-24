@@ -1,0 +1,6 @@
+[Unit]
+Description=Write down how busy this PC was in the last minute, for Heron's panel
+
+[Service]
+Type=oneshot
+ExecStart=%h/.cargo/bin/heron --sample

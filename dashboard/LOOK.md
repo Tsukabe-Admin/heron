@@ -94,10 +94,10 @@ in both.
     lightens under the pointer. What a console or a log printed lies in a code box: the well,
     a step deeper than a hollow and less round (6), in JetBrains Mono.
 13. **The panel at the top is the PC's own instruments**, in the manner of GlassWire: a navy
-    card like a view, in two groups, each under its heading. "How busy", with its legend at
-    the right of the heading (each colour with its newest value): how busy the processor and
-    each graphics card were over the last five minutes, as waves of tinted glass that
-    overlap. Each wave is a smooth line through its samples evened out over ten seconds (a
+    card like a view, in two groups, each under its heading, and under both the span its
+    waves reach back over. "How busy", with its legend at the right of the heading (each
+    colour with its newest value): how busy the processor and each graphics card were, as
+    waves of tinted glass that overlap. Each wave is a smooth line through its samples (a
     monotone curve, which never swings past a sample); under it a body in its colour, 40 % at
     the line fading to 4 % at the floor, clear enough to see the other waves through; a
     white sheen just under the line; the line itself as the glass's bright rim; a bead on
@@ -111,9 +111,22 @@ in both.
     0, yellow card 1. Under a card's dial a line says how warm it is and what it draws, "45 °C,
     76 W"; past 85 °C, or when the card slows itself down to protect itself, that line is a
     yellow plate instead ("87 °C"). At the right of "Memory in use", "Keeping the PC awake"
-    while Heron holds the PC from sleeping (rule 10's "in use"). In a window under 700 pixels
-    tall the panel is lower: the waves lose their time labels and the dials their totals, so
-    that the cards still show under it.
+    while Heron holds the PC from sleeping (rule 10's "in use").
+
+    **The span** is four choices built like History's (rule 21), "5 min", "1 h", "24 h" and
+    "7 days"; the one picked lies pressed in. The window opens on "5 min", the live view: a
+    sample every two seconds, evened out over ten seconds. The longer spans draw what was
+    written down, a sample a minute (the mean of the window's readings in it): a point at
+    least every four pixels, each the mean of its stretch of minutes and not evened out
+    further, and a gap wherever nothing was written down (the PC was off or asleep), never a
+    line across it. Over them "Memory in use" is waves too, in place of the dials: how full
+    each memory was, in the dials' colours, which the legend beside it names; the dials, a
+    card's warmth and its plate come back with "5 min". The times under the waves say the
+    span in words, "24 h ago", "18 h", "12 h", "6 h", "now"; where they do not all fit, the
+    first and "now". While what was written down is read, and where nothing was, the waves'
+    place says so in the softer ink. In a window under 700 pixels tall the panel is lower:
+    the waves lose their time labels (the heading says the span instead, "How busy, 24 h")
+    and the dials their totals, so that the cards still show under it.
 14. **Corners are rounder the larger a thing is**: 16 for the view, 12 for a card, 8 for a
     button, a field or a card's hollow, 6 for a plate in a hollow. What lies inside another
     thing is never rounder than it.
@@ -229,9 +242,10 @@ uses": the views of rule 12 and the Markdown of rule 20.
 - **Layout:** at the top of the wall the app's picture and name (with the light of rule 10
   beside it while something is in use), one line that says what is going on, and the two
   ways to something new: "Give an agent a task" and "History"; under them the panel, the
-  waves taking about three fifths of its width and the dials the rest. Then, when an agent
-  asks something, a row with one card for each question. Then three columns, one for each
-  way a thing can be kept apart from the rest of the PC; further right means further apart.
+  waves taking about three fifths of its width and the dials the rest, and under both, at the
+  left, the four choices of the span. Then, when an agent asks something, a row with one card
+  for each question. Then three columns, one for each way a thing can be kept apart from the
+  rest of the PC; further right means further apart.
   At the foot, the key. The view of a clicked thing is a navy sheet at the right, standing
   higher than the cards; in a window narrower than 1150 pixels it takes the place of the wall.
   The view of a sandbox or a Docker container lists what it may use as fields, with "Save
@@ -257,7 +271,11 @@ uses": the views of rule 12 and the Markdown of rule 20.
 - **The panel's numbers:** sampled every two seconds, 150 samples (five minutes) kept. How
   busy the processor is comes from `/proc/stat`; the cards from one `nvidia-smi` that keeps
   running and prints a line per card every two seconds (about 0.1 % of a core); the PC's
-  memory in use is what `/proc/meminfo` says programs could not get.
+  memory in use is what `/proc/meminfo` says programs could not get. A sample a minute is
+  kept for seven days in `~/.local/state/heron/samples/`: the window writes it while it is
+  open; while it is closed, the user timer `heron-sample.timer` runs `heron --sample`, which
+  reads them once (60 ms of processor time a minute, 0.1 % of a core) and stands aside
+  while a window writes (`src/samples.rs`).
 - **Sizes:** 13, 17 and 24 pixels. They are this far apart so that they can be told from
   one another, by eye and by `measure-look.py`.
 - **Typefaces:** Fredoka semibold; Nunito semibold, and extra bold for a card's first fact;
@@ -283,11 +301,12 @@ simulator from real data at twice the size, and halved, four pixels into one, be
 measured, since the measurer counts in the window's own pixels. The ones it last passed on
 are in `pictures/`.
 
-Ten tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
+Eleven tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
 ink on every ground it is used on, in both modes, at rest, under the pointer, pressed and in
 a card's hollow; in `src/app.rs`, one says which colour a thing gets for what it does, one
 that the switch puts the window in the other mode, one that the panel names each wave and
-each dial, two that deleting and changing ask first and that "No" sets nothing going, one
+each dial, one that a longer span draws what was written down and "5 min" brings the dials
+back, two that deleting and changing ask first and that "No" sets nothing going, one
 that the fold control folds a card without opening its view, and one that a dial opens its
 card and that the card closes by Close or a click beside it, but not by a click on it; in
 `src/app/history_view.rs`, one that a session an agent on the wall writes is listed under

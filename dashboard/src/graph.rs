@@ -1,6 +1,7 @@
 //! The drawings of the panel at the top of the wall: how busy the processor and the graphics
-//! cards were over the last five minutes, as waves of tinted glass, and how full a memory is,
-//! as a dial. The waves are kept in a cache and drawn again only when a new sample has come.
+//! cards were, as waves of tinted glass, over the last five minutes or over a longer span (and
+//! then how full their memories were too), and how full a memory is, as a dial. The waves are
+//! kept in a cache and drawn again only when a new sample has come.
 
 use iced::{
     Color, Point, Radians, Rectangle, Renderer, Theme, mouse,
@@ -10,12 +11,16 @@ use iced::{
 use crate::{
     look::{self, Square},
     model::Trace,
+    samples::Series,
 };
 
 /// How many samples the width of the waves holds: five minutes, one every two seconds.
 pub const SAMPLES: usize = 150;
 /// Room kept free around the waves for the bead on the newest value.
 const INSET: f32 = 5.0;
+/// How far apart the points of a wave over a longer span lie at least, in pixels: its minutes
+/// are thinned to as many as fit.
+const SPACING: f32 = 4.0;
 /// How thick a dial's ring is: thin enough to leave room inside for the number.
 const RING: f32 = 6.0;
 
@@ -38,6 +43,29 @@ impl<Message> canvas::Program<Message> for Waves<'_> {
     }
 }
 
+/// How busy or how full each of `series` was over a span longer than five minutes, as
+/// overlapping waves like those of the last five minutes, thinned to the width. Where nothing
+/// was recorded a wave has a gap. Each wave is in the colour of what it is of: pink the
+/// processor or the PC's memory, then a colour for each card by its number.
+pub struct Stretch<'a> {
+    pub series: &'a [Series],
+    pub cache: &'a Cache,
+}
+
+impl<Message> canvas::Program<Message> for Stretch<'_> {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+        vec![self.cache.draw(renderer, bounds.size(), |frame| {
+            grid(frame);
+            for series in self.series {
+                let colour = look::TRACES[series.card.map_or(0, |card| card as usize + 1) % look::TRACES.len()];
+                stretch(frame, &series.values, colour);
+            }
+        })]
+    }
+}
+
 /// Faint lines at no work, a quarter, a half and three quarters busy, so that the waves stand
 /// on a floor.
 fn grid(frame: &mut Frame) {
@@ -50,11 +78,8 @@ fn grid(frame: &mut Frame) {
     }
 }
 
-/// One wave of tinted glass: a smooth line through the values evened out; under it a body in
-/// the wave's colour, clear enough to see the other waves through, strongest near the line and
-/// fading to nothing at the floor; a soft sheen just under the line, where the light it catches
-/// shows inside the glass; the line itself as the bright rim of the glass; and a bead on the
-/// newest value. No glow: nothing is drawn outside the glass.
+/// One wave of the last five minutes: a piece of glass through the values evened out, a sample
+/// every two seconds, the newest at the right edge with its bead.
 fn wave(frame: &mut Frame, percent: &[u8], colour: Color) {
     if percent.len() < 2 {
         return;
@@ -71,8 +96,46 @@ fn wave(frame: &mut Frame, percent: &[u8], colour: Color) {
             Point::new(x, bottom - (bottom - top) * value / 100.0)
         })
         .collect();
+    glass(frame, &points, colour, true);
+}
+
+/// The waves of one thing over a longer span: its minutes thinned to the width, and a piece of
+/// glass for each stretch of them in which something was recorded. A lone point is a short
+/// flat piece as wide as the space between two points. The bead is on the newest value when
+/// that is at the right edge. The values are not evened out: each is already a mean.
+fn stretch(frame: &mut Frame, values: &[Option<f32>], colour: Color) {
+    let size = frame.size();
+    let (top, bottom, right) = (INSET, size.height - INSET, size.width - INSET);
+    let values = thinned(values, (right / SPACING) as usize + 1);
+    if values.len() < 2 {
+        return;
+    }
+    let step = right / (values.len() - 1) as f32;
+    let height = |value: f32| bottom - (bottom - top) * value.clamp(0.0, 100.0) / 100.0;
+    for (start, run) in runs(&values) {
+        let mut points: Vec<Point> = (start..)
+            .zip(&run)
+            .map(|(at, &value)| Point::new(at as f32 * step, height(value)))
+            .collect();
+        if let [lone] = points[..] {
+            points = vec![
+                Point::new((lone.x - step / 2.0).max(0.0), lone.y),
+                Point::new((lone.x + step / 2.0).min(right), lone.y),
+            ];
+        }
+        glass(frame, &points, colour, start + run.len() == values.len());
+    }
+}
+
+/// One piece of tinted glass through `points`, two or more: a smooth line; under it a body in
+/// the wave's colour, clear enough to see the other waves through, strongest near the line and
+/// fading to nothing at the floor; a soft sheen just under the line, where the light it catches
+/// shows inside the glass; the line itself as the bright rim of the glass; and, with `bead`, a
+/// bead on the newest value. No glow: nothing is drawn outside the glass.
+fn glass(frame: &mut Frame, points: &[Point], colour: Color, bead: bool) {
+    let bottom = frame.size().height - INSET;
     let (oldest, newest) = (points[0], points[points.len() - 1]);
-    let line = Path::new(|builder| curve(builder, &points));
+    let line = Path::new(|builder| curve(builder, points));
     let stroke = |width: f32, colour: Color| Stroke {
         line_join: LineJoin::Round,
         ..Stroke::default()
@@ -81,7 +144,7 @@ fn wave(frame: &mut Frame, percent: &[u8], colour: Color) {
             .with_line_cap(LineCap::Round)
     };
     let body = Path::new(|builder| {
-        curve(builder, &points);
+        curve(builder, points);
         builder.line_to(Point::new(newest.x, bottom));
         builder.line_to(Point::new(oldest.x, bottom));
         builder.close();
@@ -98,9 +161,44 @@ fn wave(frame: &mut Frame, percent: &[u8], colour: Color) {
     let sheen = Path::new(|builder| curve(builder, &lower));
     frame.stroke(&sheen, stroke(5.0, Color::WHITE.scale_alpha(0.10)));
     frame.stroke(&line, stroke(1.5, look::lighter(colour)));
-    let bead = Path::circle(newest, 3.5);
-    frame.fill(&bead, look::lighter(colour));
-    frame.stroke(&bead, stroke(1.5, Color::WHITE.scale_alpha(0.85)));
+    if bead {
+        let bead = Path::circle(newest, 3.5);
+        frame.fill(&bead, look::lighter(colour));
+        frame.stroke(&bead, stroke(1.5, Color::WHITE.scale_alpha(0.85)));
+    }
+}
+
+/// `values` thinned to at most `points`, each the mean of the values of its stretch of
+/// minutes, the stretches as long as each other give or take one. A stretch in which nothing
+/// was recorded stays `None`: thinning never closes a gap.
+pub fn thinned(values: &[Option<f32>], points: usize) -> Vec<Option<f32>> {
+    let length = values.len();
+    if length <= points {
+        return values.to_vec();
+    }
+    (0..points)
+        .map(|at| {
+            let stretch = &values[at * length / points..(at + 1) * length / points];
+            let (sum, count) = stretch
+                .iter()
+                .flatten()
+                .fold((0.0, 0), |(sum, count), value| (sum + value, count + 1));
+            (count > 0).then(|| sum / count as f32)
+        })
+        .collect()
+}
+
+/// The stretches of `values` with no gap in them: where each starts, and its values.
+fn runs(values: &[Option<f32>]) -> Vec<(usize, Vec<f32>)> {
+    let mut runs: Vec<(usize, Vec<f32>)> = Vec::new();
+    for (at, value) in values.iter().enumerate() {
+        match (value, runs.last_mut()) {
+            (None, _) => {}
+            (Some(value), Some((start, run))) if *start + run.len() == at => run.push(*value),
+            (Some(value), _) => runs.push((at, vec![*value])),
+        }
+    }
+    runs
 }
 
 /// The values evened out for drawing: each one the weighted mean of itself and the two samples
@@ -282,5 +380,57 @@ mod tests {
             }
         }
         assert!(smoothed(&percent).iter().all(|value| (0.0..=100.0).contains(value)));
+    }
+
+    #[test]
+    fn a_long_span_is_thinned_to_the_means_of_its_stretches_and_keeps_its_gaps() {
+        // A day of minutes: busy for the first six hours, nothing recorded for the next six
+        // (the PC was off), then half busy.
+        let day: Vec<Option<f32>> = (0..1440)
+            .map(|minute| match minute {
+                0..360 => Some(100.0),
+                360..720 => None,
+                _ => Some(50.0),
+            })
+            .collect();
+        let thin = thinned(&day, 8);
+        assert_eq!(
+            thin,
+            [
+                Some(100.0),
+                Some(100.0),
+                None,
+                None,
+                Some(50.0),
+                Some(50.0),
+                Some(50.0),
+                Some(50.0)
+            ]
+        );
+        // A stretch with a little recorded in it is the mean of what was.
+        let mut sparse = vec![None; 60];
+        sparse[7] = Some(30.0);
+        sparse[9] = Some(10.0);
+        assert_eq!(thinned(&sparse, 6)[0], Some(20.0));
+        assert_eq!(thinned(&sparse, 6)[1..], [None; 5]);
+        // What fits is drawn as it is.
+        assert_eq!(thinned(&sparse, 60), sparse);
+
+        // The waves break where nothing was recorded, and a lone minute is a piece of its own.
+        assert_eq!(
+            runs(&[
+                None,
+                Some(1.0),
+                Some(2.0),
+                None,
+                Some(3.0),
+                None,
+                None,
+                Some(4.0),
+                Some(5.0)
+            ]),
+            [(1, vec![1.0, 2.0]), (4, vec![3.0]), (7, vec![4.0, 5.0])]
+        );
+        assert!(runs(&[None, None]).is_empty());
     }
 }

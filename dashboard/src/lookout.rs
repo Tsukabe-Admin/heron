@@ -4,7 +4,8 @@
 //! Incus, Docker and Tern tell when something changes (see `sources::feed`), so they are
 //! asked only then; so are the agents Heron started, whose keepers write a new report on
 //! every change. What has no such feed is looked at every few seconds: the process table,
-//! Ollama, and the numbers that move by themselves (how busy things are).
+//! Ollama, and the numbers that move by themselves (how busy things are). Those numbers are
+//! also written down, a sample a minute, for the panel's longer spans (see `samples`).
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -25,6 +26,7 @@ use iced::futures::channel::mpsc;
 
 use crate::{
     model::{Gauge, Meter, Sight, SourceState, Trace},
+    samples::{self, Recorder, Store},
     sight::{self, Facts, Load},
     sources::{
         docker, feed, gpu, ollama, omp,
@@ -125,6 +127,8 @@ const FEEDS: [(Src, &str, &[&str]); 3] = [
 pub enum Update {
     Sight(Sight),
     Log(Vec<audit::Entry>),
+    /// A minute is over, and has been written down by this window or another.
+    Recorded,
 }
 
 /// Builds the stream for `Subscription::run_with`. The thread ends when the window closes.
@@ -152,6 +156,7 @@ fn run(sender: &mpsc::UnboundedSender<Update>) {
         }
     });
     lookout.cards_feed = Some(cards);
+    lookout.recorder = Store::real().ok().map(Recorder::new);
     let mut log = audit::Tail::of_log(BACKLOG_BYTES).ok();
     let mut news: HashSet<Src> = ALL.into();
     let mut shown = None;
@@ -180,6 +185,9 @@ fn run(sender: &mpsc::UnboundedSender<Update>) {
                     return;
                 }
             }
+        }
+        if std::mem::take(&mut lookout.recorded) && sender.unbounded_send(Update::Recorded).is_err() {
+            return;
         }
         match pokes.recv_timeout(TICK) {
             Ok(source) => {
@@ -253,6 +261,10 @@ struct Lookout {
     /// How busy the processor and each card were, one value per sample, oldest first.
     processor_busy: VecDeque<u8>,
     cards_busy: BTreeMap<u32, VecDeque<u8>>,
+    /// Writes a sample a minute while the window is open; `None` for one look and in tests.
+    recorder: Option<Recorder>,
+    /// A minute was written down since the window was last told.
+    recorded: bool,
 }
 
 impl Lookout {
@@ -279,6 +291,8 @@ impl Lookout {
             processor_then: None,
             processor_busy: VecDeque::new(),
             cards_busy: BTreeMap::new(),
+            recorder: None,
+            recorded: false,
         })
     }
 
@@ -439,9 +453,11 @@ impl Lookout {
     }
 
     /// One sample, taken `at`: how busy the processor and the cards are now, and how much
-    /// memory is in use. The processor is told by its time since the sample before.
+    /// memory is in use. The processor is told by its time since the sample before. What was
+    /// read goes to the recorder too.
     fn sample(&mut self, at: Instant) {
-        self.memory = procs::memory().map(|(used, all)| Meter::new(Gauge::Ram, "RAM", used, all));
+        let memory = procs::memory();
+        self.memory = memory.map(|(used, all)| Meter::new(Gauge::Ram, "RAM", used, all));
         if let Some(feed) = &self.cards_feed {
             for card in feed.try_iter() {
                 self.cards.insert(card.index, (card, at));
@@ -454,15 +470,36 @@ impl Lookout {
         let cards = &self.cards;
         self.cards_busy.retain(|index, _| cards.contains_key(index));
         let now = procs::processor();
-        if let (Some((worked, all)), Some((worked_then, all_then))) = (now, self.processor_then)
-            && all > all_then
-        {
-            let busy = worked.saturating_sub(worked_then) * 100 / (all - all_then);
-            keep(&mut self.processor_busy, busy.min(100) as u8);
+        let busy = match (now, self.processor_then) {
+            (Some((worked, all)), Some((worked_then, all_then))) if all > all_then => {
+                Some((worked.saturating_sub(worked_then) * 100 / (all - all_then)).min(100) as u8)
+            }
+            _ => None,
+        };
+        if let Some(busy) = busy {
+            keep(&mut self.processor_busy, busy);
         }
         self.processor_then = now;
         for (card, _) in self.cards.values() {
             keep(self.cards_busy.entry(card.index).or_default(), card.busy_percent);
+        }
+        if let Some(recorder) = &mut self.recorder {
+            let reading = samples::Reading {
+                processor: busy,
+                ticks: now.map(|(worked, all)| [worked, all]),
+                ram: memory.map(|(used, total)| samples::Memory { used, total }),
+                cards: self
+                    .cards
+                    .values()
+                    .map(|(card, _)| samples::Card {
+                        card: card.index,
+                        busy: card.busy_percent,
+                        used: card.used_mib,
+                        total: card.total_mib,
+                    })
+                    .collect(),
+            };
+            self.recorded |= recorder.add(SystemTime::now(), reading);
         }
     }
 

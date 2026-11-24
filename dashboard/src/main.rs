@@ -13,7 +13,9 @@
 //! view open, `--task` with the view where a task for a new agent is written, and `--history`
 //! with History: `--history usage` and `--history sandboxes` on those tabs (`--log` is the
 //! second), `--history search <words>` with what the words find, and `--history <file>` with
-//! the session kept in that file open.
+//! the session kept in that file open. `--sample` writes down how busy and how full this PC was
+//! over the last minute, for the panel's longer spans, unless the window does that itself: the
+//! user timer `heron-sample.timer` runs it each minute.
 
 mod app;
 mod awake;
@@ -31,6 +33,7 @@ mod model;
 mod notify;
 mod past;
 mod prose;
+mod samples;
 mod sight;
 mod sources;
 mod switches;
@@ -50,6 +53,7 @@ fn main() -> iced::Result {
         })),
         ["--view", name] => Some(view_of(name).map(|json| println!("{json}"))),
         ["--worker", id, folder, harness, model] => Some(worker::keep(id, folder, harness, model)),
+        ["--sample"] => Some(samples::take()),
         _ => None,
     };
     match done {
