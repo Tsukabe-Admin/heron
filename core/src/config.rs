@@ -20,6 +20,15 @@ pub struct Budget {
     pub max_disk_gib: u32,
 }
 
+/// What the reap timer does with a sandbox nobody uses.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Idle {
+    /// Minutes with no tool call and no command running in it, after which a running sandbox is
+    /// stopped; 0 never stops one.
+    pub stop_after_minutes: u32,
+}
+
 /// A container shares the host's kernel and starts in a second or two. A virtual machine runs
 /// its own kernel behind the hypervisor and takes its whole memory when it starts.
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
@@ -89,19 +98,23 @@ impl Template {
         let mut argv: Vec<String> = self.shell.iter().map(|arg| arg.replace("{secs}", &secs)).collect();
         argv.push(match self.command_as {
             CommandAs::Plain => command,
-            CommandAs::PowershellBase64 => {
-                let utf16: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
-                BASE64.encode(utf16)
-            }
+            CommandAs::PowershellBase64 => powershell_encoded(&command),
         });
         argv
     }
+}
+
+/// `script` as PowerShell's `-EncodedCommand` takes it: base64 of its UTF-16 text.
+pub fn powershell_encoded(script: &str) -> String {
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    BASE64.encode(utf16)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub budget: Budget,
+    pub idle: Idle,
     templates: BTreeMap<String, Template>,
 }
 

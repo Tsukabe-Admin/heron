@@ -1,19 +1,27 @@
 //! Changing what a sandbox or a Docker container may use, and deleting one, from the window;
-//! taking, restoring and deleting a sandbox's snapshots; opening a shell in a machine. The
-//! window asks first where something is lost; this only does it, and writes each into the
-//! action log, so that "What agents did in sandboxes" also says what was done from the window.
+//! stopping, starting, pausing and resuming a sandbox; taking, restoring and deleting its
+//! snapshots; copying a file out of it; opening a shell in a machine. The window asks first
+//! where something is lost; this only does it, and writes each into the action log, so that
+//! "What agents did in sandboxes" also says what was done from the window.
 
 use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
-use heron_core::{audit, config::Config, incus};
+use heron_core::{
+    audit,
+    config::Config,
+    incus::{self, Rest},
+};
 use serde_json::{Map, Value, json};
 
-use crate::{sight, sources::workers};
+use crate::{look, sight, sources::workers};
 
 /// What the window's own entries in the action log go by, where an agent's go by its program.
 pub const CLIENT: &str = "heron window";
@@ -253,6 +261,118 @@ pub fn snapshot(sandbox: &str, deed: &Snapshot) -> Result<String> {
                 Ok(format!("Deleted the snapshot {name}."))
             },
         ),
+    }
+}
+
+/// What is done to a whole sandbox from the window. Stop is asked about first; the others lose
+/// nothing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Power {
+    /// What runs in it ends, its files stay; it stays stopped until someone starts it.
+    Stop,
+    Start,
+    /// Everything in it stops where it is, and it keeps its memory.
+    Pause,
+    Resume,
+}
+
+/// Does `power` to the sandbox `sandbox` and says in a few words what was done.
+pub fn power(sandbox: &str, power: Power) -> Result<String> {
+    let (tool, what) = match power {
+        Power::Stop => ("stop", "stop the sandbox"),
+        Power::Start => ("start", "start the sandbox"),
+        Power::Pause => ("pause", "pause the sandbox"),
+        Power::Resume => ("resume", "resume the sandbox"),
+    };
+    logged(tool, sandbox, what, || {
+        let runtime = runtime()?;
+        let done = match power {
+            Power::Stop => {
+                runtime.block_on(incus::stop(sandbox, Rest::ByYou))?;
+                "Stopped. Its files are kept, and it stays stopped until you start it."
+            }
+            Power::Start => {
+                runtime.block_on(incus::start(sandbox))?;
+                "Started."
+            }
+            Power::Pause => {
+                runtime.block_on(incus::pause(sandbox))?;
+                "Paused. It still holds its memory; an agent's next call resumes it."
+            }
+            Power::Resume => {
+                runtime.block_on(incus::resume(sandbox))?;
+                "Resumed."
+            }
+        };
+        Ok(done.to_owned())
+    })
+}
+
+/// Copies the file `path` of the sandbox `sandbox` into `~/Downloads/heron/<sandbox>/`, never
+/// over a file there, and says where it went.
+pub fn copy_out(sandbox: &str, path: &str) -> Result<String> {
+    logged("copy_out", sandbox, &format!("copy {path} to Downloads"), || {
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        let folder = PathBuf::from(home).join("Downloads/heron").join(sandbox);
+        let placed = copy_to(&folder, path, |to| {
+            let to = to.to_str().context("the Downloads folder's path is not text")?;
+            let out = Command::new("incus")
+                .args(incus::pull_line(sandbox, path, to)?)
+                .stdin(Stdio::null())
+                .output()
+                .context("could not run `incus`")?;
+            if !out.status.success() {
+                let said = String::from_utf8_lossy(&out.stderr);
+                bail!("{}", said.trim().trim_start_matches("Error: "));
+            }
+            Ok(())
+        })?;
+        Ok(format!("Copied to {}.", look::short_path(&placed.to_string_lossy())))
+    })
+}
+
+/// Puts the file `pull` writes into `folder`, by the last part of `path`, never over a file that
+/// is there: `notes.txt`, else `notes (2).txt`, `notes (3).txt`… It is pulled to a hidden name
+/// first and then linked to the first free name, which fails rather than replace anything.
+fn copy_to(folder: &Path, path: &str, pull: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
+    // A Linux name may hold a backslash; only a Windows path is split at one.
+    let mut parts = match path.starts_with('/') {
+        true => path.rsplit(['/'].as_slice()),
+        false => path.rsplit(['/', '\\'].as_slice()),
+    };
+    let name = parts
+        .next()
+        .filter(|name| !matches!(*name, "" | "." | ".."))
+        .context("that is not the path of a file")?;
+    fs::create_dir_all(folder).with_context(|| format!("could not make {}", folder.display()))?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let part = folder.join(format!(".{name}.{}-{stamp}.part", std::process::id()));
+    if let Err(error) = pull(&part) {
+        let _ = fs::remove_file(&part);
+        return Err(error);
+    }
+    let mut number = 1;
+    let placed = loop {
+        let candidate = folder.join(numbered(name, number));
+        match fs::hard_link(&part, &candidate) {
+            Ok(()) => break Ok(candidate),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => number += 1,
+            Err(error) => break Err(error),
+        }
+    };
+    let _ = fs::remove_file(&part);
+    placed.with_context(|| format!("could not put the copy in {}", folder.display()))
+}
+
+/// `name` with `number` before its extension, from 2 on: `notes (2).txt`, `.bashrc (2)`.
+fn numbered(name: &str, number: u32) -> String {
+    match (number, name.rfind('.').filter(|&dot| dot > 0)) {
+        (1, _) => name.to_owned(),
+        (_, Some(dot)) => format!("{} ({number}){}", &name[..dot], &name[dot..]),
+        (_, None) => format!("{name} ({number})"),
     }
 }
 
@@ -634,5 +754,39 @@ mod tests {
         let none = br#"{"clients": [{"conn": 7, "kind": "script"}], "sessions": [{"name": "test"}]}"#;
         assert!(!shows_a_window(none));
         assert!(!shows_a_window(b"tern inspect: no Tern is running"));
+    }
+
+    /// A copy out of a sandbox goes in by its own name, or with a number when that name is
+    /// taken; nothing in the folder is ever written over, and a failed pull leaves nothing.
+    #[test]
+    fn a_copy_never_writes_over_a_file_and_takes_the_next_free_number() {
+        let folder = std::env::temp_dir().join(format!("heron-copy-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let pulled = |text: &'static str| move |to: &Path| Ok(fs::write(to, text)?);
+        let first = copy_to(&folder, "/root/notes.txt", pulled("one")).unwrap();
+        let second = copy_to(&folder, "/root/notes.txt", pulled("two")).unwrap();
+        let third = copy_to(&folder, r"C:\out\notes.txt", pulled("three")).unwrap();
+        assert_eq!(
+            [&first, &second, &third].map(|path| path.file_name().unwrap().to_string_lossy().into_owned()),
+            ["notes.txt", "notes (2).txt", "notes (3).txt"]
+        );
+        assert_eq!(fs::read_to_string(&first).unwrap(), "one");
+        assert_eq!(fs::read_to_string(&third).unwrap(), "three");
+        // A backslash is part of a Linux name.
+        let odd = copy_to(&folder, r"/tmp/odd\name", pulled("odd")).unwrap();
+        assert_eq!(odd.file_name().unwrap(), r"odd\name");
+        let failed = copy_to(&folder, "/root/gone.txt", |_| bail!("no such file"));
+        assert_eq!(failed.unwrap_err().to_string(), "no such file");
+        assert!(copy_to(&folder, "/root/", pulled("x")).is_err());
+        let mut left: Vec<String> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["notes (2).txt", "notes (3).txt", "notes.txt", r"odd\name"]);
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(numbered(".bashrc", 2), ".bashrc (2)");
+        assert_eq!(numbered("Makefile", 3), "Makefile (3)");
+        assert_eq!(numbered("a.tar.gz", 2), "a.tar (2).gz");
     }
 }

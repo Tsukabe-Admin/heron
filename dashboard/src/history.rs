@@ -6,7 +6,10 @@
 
 use std::time::{Duration, SystemTime};
 
-use heron_core::audit::{Entry, Event};
+use heron_core::{
+    audit::{Entry, Event},
+    incus,
+};
 use serde_json::Value;
 
 use crate::change;
@@ -182,7 +185,10 @@ impl History {
     /// window is not: the person who does it watches it in the window.
     pub fn running_in<'a>(&'a self, env_id: &'a str, now: SystemTime) -> Option<&'a Action> {
         self.of(env_id).find_map(|item| match item {
-            Item::Action(action) if !action.by_window && action.is_running(now) => Some(action),
+            // Nor is the reap timer's stop of a sandbox nothing used.
+            Item::Action(action) if !action.by_window && action.tool != incus::IDLE_STOP && action.is_running(now) => {
+                Some(action)
+            }
             _ => None,
         })
     }
@@ -247,6 +253,10 @@ fn describe(tool: &str, arguments: &Value, by_window: bool) -> String {
         "read_file" => format!("read {}", word("path")),
         "snapshot" => format!("save snapshot {}", word("name")),
         "restore" => format!("go back to snapshot {}", word("name")),
+        incus::IDLE_STOP => format!(
+            "stopped: nothing used it for {} min",
+            arguments.get("minutes").and_then(Value::as_u64).unwrap_or_default()
+        ),
         other => other.replace('_', " "),
     }
 }
@@ -384,6 +394,22 @@ mod tests {
         assert_eq!(running, Some("f"));
         history.absorb(vec![entry(8, json!({"event": "result", "call_id": "f", "tool": "snapshot", "env_id": "e", "ok": true, "ms": 900, "summary": "created snapshot mine of e"}))]);
         assert!(history.running_in("e", at(9)).is_none());
+    }
+
+    /// The reap timer's stop of a sandbox nothing used says how long it was unused, and is never
+    /// a command running in it, not even before its result is written.
+    #[test]
+    fn the_timer_s_stop_of_an_unused_sandbox_says_so_and_is_no_command() {
+        let mut history = History::default();
+        history.absorb(vec![entry(
+            1,
+            json!({"event": "call", "call_id": "a", "session": "reaper", "client": "heron reap timer", "tool": incus::IDLE_STOP, "arguments": {"env_id": "e", "minutes": 30}}),
+        )]);
+        let Some(Item::Action(stop)) = history.of("e").next() else {
+            panic!("the stop is not in the sandbox's story");
+        };
+        assert_eq!(stop.what, "stopped: nothing used it for 30 min");
+        assert!(history.running_in("e", at(2)).is_none());
     }
 
     #[test]

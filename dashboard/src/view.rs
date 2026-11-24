@@ -1,6 +1,6 @@
 //! What the view of one item shows beyond the item itself: a virtual machine's screen, a
-//! container's console or log, a sandbox's snapshots, a model runtime's models, the graphics
-//! cards, an agent's latest deeds.
+//! container's console or log, a sandbox's snapshots, why it rests, its ports and its files,
+//! a model runtime's models, the graphics cards, an agent's latest deeds.
 //!
 //! Each is read only while its view is open: the thread that reads it starts when the view
 //! opens and ends when it closes.
@@ -10,12 +10,12 @@ use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
     thread,
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use heron_core::incus;
 use iced::futures::channel::mpsc;
 
@@ -33,6 +33,10 @@ const INCUS_SOCKET: &str = "/var/lib/incus/unix.socket";
 const LINES: usize = 60;
 /// How many of an agent's deeds are shown.
 const DEEDS: usize = 40;
+/// How much of a file a sandbox's view shows.
+pub const FILE_START: usize = 64 * 1024;
+/// The ports the system of a Linux guest listens on by itself: no page anybody made is on them.
+const SYSTEM_PORTS: [u16; 13] = [22, 53, 67, 68, 111, 123, 137, 138, 139, 445, 631, 5353, 5355];
 
 /// Something a view wants to watch.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, serde::Serialize)]
@@ -69,6 +73,22 @@ pub enum Want {
     Snapshots {
         name: String,
     },
+    /// What Heron knows of a sandbox of its own beyond its card: why it rests, and the ports it
+    /// listens on.
+    Sandbox {
+        name: String,
+    },
+    /// What a folder of a sandbox holds; `windows`: the sandbox runs Windows.
+    Folder {
+        name: String,
+        path: String,
+        windows: bool,
+    },
+    /// The start of a file of a sandbox.
+    File {
+        name: String,
+        path: String,
+    },
     /// What an agent's session says: what it did last, its model, what it said last.
     Session {
         session_file: String,
@@ -87,6 +107,15 @@ pub enum Seen {
     Cards(Vec<gpu::Card>),
     /// A sandbox's snapshots, newest first.
     Snapshots(Vec<incus::Snapshot>),
+    Sandbox(Sandbox),
+    /// What a folder holds: folders first, then files, each by name.
+    Folder(Vec<Entry>),
+    /// The first `FILE_START` bytes of a file, as text, or `None` when it is not text; and
+    /// whether there is more of it.
+    File {
+        text: Option<String>,
+        more: bool,
+    },
     /// What an agent did last, oldest first, and its model and last words.
     Session {
         deeds: Vec<omp::Deed>,
@@ -124,6 +153,7 @@ impl Want {
                 // Only the sandboxes of Heron's own project are the window's to change.
                 if let Some(Ending::Sandbox { name }) = &item.ending {
                     wants.push(Self::Snapshots { name: name.clone() });
+                    wants.push(Self::Sandbox { name: name.clone() });
                 }
                 wants
             }
@@ -158,8 +188,14 @@ impl Want {
             | Self::Runtime { .. }
             | Self::Holders(_)
             | Self::Snapshots { .. } => Duration::from_secs(2),
+            // Its ports are read with a command in it: every few seconds is enough.
+            Self::Sandbox { .. } => Duration::from_secs(3),
             // It changes only when it is changed, from here or by hand.
             Self::DockerLimits { .. } => Duration::from_secs(5),
+            // A file or a folder changes when an agent works in it.
+            Self::File { .. } | Self::Folder { windows: false, .. } => Duration::from_secs(5),
+            // PowerShell takes a second of the guest's processor to start.
+            Self::Folder { windows: true, .. } => Duration::from_secs(15),
         }
     }
 
@@ -183,6 +219,11 @@ impl Want {
             ))
             .and_then(|answer| snapshots(&answer))
             .map(Seen::Snapshots),
+            Self::Sandbox { name } => sandbox(name).map(Seen::Sandbox),
+            Self::Folder { name, path, windows } => incus::folder_line(name, path, *windows)
+                .and_then(|line| incus_out(&line))
+                .map(|printed| Seen::Folder(entries(&printed))),
+            Self::File { name, path } => file_start(name, path),
             Self::Session { session_file } => Ok(Seen::Session {
                 deeds: omp::latest(session_file, DEEDS),
                 words: omp::last_words(session_file),
@@ -268,6 +309,143 @@ fn snapshots(answer: &[u8]) -> Result<Vec<incus::Snapshot>> {
     let mut snapshots = answer.metadata;
     snapshots.sort_by_key(|snapshot| std::cmp::Reverse(snapshot.taken()));
     Ok(snapshots)
+}
+
+/// What Heron knows of a sandbox of its own beyond its card, while its view is open.
+#[derive(Clone, PartialEq, Debug, serde::Serialize)]
+pub struct Sandbox {
+    /// Why Heron stopped it, while it is stopped.
+    pub rest: Option<incus::Rest>,
+    pub windows: bool,
+    /// Its address on the bridge this PC shares with it, when it has a network.
+    pub address: Option<String>,
+    /// The TCP ports it listens on that this PC can reach, other than the system's own: read
+    /// only while it runs Linux and has an address. Or why they could not be read.
+    pub ports: Result<Vec<u16>, String>,
+}
+
+/// One entry of a folder of a sandbox.
+#[derive(Clone, PartialEq, Debug, serde::Serialize)]
+pub struct Entry {
+    pub name: String,
+    pub folder: bool,
+    /// Its size in bytes; none for a folder, where it says nothing of what the folder holds.
+    pub bytes: Option<u64>,
+    /// When it last changed, in seconds since 1970.
+    pub changed: Option<u64>,
+}
+
+/// What Heron knows of its sandbox `name`, from Incus; and the ports it listens on, read with
+/// `ss` in it.
+fn sandbox(name: &str) -> Result<Sandbox> {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        metadata: incus::Instance,
+    }
+    let answer = incus_get(&format!("/1.0/instances/{name}?recursion=1&project={}", incus::PROJECT))?;
+    let Answer { metadata: instance } =
+        serde_json::from_slice(&answer).context("Incus's answer is not the sandbox it was asked for")?;
+    let address = instance.address().map(str::to_owned);
+    let ports = match instance.is_running() && !instance.is_windows() && address.is_some() {
+        true => incus::listening_line(name)
+            .and_then(|line| incus_out(&line))
+            .map(|printed| ports(&printed))
+            .map_err(|error| format!("{error:#}")),
+        false => Ok(Vec::new()),
+    };
+    Ok(Sandbox {
+        rest: instance.rest(),
+        windows: instance.is_windows(),
+        address,
+        ports,
+    })
+}
+
+/// The ports in what `ss -ltnH` printed that this PC can reach, past the guest's loopback, and
+/// that its system does not keep for itself: each once, lowest first.
+fn ports(printed: &[u8]) -> Vec<u16> {
+    let mut ports: Vec<u16> = String::from_utf8_lossy(printed)
+        .lines()
+        .filter_map(|line| {
+            // "LISTEN 0 4096 0.0.0.0:3000 0.0.0.0:*": the fourth column is where it listens.
+            let (host, port) = line.split_whitespace().nth(3)?.rsplit_once(':')?;
+            let loopback = host.starts_with("127.") || host.starts_with("[::ffff:127.") || host == "[::1]";
+            let port = port.parse().ok()?;
+            (!loopback && !host.ends_with("%lo") && !SYSTEM_PORTS.contains(&port)).then_some(port)
+        })
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+/// The entries of a folder, as `incus::folder_line` printed them: folders first, then files,
+/// each by name, as a person sorts them.
+fn entries(printed: &[u8]) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = printed
+        .split(|byte| *byte == 0)
+        .filter_map(|record| {
+            let record = String::from_utf8_lossy(record);
+            let mut fields = record.splitn(4, '\t');
+            let (kind, bytes, changed, name) = (fields.next()?, fields.next()?, fields.next()?, fields.next()?);
+            let folder = kind == "d";
+            Some(Entry {
+                name: name.to_owned(),
+                folder,
+                bytes: bytes.parse().ok().filter(|_| !folder),
+                // `find` says it to the nanosecond.
+                changed: changed.split('.').next()?.parse().ok(),
+            })
+        })
+        .collect();
+    entries.sort_by_cached_key(|entry| (!entry.folder, entry.name.to_lowercase()));
+    entries
+}
+
+/// The first `FILE_START` bytes of the file `path` of the sandbox `name`, as text when it is.
+fn file_start(name: &str, path: &str) -> Result<Seen> {
+    let mut pull = Command::new("incus")
+        .args(incus::pull_line(name, path, "-")?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("could not run `incus`")?;
+    let mut start = Vec::new();
+    let read = pull.stdout.take().context("no output to read")?;
+    read.take(FILE_START as u64 + 1).read_to_end(&mut start)?;
+    let more = start.len() > FILE_START;
+    if more {
+        // The rest is not wanted; the pull's exit code then says nothing.
+        let _ = pull.kill();
+    }
+    let mut said = String::new();
+    if let Some(mut errors) = pull.stderr.take() {
+        let _ = errors.read_to_string(&mut said);
+    }
+    let status = pull.wait()?;
+    if !more && !status.success() {
+        bail!("{}", said.trim().trim_start_matches("Error: "));
+    }
+    start.truncate(FILE_START);
+    // A NUL byte is never part of text.
+    let text = (!start.contains(&0)).then(|| String::from_utf8_lossy(&start).into_owned());
+    Ok(Seen::File { text, more })
+}
+
+/// Runs `incus` with `line`, made by `heron_core::incus`: what it printed, or Incus's own words
+/// when it printed nothing and failed. A listing can fail for one entry and still list the rest.
+fn incus_out(line: &[String]) -> Result<Vec<u8>> {
+    let out = Command::new("incus")
+        .args(line)
+        .stdin(Stdio::null())
+        .output()
+        .context("could not run `incus`")?;
+    if !out.status.success() && out.stdout.is_empty() {
+        let said = String::from_utf8_lossy(&out.stderr);
+        bail!("{}", said.trim().trim_start_matches("Error: "));
+    }
+    Ok(out.stdout)
 }
 
 /// The last lines a command prints, on either of its outputs, as plain text.
@@ -368,14 +546,15 @@ mod tests {
         );
         // A machine that is off has no screen and no console to show.
         assert!(Want::of(&item(Isolation::Vm, false, incus())).is_empty());
-        // A sandbox of Heron's has its snapshots, also while it is off.
+        // A sandbox of Heron's has its snapshots and why it rests, also while it is off.
         let sandbox = |running| Item {
             ending: Some(Ending::Sandbox { name: "win".to_owned() }),
             ..item(Isolation::Container, running, incus())
         };
         let snapshots = Want::Snapshots { name: "win".to_owned() };
-        assert_eq!(Want::of(&sandbox(true)), [console, snapshots.clone()]);
-        assert_eq!(Want::of(&sandbox(false)), [snapshots]);
+        let rest = Want::Sandbox { name: "win".to_owned() };
+        assert_eq!(Want::of(&sandbox(true)), [console, snapshots.clone(), rest.clone()]);
+        assert_eq!(Want::of(&sandbox(false)), [snapshots, rest]);
         // A model runtime the window knows how to ask is asked about its models; any other
         // program on a card shows the cards alone.
         let runtime = |runtime: &str| Detail::Model {
@@ -397,6 +576,42 @@ mod tests {
             Want::of(&item(Isolation::Process, true, runtime("python"))),
             [Want::Cards]
         );
+    }
+
+    /// A port is offered when this PC can reach it and something other than the guest's own
+    /// system listens on it; once, however many addresses it listens on.
+    #[test]
+    fn only_ports_this_pc_can_reach_and_the_system_does_not_keep_are_offered() {
+        // As `ss -ltnH` printed it in a Debian 13 sandbox on 2026-11-23, with a few more.
+        let printed = b"LISTEN 0      4096   127.0.0.53%lo:53   0.0.0.0:*
+LISTEN 0      4096         0.0.0.0:5355 0.0.0.0:*
+LISTEN 0      4096      127.0.0.54:53   0.0.0.0:*
+LISTEN 0      4096               *:3000       *:*
+LISTEN 0      511          0.0.0.0:8080 0.0.0.0:*
+LISTEN 0      511             [::]:8080    [::]:*
+LISTEN 0      128            [::1]:5432    [::]:*
+LISTEN 0      128        127.0.0.1:6379 0.0.0.0:*
+LISTEN 0      128     10.43.83.239:5000 0.0.0.0:*
+LISTEN 0      128          0.0.0.0:22   0.0.0.0:*
+LISTEN 0      4096            [::]:5355    [::]:*
+";
+        assert_eq!(ports(printed), [3000, 5000, 8080]);
+        assert!(ports(b"").is_empty());
+    }
+
+    /// A folder lists its folders first, then its files, each by name whatever its case; a
+    /// folder has no size, and a name keeps its tabs and spaces.
+    #[test]
+    fn a_folder_lists_folders_first_then_files_by_name() {
+        let printed = b"f\t607\t1784307900.0000000000\t.bashrc\0d\t4096\t1795480285.5\tsrc\0\
+f\t12\t1795480000\tNotes with\ttab.txt\0d\t4096\t1795480285\tBuild\0f\tx\ty\tbroken\0half\0";
+        let entries = entries(printed);
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["Build", "src", ".bashrc", "broken", "Notes with\ttab.txt"]);
+        assert_eq!(entries[1].bytes, None);
+        assert_eq!(entries[1].changed, Some(1_795_480_285));
+        assert_eq!(entries[2].bytes, Some(607));
+        assert_eq!((entries[3].bytes, entries[3].changed), (None, None));
     }
 
     #[test]

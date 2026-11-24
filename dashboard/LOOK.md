@@ -71,10 +71,11 @@ in both.
     the green, so that it shows on both walls.
 11. **What does something is a button.** In a view one button is yellow and raised: the one
     thing to do next ("Answer", "Start"). The others lie flat in the view. Words that only
-    lead to another view are yellow words. Whatever ends or deletes something, or changes what
-    it may use, asks first, in words that say what is lost and what follows, and waits for
-    "Yes, end it", "Yes, delete it", "Yes, restore it" or "Yes, change it"; "No" leaves
-    everything as it was.
+    lead to another view are yellow words. Whatever ends, stops or deletes something, or changes
+    what it may use, asks first, in words that say what is lost and what follows, and waits for
+    "Yes, end it", "Yes, stop it", "Yes, delete it", "Yes, restore it" or "Yes, change it"; "No"
+    leaves everything as it was. What loses nothing (pause, resume, start, take a snapshot, copy
+    a file out) is done at once.
 12. **A field is a hollow, and so are a card's facts.** A field lies a step darker than its
     view, with round corners and no frame; the text cursor says which field is being typed
     into. Under a card's name its facts lie in a hollow pressed into the card: the card's
@@ -257,12 +258,23 @@ uses": the views of rule 12 and the Markdown of rule 20.
   higher than the cards; in a window narrower than 1150 pixels it takes the place of the wall.
   The view of a sandbox or a Docker container lists what it may use as fields, with "Save
   changes" under them, and "Delete it" beside its other buttons ("Open a shell" for a running
-  Incus machine). A sandbox's view has a Snapshots part: each snapshot in its own hollow with
-  how long ago it was taken, "Restore" and "Delete"; under them a field for a name and "Take a
-  snapshot". History always takes the place of the wall (rule 21): its Sessions tab has the
-  list at the left, about a third of the window wide, and the open session beside it; under
-  1150 pixels one of the two at a time. Its Usage tab has two columns: what was spent, this
-  month, the days and the plans' limits at the left, the lists at the right.
+  Incus machine). A sandbox's buttons follow what it is doing: "Pause" and "Stop" while it runs,
+  "Resume" and "Stop" while it is paused, "Start" once it is stopped; under them, in the softer
+  ink, why it rests and what wakes it ("Stopped after 30 idle minutes, to give its memory back
+  to this PC…"), and its card says "paused, 12 min left" or "stopped, 12 min left". While it
+  runs, a Ports part lists each port this PC can reach in it as yellow words on the view, "Open
+  port 3000", with the address typed beside them, opened in the desktop's browser. A sandbox's
+  view has a Snapshots part: each snapshot in its own hollow with how long ago it was taken,
+  "Restore" and "Delete"; under them a field for a name and "Take a snapshot". Then Files: the
+  folder shown, typed, with "Up"; one hollow with a row for each of what it holds (folders
+  first, a folder's name ending in its separator), its name typed and its size and age in the
+  softer ink, a row lightening under the pointer like a happening in the log; a click walks
+  into a folder or opens a file under the list, read only: its name, "Copy to Downloads" and
+  "Close", and its first 64 KB in the code box. History always takes the place of the wall
+  (rule 21): its Sessions tab has the list at the left, about a third of the window wide, and
+  the open session beside it; under 1150 pixels one of the two at a time. Its Usage tab has two
+  columns: what was spent, this month, the days and the plans' limits at the left, the lists at
+  the right.
 - **Colours:** those of rule 2 and rule 16, and the tones made from them: `#434b46` and
   `#b1b8b3`, the softer ink on the light grey and on the dark wall; `#b9c3dc`, the softer one
   in a view and on the panel; `#1a2d58`, what a field lies in and the empty part of a dial;

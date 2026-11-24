@@ -8,6 +8,15 @@ max_cpus = 8
 max_memory_mib = 12288
 max_disk_gib = 120
 
+# A sandbox nobody uses is stopped by the reap timer, to give its memory back to this PC: no
+# tool call from an agent and no command running in it (a shell opened from the window counts)
+# for this many minutes. Stopping frees what it holds in memory; pausing would not (a paused
+# sandbox keeps all of it), and neither frees any of the budget above, which counts stopped
+# sandboxes too. Its files stay and its time limit runs on; what was running in it ends. The
+# agent's next call starts it again and tells it so. 0 turns this off.
+[idle]
+stop_after_minutes = 30
+
 # Templates. An AI agent picks one of these by name and cannot change the values.
 [templates.debian-13]
 description = "Debian 13 Linux, root shell. Starts in about 2 seconds. The usual choice."

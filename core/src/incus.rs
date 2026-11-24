@@ -6,7 +6,7 @@
 //! always passed as a list, never through a shell.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsStr,
     process::Stdio,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -31,6 +31,10 @@ const KEY_NETWORK: &str = "user.heron.network";
 const KEY_TASK: &str = "user.heron.task";
 const KEY_STARTED_BY: &str = "user.heron.started_by";
 const KEY_TERN_PANE: &str = "user.heron.tern_pane";
+const KEY_USED_AT: &str = "user.heron.used_at";
+const KEY_REST: &str = "user.heron.rest";
+/// What the action log calls the reap timer's stop of a sandbox nothing used.
+pub const IDLE_STOP: &str = "idle_stop";
 
 /// Profiles are rewritten from these on every spawn, so this file is their single source.
 /// A sandbox gets `default` only (no network card at all) unless internet was requested,
@@ -72,6 +76,10 @@ const LAUNCH: Duration = Duration::from_secs(600);
 pub const EXEC_GRACE: Duration = Duration::from_secs(15);
 /// How long a sandbox has to write out what it holds before a snapshot is taken.
 const FLUSH_SECS: u32 = 60;
+/// How long a sandbox has to shut down by itself when it is stopped, before Incus makes it:
+/// Windows takes a while, and a guest that is still starting up may not listen at all. Under
+/// `SHORT`, so that the client waits for Incus's own answer.
+const STOP_SECS: u64 = 45;
 /// What a Windows guest runs first in a shell opened for a person: the Incus agent, which
 /// starts it, is kept on one processor (`windows/agent-on-one-cpu.ps1` says why) and a
 /// program inherits that, so the shell takes every processor back, as `run.ps1` does for an
@@ -417,6 +425,35 @@ struct Nic {
 struct Address {
     family: String,
     scope: String,
+    #[serde(default)]
+    address: String,
+}
+
+/// Why Heron stopped a sandbox. Kept on it while it is stopped, so that the window can say so
+/// and the server knows whether an agent's call may start it again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
+pub enum Rest {
+    /// From the window: it stays stopped until someone starts it again.
+    ByYou,
+    /// By the reap timer, after this many minutes in which nothing used it.
+    Idle(u32),
+}
+
+impl Rest {
+    fn value(self) -> String {
+        match self {
+            Self::ByYou => "you".to_owned(),
+            Self::Idle(minutes) => format!("idle:{minutes}"),
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value.split_once(':') {
+            None if value == "you" => Some(Self::ByYou),
+            Some(("idle", minutes)) => minutes.parse().ok().map(Self::Idle),
+            _ => None,
+        }
+    }
 }
 
 impl Instance {
@@ -443,6 +480,30 @@ impl Instance {
         self.status == "Running"
     }
 
+    /// Paused, which Incus calls frozen: nothing in it runs, and it keeps its memory.
+    pub fn is_paused(&self) -> bool {
+        self.status == "Frozen"
+    }
+
+    /// Why Heron stopped it, while it is stopped.
+    pub fn rest(&self) -> Option<Rest> {
+        if self.status != "Stopped" {
+            return None;
+        }
+        Rest::parse(self.config.get(KEY_REST)?)
+    }
+
+    /// When it was last used, in seconds since 1970: an agent's tool call on it, or a start
+    /// from the window. `None` for one made before Heron counted that.
+    pub fn used_at(&self) -> Option<u64> {
+        self.config.get(KEY_USED_AT)?.parse().ok()
+    }
+
+    /// Its image says it runs Windows.
+    pub fn is_windows(&self) -> bool {
+        self.config.get("image.os").is_some_and(|os| is_windows(os))
+    }
+
     pub fn snapshots(&self) -> impl Iterator<Item = &str> {
         self.snapshots.iter().flatten().map(|snapshot| snapshot.name.as_str())
     }
@@ -456,15 +517,15 @@ impl Instance {
         self.state.as_ref()?.memory.as_ref()?.usage.try_into().ok()
     }
 
-    fn has_ipv4(&self) -> bool {
+    /// Its IPv4 address on a network of its own, not its loopback: where this PC reaches it.
+    pub fn address(&self) -> Option<&str> {
         let nics = self.state.as_ref().and_then(|state| state.network.as_ref());
-        nics.into_iter().flatten().any(|(name, nic)| {
-            name != "lo"
-                && nic
-                    .addresses
-                    .iter()
-                    .any(|address| address.family == "inet" && address.scope == "global")
-        })
+        nics.into_iter()
+            .flatten()
+            .filter(|(name, _)| *name != "lo")
+            .flat_map(|(_, nic)| &nic.addresses)
+            .find(|address| address.family == "inet" && address.scope == "global")
+            .map(|address| address.address.as_str())
     }
 
     pub fn is_vm(&self) -> bool {
@@ -569,6 +630,105 @@ pub fn delete_line(id: &str) -> Vec<String> {
 /// The whole `incus` command line that deletes the snapshot `name` of the sandbox `id`.
 pub fn snapshot_delete_line(id: &str, name: &str) -> Vec<String> {
     scoped(["snapshot", "delete", id, name].map(String::from))
+}
+
+/// The whole `incus` command lines that stop the sandbox `id` for `rest`, in the order they
+/// run: why is kept on it first, so that no call finds it stopped without a reason; then it is
+/// asked to shut down, with `STOP_SECS` to do so; and only when it has not, it is made to.
+pub fn stop_lines(id: &str, rest: Rest) -> [Vec<String>; 3] {
+    [
+        set_line(id, &[(KEY_REST, rest.value())]),
+        scoped(["stop", id, "--timeout", &STOP_SECS.to_string()].map(String::from)),
+        scoped(["stop", "--force", id].map(String::from)),
+    ]
+}
+
+/// The whole `incus` command line that notes on the sandbox `id` that it was used at `at`, and
+/// forgets why it was stopped: a sandbox that runs again rests for no reason.
+fn used_line(id: &str, at: u64) -> Vec<String> {
+    set_line(id, &[(KEY_USED_AT, at.to_string()), (KEY_REST, String::new())])
+}
+
+/// The whole `incus` command line that lists the folder `path` of the sandbox `id`, which runs
+/// Windows when `windows` says so. Each entry comes out as its kind (`d` for a folder), its
+/// size in bytes, when it last changed in seconds since 1970 and its name, apart by tabs and
+/// ended by a NUL. The path reaches the guest as one argument, never as code: to `find` on
+/// Linux (which follows it when it is a link), and on Windows in a variable PowerShell reads.
+pub fn folder_line(id: &str, path: &str, windows: bool) -> Result<Vec<String>> {
+    check_env_id(id)?;
+    ensure!(
+        is_absolute(path) && !path.contains('\0'),
+        "a folder must be an absolute path, like /root or C:\\"
+    );
+    let mut line: Vec<String> = ["exec", id, "--force-noninteractive", "--disable-stdin"]
+        .map(String::from)
+        .to_vec();
+    let command: Vec<String> = match windows {
+        true => {
+            line.extend(["--env".to_owned(), format!("HERON_FOLDER={path}")]);
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+                .iter()
+                .map(|word| (*word).to_owned())
+                .chain([crate::config::powershell_encoded(WINDOWS_LIST)])
+                .collect()
+        }
+        false => [
+            "find",
+            "-H",
+            path,
+            "-mindepth",
+            "1",
+            "-maxdepth",
+            "1",
+            "-printf",
+            r"%Y\t%s\t%T@\t%f\0",
+        ]
+        .map(String::from)
+        .to_vec(),
+    };
+    line.push("--".to_owned());
+    line.extend(command);
+    Ok(scoped(line))
+}
+
+/// What lists a folder of a Windows guest, as `folder_line` says: the folder is in the variable
+/// `HERON_FOLDER`, and the names go out as UTF-8. A failure is said in plain words: through
+/// PowerShell's own streams it would arrive wrapped in XML.
+const WINDOWS_LIST: &str = r#"[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$ProgressPreference = 'SilentlyContinue'
+try {
+  Get-ChildItem -LiteralPath $env:HERON_FOLDER -Force -ErrorAction Stop | ForEach-Object {
+    $kind = if ($_.PSIsContainer) { 'd' } else { 'f' }
+    $size = if ($_.PSIsContainer) { 0 } else { $_.Length }
+    $at = [DateTimeOffset]::new($_.LastWriteTimeUtc).ToUnixTimeSeconds()
+    [Console]::Out.Write("$kind`t$size`t$at`t$($_.Name)`0")
+  }
+} catch {
+  [Console]::Error.Write($_.Exception.Message)
+  exit 1
+}"#;
+
+/// The whole `incus` command line that copies the file `path` of the sandbox `id` to `to` on
+/// this PC; `-` writes it to the command's output.
+pub fn pull_line(id: &str, path: &str, to: &str) -> Result<Vec<String>> {
+    let target = file_target(id, path)?;
+    Ok(scoped(["file", "pull", "--quiet", &target, to].map(String::from)))
+}
+
+/// The whole `incus` command line that lists the TCP ports the Linux sandbox `id` listens on,
+/// as `ss -ltnH` prints them.
+pub fn listening_line(id: &str) -> Result<Vec<String>> {
+    check_env_id(id)?;
+    let line = [
+        "exec",
+        id,
+        "--force-noninteractive",
+        "--disable-stdin",
+        "--",
+        "ss",
+        "-ltnH",
+    ];
+    Ok(scoped(line.map(String::from)))
 }
 
 /// Whether `os`, what an image says it runs (`image.os`), is Windows: "Windows 11".
@@ -801,6 +961,7 @@ pub async fn launch(
         (KEY_TEMPLATE, template_name.to_owned()),
         (KEY_EXPIRES_AT, expires_at.to_string()),
         (KEY_NETWORK, if internet { "internet" } else { "none" }.to_owned()),
+        (KEY_USED_AT, now().to_string()),
     ];
     let optional = [
         (
@@ -832,7 +993,7 @@ pub async fn wait_ready(id: &str, template: &Template, internet: bool) -> Result
         let started = exec(id, &probe, None, Duration::from_secs(15))
             .await
             .is_ok_and(|out| out.code == Some(0));
-        if started && (!internet || instance(id).await?.has_ipv4()) {
+        if started && (!internet || instance(id).await?.address().is_some()) {
             return Ok(());
         }
         ensure!(
@@ -990,6 +1151,96 @@ pub async fn snapshot_delete(id: &str, name: &str) -> Result<()> {
     check_env_id(id)?;
     check_snapshot_name(name)?;
     admin_line(&snapshot_delete_line(id, name), "could not delete the snapshot").await
+}
+
+/// Stops the sandbox `id` for `rest`: what runs in it ends, its files stay. A paused one is
+/// resumed first: Incus cannot shut down a frozen container, and leaves it frozen while it says
+/// it runs. One that has not shut down by itself in `STOP_SECS` is made to.
+pub async fn stop(id: &str, rest: Rest) -> Result<()> {
+    let paused = instance(id).await?.is_paused();
+    let run = async |line: &[String], what: &str| admin_line(line, what).await;
+    stop_with(id, rest, paused, run).await
+}
+
+/// Stops the sandbox `id`, `paused` or not, for `rest`, with `run` (see `change_with`).
+async fn stop_with(
+    id: &str,
+    rest: Rest,
+    paused: bool,
+    mut run: impl AsyncFnMut(&[String], &str) -> Result<()>,
+) -> Result<()> {
+    if paused {
+        let resume = scoped(["resume", id].map(String::from));
+        run(&resume, "could not resume it, which it must be to stop").await?;
+    }
+    let [reason, stop, force] = stop_lines(id, rest);
+    run(&reason, "could not note why it is stopped").await?;
+    if run(&stop, "it did not shut down").await.is_err() {
+        run(&force, "could not stop the sandbox").await?;
+    }
+    Ok(())
+}
+
+/// Starts the stopped sandbox `id`. It counts as used from now, so that the timer does not stop
+/// it again at once, and why it was stopped is forgotten.
+pub async fn start(id: &str) -> Result<()> {
+    check_env_id(id)?;
+    admin(&["start", id], None, SHORT, "could not start the sandbox").await?;
+    admin_line(&used_line(id, now()), "started, but could not note it").await
+}
+
+/// Pauses the sandbox `id`: everything in it stops where it is, and it keeps its memory.
+pub async fn pause(id: &str) -> Result<()> {
+    check_env_id(id)?;
+    admin(&["pause", id], None, SHORT, "could not pause the sandbox").await?;
+    Ok(())
+}
+
+/// Resumes the paused sandbox `id`: what runs in it carries on where it was. It counts as used
+/// from now.
+pub async fn resume(id: &str) -> Result<()> {
+    check_env_id(id)?;
+    admin(&["resume", id], None, SHORT, "could not resume the sandbox").await?;
+    admin_line(&used_line(id, now()), "resumed, but could not note it").await
+}
+
+/// Notes on the sandbox `id` that it is used now: the reap timer stops one nothing uses.
+pub async fn mark_used(id: &str) -> Result<()> {
+    check_env_id(id)?;
+    admin_line(&used_line(id, now()), "could not note that the sandbox is in use").await
+}
+
+/// The sandboxes a command runs in right now, by name. Incus keeps an operation for every
+/// `incus exec` for as long as it runs: an agent's command, and a shell opened for a person,
+/// alike.
+pub async fn running_commands() -> Result<HashSet<String>> {
+    let args = ["operation", "list", "--format", "json"];
+    let json = admin(&args, None, SHORT, "could not ask Incus what it is doing").await?;
+    commands_in(&json)
+}
+
+/// The sandboxes a command runs in, by what `incus operation list --format json` says.
+fn commands_in(json: &str) -> Result<HashSet<String>> {
+    #[derive(Deserialize)]
+    struct Operation {
+        description: String,
+        status: String,
+        #[serde(default)]
+        resources: Option<BTreeMap<String, Vec<String>>>,
+    }
+    let operations: Vec<Operation> = serde_json::from_str(json).context("unexpected `incus operation list` output")?;
+    let running = operations
+        .into_iter()
+        .filter(|operation| operation.status == "Running" && operation.description == "Executing command");
+    let instances =
+        running.flat_map(|operation| operation.resources.and_then(|mut by_kind| by_kind.remove("instances")));
+    Ok(instances
+        .flatten()
+        .filter_map(|url| {
+            let name = url.strip_prefix("/1.0/instances/")?;
+            Some(name.split('?').next().unwrap_or(name).to_owned())
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1232,5 +1483,159 @@ mod tests {
             ..snapshot
         };
         assert_eq!(odd.taken(), None);
+    }
+
+    /// A stop keeps why on the sandbox before it stops it, resumes a paused one first (Incus
+    /// cannot shut down a frozen container), and makes it stop only when it did not by itself.
+    #[test]
+    fn a_stop_says_why_first_resumes_a_paused_sandbox_and_forces_only_when_asked_in_vain() {
+        let stopped = |rest: Rest, paused: bool, refused: &[&str]| {
+            let mut ran = Vec::new();
+            let run = async |line: &[String], what: &str| fake_incus(&mut ran, refused, line, what).await;
+            let outcome = at_once(stop_with("debian-13-ab12cd", rest, paused, run));
+            (outcome.map_err(|error| format!("{error:#}")), ran)
+        };
+        let why = |value: &str| format!("--project ai-sandbox config set debian-13-ab12cd user.heron.rest={value}");
+        let stop = "--project ai-sandbox stop debian-13-ab12cd --timeout 45".to_owned();
+        let force = "--project ai-sandbox stop --force debian-13-ab12cd".to_owned();
+        let resume = "--project ai-sandbox resume debian-13-ab12cd".to_owned();
+
+        assert_eq!(
+            stopped(Rest::ByYou, false, &[]),
+            (Ok(()), vec![why("you"), stop.clone()])
+        );
+        assert_eq!(
+            stopped(Rest::Idle(30), true, &[]),
+            (Ok(()), vec![resume.clone(), why("idle:30"), stop.clone()])
+        );
+        // It did not shut down in time: it is made to.
+        assert_eq!(
+            stopped(Rest::ByYou, false, &["--timeout"]),
+            (Ok(()), vec![why("you"), stop.clone(), force.clone()])
+        );
+        // Without its reason kept, it is not stopped at all.
+        assert_eq!(
+            stopped(Rest::ByYou, false, &["user.heron.rest"]),
+            (
+                Err("could not note why it is stopped: refused user.heron.rest=you".to_owned()),
+                vec![why("you")]
+            )
+        );
+        assert_eq!(
+            stopped(Rest::Idle(30), true, &["resume"]),
+            (
+                Err("could not resume it, which it must be to stop: refused debian-13-ab12cd".to_owned()),
+                vec![resume]
+            )
+        );
+    }
+
+    /// Why a sandbox rests counts only while it is stopped; one Heron did not stop has none.
+    #[test]
+    fn why_a_sandbox_rests_is_read_back_only_while_it_is_stopped() {
+        let with = |status: &str, rest: Option<&str>| {
+            let mut config = serde_json::json!({"user.heron.used_at": "1795400000"});
+            if let Some(rest) = rest {
+                config["user.heron.rest"] = rest.into();
+            }
+            let instance = serde_json::json!({"name": "debian-13-ab12cd", "status": status, "config": config});
+            serde_json::from_value::<Instance>(instance).unwrap()
+        };
+        assert_eq!(with("Stopped", Some("you")).rest(), Some(Rest::ByYou));
+        assert_eq!(with("Stopped", Some("idle:30")).rest(), Some(Rest::Idle(30)));
+        assert_eq!(with("Stopped", Some("idle:soon")).rest(), None);
+        assert_eq!(with("Stopped", None).rest(), None);
+        assert_eq!(with("Running", Some("you")).rest(), None);
+        assert!(with("Frozen", None).is_paused());
+        assert_eq!(with("Running", None).used_at(), Some(1_795_400_000));
+        assert_eq!(
+            used_line("debian-13-ab12cd", 1_795_400_060),
+            [
+                "--project",
+                "ai-sandbox",
+                "config",
+                "set",
+                "debian-13-ab12cd",
+                "user.heron.used_at=1795400060",
+                "user.heron.rest="
+            ]
+        );
+    }
+
+    /// A folder's path reaches the guest as one argument: to `find` on Linux, in a variable on
+    /// Windows, never inside the script PowerShell runs.
+    #[test]
+    fn a_folder_is_listed_with_its_path_as_one_argument() {
+        let linux = folder_line("debian-13-ab12cd", "/root/my files; rm -rf /", false).unwrap();
+        assert_eq!(
+            linux,
+            [
+                "--project",
+                "ai-sandbox",
+                "exec",
+                "debian-13-ab12cd",
+                "--force-noninteractive",
+                "--disable-stdin",
+                "--",
+                "find",
+                "-H",
+                "/root/my files; rm -rf /",
+                "-mindepth",
+                "1",
+                "-maxdepth",
+                "1",
+                "-printf",
+                r"%Y\t%s\t%T@\t%f\0"
+            ]
+        );
+        let windows = folder_line("windows-11-ab12cd", r"C:\Users\it's", true).unwrap();
+        assert_eq!(windows[6..8], ["--env", r"HERON_FOLDER=C:\Users\it's"]);
+        assert_eq!(
+            windows[8..13],
+            [
+                "--",
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-EncodedCommand"
+            ]
+        );
+        assert_eq!(windows[13], crate::config::powershell_encoded(WINDOWS_LIST));
+        assert!(!WINDOWS_LIST.contains("it's"));
+        // A relative path, or one with a NUL in it, never reaches the guest.
+        assert!(folder_line("debian-13-ab12cd", "root", false).is_err());
+        assert!(folder_line("debian-13-ab12cd", "/root\0", false).is_err());
+        assert_eq!(
+            pull_line("windows-11-ab12cd", r"C:\out\a b.txt", "-").unwrap(),
+            [
+                "--project",
+                "ai-sandbox",
+                "file",
+                "pull",
+                "--quiet",
+                "windows-11-ab12cd/out/a b.txt",
+                "-"
+            ]
+        );
+    }
+
+    /// A command runs in a sandbox while Incus has an exec running for it; one that ended does
+    /// not count, nor does anything else Incus does.
+    #[test]
+    fn a_command_runs_in_a_sandbox_while_incus_has_an_exec_running_for_it() {
+        // As `incus operation list --format json` printed it on 2026-11-23, cut down.
+        let json = r#"[
+            {"description": "Executing command", "status": "Running", "class": "websocket",
+             "resources": {"instances": ["/1.0/instances/debian-13-ab12cd?project=ai-sandbox"]}},
+            {"description": "Executing command", "status": "Success", "class": "websocket",
+             "resources": {"instances": ["/1.0/instances/debian-13-ffffff?project=ai-sandbox"]}},
+            {"description": "Stopping instance", "status": "Running", "class": "task",
+             "resources": {"instances": ["/1.0/instances/debian-13-eeeeee?project=ai-sandbox"]}},
+            {"description": "Executing command", "status": "Running", "class": "websocket", "resources": null}
+        ]"#;
+        assert_eq!(
+            commands_in(json).unwrap(),
+            HashSet::from(["debian-13-ab12cd".to_owned()])
+        );
     }
 }

@@ -22,7 +22,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use heron_core::config::{Budget, Config};
+use heron_core::{
+    config::{Budget, Config},
+    incus::Rest,
+};
 use iced::{
     Center, Color, Element, Fill, Length, Padding, Size, Subscription, Task, event,
     futures::channel::{mpsc, oneshot},
@@ -117,6 +120,8 @@ const GB: u64 = 1024;
 /// What a snapshot may be called, as the sandbox server takes it, said to a person.
 const SNAPSHOT_NAMES: &str =
     "Name it with 1 to 40 lowercase letters, digits or hyphens, not starting with a hyphen, like before-update.";
+/// How many entries of a folder the Files part of a sandbox's view lists.
+const FILES_SHOWN: usize = 100;
 
 /// The three ways of being kept apart, least first: the heading of each column.
 const DEPTHS: [(Isolation, &str, &str); 3] = [
@@ -256,6 +261,20 @@ pub enum Message {
     SnapshotNow,
     /// How something done to a snapshot went, in words: the item, and what was done.
     Snapshotted(String, change::Snapshot, Result<String, String>),
+    /// Stops, starts, pauses or resumes the sandbox in the open view. Stop is asked about first,
+    /// and `StopNow` does it.
+    Power(change::Power),
+    StopNow,
+    /// How it went, in words: the item, and what was done.
+    Powered(String, Result<String, String>),
+    /// Shows a folder of the sandbox in the open view in its Files part, by its path.
+    Browse(String),
+    /// Opens a file of the sandbox in the open view, read only, by its path; `None` closes it.
+    Read(Option<String>),
+    /// Copies a file of the sandbox in the open view into Downloads, by its path.
+    CopyOut(String),
+    /// How the copy went, in words: the item, and where it went.
+    Copied(String, Result<String, String>),
     /// Opens the card over the window that shows what holds the memory of a dial; and
     /// closes it again.
     Inspect(Gauge),
@@ -313,6 +332,21 @@ pub struct App {
     /// The sandboxes a snapshot is being taken, restored or deleted in right now: one at a time
     /// each, so a second click or Enter does nothing until the first is done.
     snapshot_busy: HashSet<String>,
+    /// The item whose view waits on a yes before its sandbox is stopped.
+    stopping: Option<String>,
+    /// The sandboxes being stopped, started, paused or resumed right now: one at a time each.
+    power_busy: HashSet<String>,
+    /// How a sandbox is stopped, started, paused or resumed, and how a file is copied out of
+    /// one: `change::power` and `change::copy_out`. Tests put their own here, so that nothing
+    /// is done.
+    powerer: fn(&str, change::Power) -> anyhow::Result<String>,
+    copier: fn(&str, &str) -> anyhow::Result<String>,
+    /// The folder the Files part of the open sandbox's view shows, once another than the one
+    /// it starts in was picked; and the file open under it.
+    folder: Option<String>,
+    file: Option<String>,
+    /// How the last copy into Downloads went, under the open file: the item and the words.
+    copied: Option<(String, String)>,
     /// How a snapshot is taken, restored or deleted, and how a shell is opened:
     /// `change::snapshot` and `change::open_shell`. Tests put their own here, so that nothing
     /// is done.
@@ -434,6 +468,13 @@ impl App {
             snapshotting: None,
             snapshotted: None,
             snapshot_busy: HashSet::new(),
+            stopping: None,
+            power_busy: HashSet::new(),
+            powerer: change::power,
+            copier: change::copy_out,
+            folder: None,
+            file: None,
+            copied: None,
             snapshotter: change::snapshot,
             shell_opener: change::open_shell,
             mode,
@@ -704,6 +745,55 @@ impl App {
                 lookout::look_again();
                 Task::none()
             }
+            // Stopping ends what runs in it, so it is asked about; the others lose nothing.
+            Message::Power(change::Power::Stop) => {
+                self.stopping = self.open_thing().map(|item| item.id.clone());
+                Task::none()
+            }
+            Message::Power(power) => match self.open_thing().map(|item| item.id.clone()) {
+                Some(item) => self.power_now(item, power),
+                None => Task::none(),
+            },
+            Message::StopNow => match self.stopping.take() {
+                Some(item) => self.power_now(item, change::Power::Stop),
+                None => Task::none(),
+            },
+            Message::Powered(item, result) => {
+                self.power_busy.remove(&item);
+                self.outcome = Some((item, result.unwrap_or_else(|problem| problem)));
+                lookout::look_again();
+                Task::none()
+            }
+            // What was read of the folder before goes: it is not shown again.
+            Message::Browse(folder) => {
+                self.seen
+                    .retain(|want, _| !matches!(want, Want::Folder { .. } | Want::File { .. }));
+                self.folder = Some(folder);
+                self.file = None;
+                self.copied = None;
+                Task::none()
+            }
+            Message::Read(file) => {
+                self.seen.retain(|want, _| !matches!(want, Want::File { .. }));
+                self.file = file;
+                self.copied = None;
+                Task::none()
+            }
+            Message::CopyOut(path) => match self.open_thing().map(|item| (item.id.clone(), item.ending.clone())) {
+                Some((item, Some(Ending::Sandbox { name }))) => {
+                    self.copied = Some((item.clone(), "Copying…".to_owned()));
+                    let copier = self.copier;
+                    Task::perform(
+                        background(move || copier(&name, &path).map_err(|error| format!("{error:#}"))),
+                        move |result| Message::Copied(item, result),
+                    )
+                }
+                _ => Task::none(),
+            },
+            Message::Copied(item, result) => {
+                self.copied = Some((item, result.unwrap_or_else(|problem| problem)));
+                Task::none()
+            }
             Message::Open(open) if self.open.as_ref() != Some(&open) => {
                 self.leave_view();
                 self.open = Some(open);
@@ -859,6 +949,7 @@ impl App {
                 self.ending = None;
                 self.changing = None;
                 self.snapshotting = None;
+                self.stopping = None;
                 Task::none()
             }
             Message::Done(item, result) => {
@@ -1019,9 +1110,32 @@ impl App {
         )
     }
 
+    /// Does `power` to the sandbox `item`, and says meanwhile that it is being done: a Windows
+    /// sandbox takes up to a minute to shut down.
+    fn power_now(&mut self, item: String, power: change::Power) -> Task<Message> {
+        let Some(Ending::Sandbox { name }) = self.find(&item).and_then(|thing| thing.ending.clone()) else {
+            return Task::none();
+        };
+        if !self.power_busy.insert(item.clone()) {
+            return Task::none();
+        }
+        let doing = match power {
+            change::Power::Stop => "Stopping…",
+            change::Power::Start => "Starting…",
+            change::Power::Pause => "Pausing…",
+            change::Power::Resume => "Resuming…",
+        };
+        self.outcome = Some((item.clone(), doing.to_owned()));
+        let powerer = self.powerer;
+        Task::perform(
+            background(move || powerer(&name, power).map_err(|error| format!("{error:#}"))),
+            move |result| Message::Powered(item, result),
+        )
+    }
+
     /// Forgets what belonged to the open view: what its sources said, a question it asked, how
     /// the last thing done from it went, what was typed into its limits and as a snapshot's
-    /// name, and the thing itself once it is gone.
+    /// name, the folder and the file its Files part showed, and the thing itself once it is gone.
     fn leave_view(&mut self) {
         self.seen.clear();
         self.screen = None;
@@ -1033,6 +1147,10 @@ impl App {
         self.snapshot_name.clear();
         self.snapshotting = None;
         self.snapshotted = None;
+        self.stopping = None;
+        self.folder = None;
+        self.file = None;
+        self.copied = None;
         self.vanished = None;
     }
 
@@ -1189,7 +1307,8 @@ impl App {
         // Notifications wait while the window is in front.
         all.push(event::listen_with(focus));
         // A view's own sources are read only while it is open: closing it ends them.
-        let wants = self.open_thing().map(Want::of).unwrap_or_default();
+        let mut wants = self.open_thing().map(Want::of).unwrap_or_default();
+        wants.extend(self.file_wants());
         all.extend(
             wants
                 .into_iter()
@@ -1354,11 +1473,13 @@ impl App {
         self.now.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
     }
 
+    /// The time a sandbox has left before the timer deletes it, which counts whether it runs,
+    /// is paused or is stopped.
     fn seconds_left(&self, item: &Item) -> Option<u64> {
         match &item.detail {
             Detail::Incus {
                 expires_at: Some(at), ..
-            } if item.running => Some(at.saturating_sub(self.now_secs())),
+            } => Some(at.saturating_sub(self.now_secs())),
             _ => None,
         }
     }
@@ -1841,6 +1962,12 @@ impl App {
             },
             Detail::Incus { task, .. } => {
                 let task = task.as_ref().map(|task| (task.clone(), false));
+                // A sandbox that does not run says so before its time left, which runs on.
+                let resting = match item.now.as_str() {
+                    _ if item.running => "",
+                    "frozen" => "paused, ",
+                    _ => "stopped, ",
+                };
                 match (self.command_in(item), self.seconds_left(item)) {
                     (Some(action), _) => Doing {
                         words: format!("running a command, {}", ending(action, self.now).0),
@@ -1849,10 +1976,10 @@ impl App {
                     },
                     (None, Some(0)) => quiet("being deleted".to_owned(), task),
                     (None, Some(left)) if left <= LAST_STRETCH => {
-                        quiet(format!("{}:{:02} left", left / 60, left % 60), task)
+                        quiet(format!("{resting}{}:{:02} left", left / 60, left % 60), task)
                     }
                     // To the nearest minute, as its Time left field and the change question say it.
-                    (None, Some(left)) => quiet(format!("{} min left", (left + 30) / 60), task),
+                    (None, Some(left)) => quiet(format!("{resting}{} min left", (left + 30) / 60), task),
                     // A machine that is no sandbox has no time left; it is at work while its
                     // processors are busy. (The lookout never marks a sandbox active.)
                     (None, None) => Doing {
@@ -2078,7 +2205,9 @@ impl App {
             Detail::Incus { project, .. } => {
                 page = self.limits_part(page, item);
                 page = self.actions(page, item);
+                page = self.ports_part(page, item, room);
                 page = self.snapshots_part(page, item, room);
+                page = self.files_part(page, item, room);
                 page = self.story(page, &item.name, room);
                 let console = Want::Console {
                     project: project.clone(),
@@ -2388,6 +2517,18 @@ impl App {
         {
             links.push(press("Open a shell", Press::Plain, Message::Shell(item.id.clone())));
         }
+        // A sandbox of Heron's is stopped, started, paused and resumed by what it is doing now.
+        if let Some(Ending::Sandbox { .. }) = item.ending {
+            let powers: &[(&str, change::Power)] = match item.now.as_str() {
+                _ if item.running => &[("Pause", change::Power::Pause), ("Stop", change::Power::Stop)],
+                "frozen" => &[("Resume", change::Power::Resume), ("Stop", change::Power::Stop)],
+                "stopped" => &[("Start", change::Power::Start)],
+                _ => &[],
+            };
+            for &(words, power) in powers {
+                links.push(press(words, Press::Plain, Message::Power(power)));
+            }
+        }
         match &item.ending {
             Some(Ending::SystemService { .. }) | None => {}
             Some(ending) => links.push(press(
@@ -2404,9 +2545,12 @@ impl App {
             )),
         }
         if !links.is_empty() {
-            page = page
-                .push(space().height(look::S16))
-                .push(Row::with_children(links).spacing(BETWEEN));
+            page = page.push(space().height(look::S16)).push(
+                Row::with_children(links)
+                    .spacing(BETWEEN)
+                    .wrap()
+                    .vertical_spacing(BETWEEN),
+            );
         }
         if let Some(Ending::SystemService { unit }) = &item.ending {
             page = page
@@ -2420,6 +2564,14 @@ impl App {
         }
         if let Some(asking) = item.ending.as_ref().and_then(|ending| self.asks_to_end(item, ending)) {
             page = page.push(asking);
+        }
+        if let Some(asking) = self.asks_to_stop(item) {
+            page = page.push(asking);
+        }
+        if let Some(words) = self.resting(item) {
+            page = page
+                .push(space().height(look::S8))
+                .push(fact(words, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
         }
         if let Some(words) = said(&self.outcome, &item.id) {
             page = page
@@ -2504,6 +2656,267 @@ impl App {
             .filter(|agent| agent.running)
             .map(|_| format!(" It was made by {}, which may still be using it.", item.started_by))
             .unwrap_or_default()
+    }
+
+    /// The yes or no before the sandbox in `item`'s view is stopped, when it waits on one.
+    fn asks_to_stop<'a>(&'a self, item: &Item) -> Option<Element<'a, Message>> {
+        if self.stopping.as_ref() != Some(&item.id) {
+            return None;
+        }
+        let question = format!(
+            "Stop this sandbox? What runs in it is stopped; its files stay, and its time limit runs on. It stays \
+             stopped until you start it again, and an agent that calls it is told that you stopped it.{}",
+            self.may_be_in_use(item)
+        );
+        Some(
+            column![
+                space().height(look::S8),
+                fact(question, ON_VIEW).wrapping(Wrapping::WordOrGlyph),
+                row![
+                    press("Yes, stop it", Press::Plain, Message::StopNow),
+                    press("No", Press::Plain, Message::KeepIt)
+                ]
+                .spacing(BETWEEN),
+            ]
+            .spacing(look::S4)
+            .into(),
+        )
+    }
+
+    /// What Heron knows of the sandbox of its own in `item`'s view beyond its card, once the
+    /// view has read it.
+    fn sandbox_facts(&self, item: &Item) -> Option<&view::Sandbox> {
+        let Some(Ending::Sandbox { name }) = &item.ending else {
+            return None;
+        };
+        match self.seen.get(&Want::Sandbox { name: name.clone() }) {
+            Some(Seen::Sandbox(facts)) => Some(facts),
+            _ => None,
+        }
+    }
+
+    /// Why the sandbox in `item`'s view rests and what wakes it, in words, while it is paused or
+    /// Heron stopped it.
+    fn resting(&self, item: &Item) -> Option<String> {
+        if item.running || !matches!(item.ending, Some(Ending::Sandbox { .. })) {
+            return None;
+        }
+        let rest = self.sandbox_facts(item).and_then(|facts| facts.rest);
+        match (item.now.as_str(), rest) {
+            ("frozen", _) => Some(
+                "Paused: nothing in it runs, and it still holds all its memory. An agent's next call resumes it."
+                    .to_owned(),
+            ),
+            (_, Some(Rest::ByYou)) => Some(
+                "Stopped by you. Its files are kept. An agent that calls it is told you stopped it; it stays stopped \
+                 until you start it."
+                    .to_owned(),
+            ),
+            (_, Some(Rest::Idle(minutes))) => Some(format!(
+                "Stopped after {minutes} idle minutes, to give its memory back to this PC. Its files are kept; an \
+                 agent's next call starts it again."
+            )),
+            (_, None) => None,
+        }
+    }
+
+    /// The ports a running sandbox of Heron's listens on that this PC can reach, each a link
+    /// that opens it in the desktop's browser: yellow words on the view, as rule 11 has them.
+    /// Only while there is something to say.
+    fn ports_part<'a>(&'a self, page: Column<'a, Message>, item: &'a Item, room: f32) -> Column<'a, Message> {
+        let Some(facts) = self.sandbox_facts(item).filter(|_| item.running) else {
+            return page;
+        };
+        let says: Element<'a, Message> = match (&facts.ports, &facts.address) {
+            _ if facts.windows => fact("Links to its ports are made for Linux sandboxes only.", ON_VIEW_SOFT)
+                .wrapping(Wrapping::WordOrGlyph)
+                .into(),
+            (Err(why), _) => fact(why.as_str(), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph).into(),
+            (Ok(ports), Some(address)) if !ports.is_empty() => {
+                let address_room = room - 120.0;
+                let links = ports.iter().map(|port| {
+                    let url = format!("http://{address}:{port}");
+                    row![
+                        link(format!("Open port {port}"), Message::Visit(url.clone())),
+                        space().width(Fill),
+                        typed(cut(&url, look::fits_typed(address_room)), ON_VIEW_SOFT)
+                    ]
+                    .align_y(Center)
+                    .into()
+                });
+                Column::with_children(links).spacing(look::S4).into()
+            }
+            _ => return page,
+        };
+        page.push(heading("Ports")).push(says)
+    }
+
+    /// The folder the Files part of the open sandbox's view shows: the one picked, else the
+    /// folder an agent's commands run in, `/root`; on Windows the top of drive C:.
+    fn shown_folder(&self, windows: bool) -> String {
+        let start = if windows { r"C:\" } else { "/root" };
+        self.folder.clone().unwrap_or_else(|| start.to_owned())
+    }
+
+    /// What the Files part of the open view reads: the folder it shows and the file open in it.
+    /// Only for a sandbox of Heron's that runs, once its view knows whether it runs Windows.
+    fn file_wants(&self) -> Vec<Want> {
+        let Some(item) = self.open_thing().filter(|item| item.running) else {
+            return Vec::new();
+        };
+        let (Some(Ending::Sandbox { name }), Some(facts)) = (&item.ending, self.sandbox_facts(item)) else {
+            return Vec::new();
+        };
+        let folder = Want::Folder {
+            name: name.clone(),
+            path: self.shown_folder(facts.windows),
+            windows: facts.windows,
+        };
+        let file = self.file.iter().map(|path| Want::File {
+            name: name.clone(),
+            path: path.clone(),
+        });
+        std::iter::once(folder).chain(file).collect()
+    }
+
+    /// A running sandbox's files: the folder shown, with "Up"; a row for each of what it holds,
+    /// where a click walks into a folder or opens a file; and the file open, read only, with a
+    /// button that copies it into Downloads. Nothing in the sandbox is changed from here.
+    fn files_part<'a>(&'a self, mut page: Column<'a, Message>, item: &'a Item, room: f32) -> Column<'a, Message> {
+        let Some(Ending::Sandbox { name }) = &item.ending else {
+            return page;
+        };
+        page = page.push(heading("Files"));
+        if !item.running {
+            return page.push(fact("Its files show here while it runs.", ON_VIEW_SOFT));
+        }
+        let Some(facts) = self.sandbox_facts(item) else {
+            return page.push(fact("Reading…", ON_VIEW_SOFT));
+        };
+        let folder = self.shown_folder(facts.windows);
+        let mut top = Row::new().push(
+            container(typed(look::cut_start(&folder, look::fits_typed(room - 80.0)), ON_VIEW))
+                .width(Fill)
+                .clip(true),
+        );
+        if let Some(up) = above(&folder) {
+            top = top.push(press("Up", Press::Plain, Message::Browse(up)));
+        }
+        let want = Want::Folder {
+            name: name.clone(),
+            path: folder.clone(),
+            windows: facts.windows,
+        };
+        let listing: Element<'a, Message> = match self.seen.get(&want) {
+            Some(Seen::Folder(entries)) if entries.is_empty() => fact("Nothing in it.", ON_VIEW_SOFT).into(),
+            Some(Seen::Folder(entries)) => {
+                let mut rows = Column::new();
+                for entry in entries.iter().take(FILES_SHOWN) {
+                    rows = rows.push(self.entry_row(&folder, entry, room));
+                }
+                if entries.len() > FILES_SHOWN {
+                    let more = format!("and {} more", entries.len() - FILES_SHOWN);
+                    rows = rows.push(container(fact(more, ON_VIEW_SOFT)).padding([look::S4, look::S8]));
+                }
+                rows.into()
+            }
+            Some(Seen::Nothing(why)) => fact(why.as_str(), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph).into(),
+            _ => fact("Reading…", ON_VIEW_SOFT).into(),
+        };
+        page = page
+            .push(top.spacing(BETWEEN).align_y(Center))
+            .push(space().height(look::S8))
+            .push(look::sunk(listing, Square::Open));
+        match &self.file {
+            Some(file) => self.file_part(page, item, name, file, room),
+            None => page,
+        }
+    }
+
+    /// One entry of a folder in the Files part: its name, typed, and its size and age; a click
+    /// walks into a folder or opens a file.
+    fn entry_row<'a>(&self, folder: &str, entry: &'a view::Entry, room: f32) -> Element<'a, Message> {
+        let path = inside(folder, &entry.name);
+        let age = entry.changed.map(|at| ago(self.now_secs().saturating_sub(at)));
+        let about = match (entry.bytes, age) {
+            (Some(bytes), Some(age)) => format!("{}, {age}", size(bytes)),
+            (Some(bytes), None) => size(bytes),
+            (None, Some(age)) => age,
+            (None, None) => String::new(),
+        };
+        let (shown, open) = match entry.folder {
+            true => (format!("{}{}", entry.name, separator(folder)), Message::Browse(path)),
+            false => (entry.name.clone(), Message::Read(Some(path))),
+        };
+        // Room for the size and the age beside the name, and the hollow's and the row's padding.
+        let name_room = room - 2.0 * look::HOLLOW_PAD[1] - 2.0 * look::S8 - 136.0;
+        button(
+            row![
+                container(typed(cut(&shown, look::fits_typed(name_room)), ON_VIEW))
+                    .width(Fill)
+                    .clip(true),
+                fact(about, ON_VIEW_SOFT)
+            ]
+            .spacing(look::S12)
+            .align_y(Center),
+        )
+        .padding([look::S4, look::S8])
+        .width(Fill)
+        .style(look::hollow_entry(Square::Open))
+        .on_press(open)
+        .into()
+    }
+
+    /// The file `file` of the sandbox `sandbox` open in `item`'s view, read only: its name, a
+    /// button that copies it into Downloads and one that closes it; its first 64 KB as code.
+    fn file_part<'a>(
+        &'a self,
+        mut page: Column<'a, Message>,
+        item: &Item,
+        sandbox: &str,
+        file: &'a str,
+        room: f32,
+    ) -> Column<'a, Message> {
+        let name = file.rsplit(separator(file)).next().unwrap_or(file);
+        // Room beside the two buttons.
+        let name_room = room - 238.0;
+        page = page.push(space().height(look::S12)).push(
+            row![
+                container(typed(cut(name, look::fits_typed(name_room)), ON_VIEW))
+                    .width(Fill)
+                    .clip(true),
+                press("Copy to Downloads", Press::Plain, Message::CopyOut(file.to_owned())),
+                press("Close", Press::Plain, Message::Read(None)),
+            ]
+            .spacing(BETWEEN)
+            .align_y(Center),
+        );
+        let want = Want::File {
+            name: sandbox.to_owned(),
+            path: file.to_owned(),
+        };
+        let note = |words: &'a str| fact(words, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph);
+        page = page.push(space().height(look::S8));
+        page = match self.seen.get(&want) {
+            Some(Seen::File { text: Some(text), more }) => {
+                let page = page.push(look::code(text.as_str()));
+                match more {
+                    true => page.push(note(
+                        "Only its first 64 KB show here. Copy it to Downloads for all of it.",
+                    )),
+                    false => page,
+                }
+            }
+            Some(Seen::File { text: None, .. }) => page.push(note("It is not text. Copy it to Downloads to open it.")),
+            Some(Seen::Nothing(why)) => page.push(note(why.as_str())),
+            _ => page.push(note("Reading…")),
+        };
+        if let Some(words) = said(&self.copied, &item.id) {
+            page = page
+                .push(space().height(look::S8))
+                .push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
+        }
+        page
     }
 
     /// A sandbox's snapshots, newest first, each with when it was taken and buttons to restore
@@ -3324,6 +3737,42 @@ fn ago(seconds: u64) -> String {
     match look::span(seconds) {
         span if span.starts_with("under") => "just now".to_owned(),
         span => format!("{span} ago"),
+    }
+}
+
+/// The separator of the folders of `path`: a backslash in a Windows path, else a slash.
+fn separator(path: &str) -> char {
+    if path.starts_with('/') { '/' } else { '\\' }
+}
+
+/// The path of `name` in the folder `folder` of a sandbox.
+fn inside(folder: &str, name: &str) -> String {
+    let separator = separator(folder);
+    match folder.ends_with(separator) {
+        true => format!("{folder}{name}"),
+        false => format!("{folder}{separator}{name}"),
+    }
+}
+
+/// The folder `folder` lies in; `None` at the top, `/` or `C:\`.
+fn above(folder: &str) -> Option<String> {
+    let separator = separator(folder);
+    let (parent, _) = folder.trim_end_matches(separator).rsplit_once(separator)?;
+    Some(match parent {
+        "" => "/".to_owned(),
+        drive if drive.ends_with(':') => format!("{drive}\\"),
+        _ => parent.to_owned(),
+    })
+}
+
+/// How large a file is, in words: "607 B", "4.2 KB", "1.3 GB".
+fn size(bytes: u64) -> String {
+    let kb = bytes as f64 / 1024.0;
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{kb:.1} KB"),
+        1_048_576..1_073_741_824 => format!("{:.1} MB", kb / 1024.0),
+        _ => format!("{:.1} GB", kb / 1024.0 / 1024.0),
     }
 }
 
@@ -5318,5 +5767,291 @@ mod tests {
         assert!(shows(&panel, "44 °C, 73 W"));
         // Under a dial as narrow as the simulator's window leaves, the warning in its fewest words.
         assert!(shows(&panel, "88 °C"));
+    }
+}
+
+#[cfg(test)]
+mod resting_tests {
+    use super::tests::{clicks, feed, outputs, shows};
+    use super::*;
+    use crate::model::{Limits, Source, Uses};
+
+    /// A sandbox of Heron's as the wall shows it, running or not: `now` is what Incus says it
+    /// is doing, "running", "frozen" or "stopped".
+    fn sandbox(now: &str) -> Item {
+        Item {
+            id: "incus:ai-sandbox/debian-13-abc123".to_owned(),
+            source: Source::Incus,
+            kind: Kind::Machine,
+            isolation: Isolation::Container,
+            name: "debian-13-abc123".to_owned(),
+            running: now == "running",
+            started_by: "MCP: Test the sandbox tools".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: now.to_owned(),
+            active: false,
+            since: None,
+            detail: Detail::Incus {
+                project: "ai-sandbox".to_owned(),
+                template: Some("debian-13".to_owned()),
+                task: None,
+                expires_at: None,
+                snapshots: Vec::new(),
+                limits: Limits::default(),
+            },
+            ending: Some(Ending::Sandbox {
+                name: "debian-13-abc123".to_owned(),
+            }),
+        }
+    }
+
+    /// A window with `item` on its wall and its view open, which has read what Heron knows of
+    /// the sandbox: why it rests, whether it runs Windows, its address and its ports.
+    fn viewing(item: Item, facts: view::Sandbox) -> App {
+        let mut app = App::new(Some(Open::Thing(item.id.clone())), Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![item],
+            ..Sight::default()
+        })));
+        let want = Want::Sandbox {
+            name: "debian-13-abc123".to_owned(),
+        };
+        let _ = app.update(Message::View((want, Seen::Sandbox(facts))));
+        app
+    }
+
+    fn linux(ports: Vec<u16>) -> view::Sandbox {
+        view::Sandbox {
+            rest: None,
+            windows: false,
+            address: Some("10.43.83.239".to_owned()),
+            ports: Ok(ports),
+        }
+    }
+
+    static POWERED: std::sync::Mutex<Vec<change::Power>> = std::sync::Mutex::new(Vec::new());
+
+    fn powered(sandbox: &str, power: change::Power) -> anyhow::Result<String> {
+        assert_eq!(sandbox, "debian-13-abc123");
+        POWERED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(power);
+        Ok(format!("Done: {power:?}."))
+    }
+
+    /// A running sandbox is paused at once; stopping it asks first, and "No" does nothing. A
+    /// paused one is resumed or stopped, a stopped one started; each view says why it rests.
+    #[test]
+    fn a_sandbox_pauses_at_once_and_stops_only_after_a_yes() {
+        let mut app = viewing(sandbox("running"), linux(Vec::new()));
+        app.powerer = powered;
+        let pause = clicks(&app, "Pause");
+        assert!(matches!(&pause[..], [Message::Power(change::Power::Pause)]));
+        let pausing = app.update(Message::Power(change::Power::Pause));
+        assert!(shows(&app, "Pausing…"));
+        // A second click while it is being paused does nothing more.
+        assert!(outputs(app.update(Message::Power(change::Power::Pause))).is_empty());
+        feed(&mut app, outputs(pausing));
+        assert!(shows(&app, "Done: Pause."));
+
+        let stop = clicks(&app, "Stop");
+        assert!(matches!(&stop[..], [Message::Power(change::Power::Stop)]));
+        assert_eq!(app.update(Message::Power(change::Power::Stop)).units(), 0);
+        let question = "Stop this sandbox? What runs in it is stopped; its files stay, and its time limit runs on. \
+                        It stays stopped until you start it again, and an agent that calls it is told that you \
+                        stopped it.";
+        assert!(shows(&app, question));
+        let no = clicks(&app, "No");
+        assert!(matches!(&no[..], [Message::KeepIt]));
+        feed(&mut app, no);
+        assert!(!shows(&app, question));
+        let _ = app.update(Message::Power(change::Power::Stop));
+        let yes = clicks(&app, "Yes, stop it");
+        assert!(matches!(&yes[..], [Message::StopNow]));
+        let stopping = app.update(Message::StopNow);
+        assert!(shows(&app, "Stopping…"));
+        feed(&mut app, outputs(stopping));
+        assert!(shows(&app, "Done: Stop."));
+        let done = POWERED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(done, [change::Power::Pause, change::Power::Stop]);
+
+        // Paused: it says what that keeps, and offers Resume and Stop, no shell.
+        let paused = viewing(sandbox("frozen"), linux(Vec::new()));
+        assert!(shows(
+            &paused,
+            "Paused: nothing in it runs, and it still holds all its memory. An agent's next call resumes it."
+        ));
+        assert!(shows(&paused, "Resume") && shows(&paused, "Stop") && !shows(&paused, "Open a shell"));
+        let resume = clicks(&paused, "Resume");
+        assert!(matches!(&resume[..], [Message::Power(change::Power::Resume)]));
+        // Its time limit runs on while it rests, and its card says so.
+        let mut timed = sandbox("frozen");
+        if let Detail::Incus { expires_at, .. } = &mut timed.detail {
+            *expires_at = Some(heron_core::incus::now() + 25 * 60);
+        }
+        assert!(shows(
+            &viewing(timed, linux(Vec::new())),
+            "sandbox, paused, 25 min left"
+        ));
+
+        // Stopped by the timer, or by you: it says which, and offers Start.
+        let idle = view::Sandbox {
+            rest: Some(Rest::Idle(30)),
+            ..linux(Vec::new())
+        };
+        let stopped = viewing(sandbox("stopped"), idle);
+        assert!(shows(
+            &stopped,
+            "Stopped after 30 idle minutes, to give its memory back to this PC. Its files are kept; an agent's \
+             next call starts it again."
+        ));
+        let start = clicks(&stopped, "Start");
+        assert!(matches!(&start[..], [Message::Power(change::Power::Start)]));
+        assert!(!shows(&stopped, "Pause") && !shows(&stopped, "Stop"));
+        let by_you = view::Sandbox {
+            rest: Some(Rest::ByYou),
+            ..linux(Vec::new())
+        };
+        assert!(shows(
+            &viewing(sandbox("stopped"), by_you),
+            "Stopped by you. Its files are kept. An agent that calls it is told you stopped it; it stays \
+             stopped until you start it."
+        ));
+    }
+
+    /// A running Linux sandbox's ports are links that open its address in the browser; a
+    /// Windows one says links are for Linux; with nothing listening there is no Ports part.
+    #[test]
+    fn a_running_sandbox_offers_a_link_to_each_port_it_listens_on() {
+        let app = viewing(sandbox("running"), linux(vec![3000, 8080]));
+        assert!(shows(&app, "http://10.43.83.239:8080"));
+        let open = clicks(&app, "Open port 3000");
+        assert!(matches!(&open[..], [Message::Visit(url)] if url == "http://10.43.83.239:3000"));
+        assert!(!shows(&viewing(sandbox("running"), linux(Vec::new())), "Ports"));
+        let windows = view::Sandbox {
+            windows: true,
+            ports: Ok(Vec::new()),
+            ..linux(Vec::new())
+        };
+        assert!(shows(
+            &viewing(sandbox("running"), windows),
+            "Links to its ports are made for Linux sandboxes only."
+        ));
+        // A paused one serves nothing.
+        assert!(!shows(&viewing(sandbox("frozen"), linux(vec![3000])), "Open port 3000"));
+    }
+
+    static COPIED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+    fn copied(sandbox: &str, path: &str) -> anyhow::Result<String> {
+        COPIED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((sandbox.to_owned(), path.to_owned()));
+        Ok("Copied to ~/Downloads/heron/debian-13-abc123/notes.txt.".to_owned())
+    }
+
+    fn entry(name: &str, folder: bool, bytes: Option<u64>) -> view::Entry {
+        view::Entry {
+            name: name.to_owned(),
+            folder,
+            bytes,
+            changed: Some(1_795_480_000),
+        }
+    }
+
+    /// The Files part starts in /root, walks into a folder and up again, opens a file read
+    /// only, and copies it into Downloads. It reads the folder and the file only while they show.
+    #[test]
+    fn a_sandbox_s_files_are_walked_read_and_copied_to_downloads() {
+        let mut app = viewing(sandbox("running"), linux(Vec::new()));
+        app.copier = copied;
+        let root = Want::Folder {
+            name: "debian-13-abc123".to_owned(),
+            path: "/root".to_owned(),
+            windows: false,
+        };
+        assert_eq!(app.file_wants(), std::slice::from_ref(&root));
+        let listed = Seen::Folder(vec![entry("src", true, None), entry("notes.txt", false, Some(4300))]);
+        let _ = app.update(Message::View((root, listed)));
+        // Looked at twelve minutes after both changed.
+        app.now = UNIX_EPOCH + Duration::from_secs(1_795_480_000 + 12 * 60);
+        assert!(shows(&app, "/root") && shows(&app, "12 min ago") && shows(&app, "4.2 KB, 12 min ago"));
+        let into = clicks(&app, "src/");
+        assert!(matches!(&into[..], [Message::Browse(path)] if path == "/root/src"));
+        let up = clicks(&app, "Up");
+        assert!(matches!(&up[..], [Message::Browse(path)] if path == "/"));
+
+        let open = clicks(&app, "notes.txt");
+        assert!(matches!(&open[..], [Message::Read(Some(path))] if path == "/root/notes.txt"));
+        feed(&mut app, open);
+        let file = Want::File {
+            name: "debian-13-abc123".to_owned(),
+            path: "/root/notes.txt".to_owned(),
+        };
+        assert_eq!(app.file_wants().last(), Some(&file));
+        let read = Seen::File {
+            text: Some("hello from the sandbox".to_owned()),
+            more: true,
+        };
+        let _ = app.update(Message::View((file.clone(), read)));
+        assert!(shows(&app, "hello from the sandbox"));
+        assert!(shows(
+            &app,
+            "Only its first 64 KB show here. Copy it to Downloads for all of it."
+        ));
+        let copy = app.update(Message::CopyOut("/root/notes.txt".to_owned()));
+        assert!(shows(&app, "Copying…"));
+        feed(&mut app, outputs(copy));
+        assert!(shows(&app, "Copied to ~/Downloads/heron/debian-13-abc123/notes.txt."));
+        let done = COPIED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        assert_eq!(done, [("debian-13-abc123".to_owned(), "/root/notes.txt".to_owned())]);
+        let _ = app.update(Message::View((
+            file,
+            Seen::File {
+                text: None,
+                more: false,
+            },
+        )));
+        assert!(shows(&app, "It is not text. Copy it to Downloads to open it."));
+
+        // Walking on closes the file and reads the new folder instead.
+        feed(&mut app, vec![Message::Browse("/root/src".to_owned())]);
+        assert_eq!(
+            app.file_wants(),
+            [Want::Folder {
+                name: "debian-13-abc123".to_owned(),
+                path: "/root/src".to_owned(),
+                windows: false,
+            }]
+        );
+        assert!(shows(&app, "Reading…"));
+        // Stopped, it reads nothing and says when its files show.
+        let stopped = viewing(sandbox("stopped"), linux(Vec::new()));
+        assert!(stopped.file_wants().is_empty());
+        assert!(shows(&stopped, "Its files show here while it runs."));
+    }
+
+    /// Paths of a sandbox are walked the way its system writes them.
+    #[test]
+    fn a_path_goes_up_and_in_the_way_its_system_writes_it() {
+        assert_eq!(inside("/root", "a b"), "/root/a b");
+        assert_eq!(inside("/", "etc"), "/etc");
+        assert_eq!(inside(r"C:\", "Users"), r"C:\Users");
+        assert_eq!(inside(r"C:\Users", "it's"), r"C:\Users\it's");
+        assert_eq!(above("/root/src").as_deref(), Some("/root"));
+        assert_eq!(above("/root").as_deref(), Some("/"));
+        assert_eq!(above("/"), None);
+        assert_eq!(above(r"C:\Users\x").as_deref(), Some(r"C:\Users"));
+        assert_eq!(above(r"C:\Users").as_deref(), Some(r"C:\"));
+        assert_eq!(above(r"C:\"), None);
+        assert_eq!(size(607), "607 B");
+        assert_eq!(size(4300), "4.2 KB");
+        assert_eq!(size(3 << 30), "3.0 GB");
     }
 }

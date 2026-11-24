@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
@@ -20,7 +20,7 @@ use serde::Deserialize;
 use heron_core::{
     audit,
     config::{Budget, Config, Template},
-    incus,
+    incus::{self, Rest},
 };
 
 const DEFAULT_EXEC_TIMEOUT_SECS: u32 = 120;
@@ -31,6 +31,11 @@ const MAX_COMMAND_BYTES: usize = 64 * 1024;
 const MAX_TASK_CHARS: usize = 200;
 /// Starts the reply of a successful spawn_env; the action log reads the new id back from it.
 const ENV_ID_LABEL: &str = "env_id: ";
+/// The tools that work in a sandbox: before one runs, the sandbox is made ready for it.
+const WORKING: [&str; 5] = ["exec", "read_file", "write_file", "snapshot", "restore"];
+/// How old the note that a sandbox is in use may get before a call writes it again: the reap
+/// timer counts unused time in minutes.
+const USE_NOTED_WITHIN: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize, JsonSchema, Default, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -231,7 +236,7 @@ impl Sandbox {
 #[tool_handler(
     router = self.tool_router,
     name = "heron",
-    instructions = "Disposable sandboxes for running commands that should not touch the user's real machine. Typical flow: list_templates, spawn_env, then exec / read_file / write_file, and destroy when done. A sandbox has no network unless spawn_env is called with network=\"internet\", and it is deleted automatically when its time limit passes. All sandboxes share one budget, so destroy those you no longer need."
+    instructions = "Disposable sandboxes for running commands that should not touch the user's real machine. Typical flow: list_templates, spawn_env, then exec / read_file / write_file, and destroy when done. A sandbox has no network unless spawn_env is called with network=\"internet\", and it is deleted automatically when its time limit passes. All sandboxes share one budget, so destroy those you no longer need. A sandbox nobody uses for a while is stopped to free memory: the next call starts it again and says so."
 )]
 impl ServerHandler for Sandbox {
     /// Puts every tool call in the action log: once before it runs, once when it ends.
@@ -261,10 +266,31 @@ impl ServerHandler for Sandbox {
         };
 
         let started = Instant::now();
-        let outcome = self
-            .tool_router
-            .call(ToolCallContext::new(self, request, context))
-            .await;
+        let working = env_id_argument.as_deref().filter(|_| WORKING.contains(&tool.as_str()));
+        let woke = match working {
+            Some(env_id) => self.wake(env_id).await,
+            None => Ok(None),
+        };
+        let outcome = match woke {
+            Err(refused) => Ok(CallToolResult::error(vec![ContentBlock::text(format!("{refused:#}"))]).into()),
+            Ok(note) => {
+                let mut outcome = self
+                    .tool_router
+                    .call(ToolCallContext::new(self, request, context))
+                    .await;
+                if let (Some(note), Ok(CallToolResponse::Complete(result))) = (note, &mut outcome) {
+                    tell(result, &note);
+                }
+                outcome
+            }
+        };
+        // A long call ends long after the note it made at its start: the time unused counts from now.
+        if let Some(env_id) = working
+            && started.elapsed() >= USE_NOTED_WITHIN
+            && let Err(error) = incus::mark_used(env_id).await
+        {
+            eprintln!("{error:#}");
+        }
         let (ok, text) = match &outcome {
             Ok(CallToolResponse::Complete(result)) => {
                 let text = result.content.iter().find_map(|block| block.as_text());
@@ -304,6 +330,29 @@ impl ServerHandler for Sandbox {
 
 fn report<T>(result: Result<T>) -> Result<T, String> {
     result.map_err(|error| format!("{error:#}"))
+}
+
+/// Adds `note`, what was done to the sandbox before the call, at the end of what the agent
+/// reads: the first line stays what the call says, which the action log keeps.
+fn tell(result: &mut CallToolResult, note: &str) {
+    let note = format!("\n--- note ---\n{note}");
+    match result.content.iter_mut().find_map(|block| match block {
+        ContentBlock::Text(text) => Some(text),
+        _ => None,
+    }) {
+        Some(text) => text.text.push_str(&note),
+        None => result.content.push(ContentBlock::text(note.trim_start())),
+    }
+}
+
+/// What `instance` is doing, for list_envs: why it rests, and what the next call does then.
+fn state(instance: &incus::Instance) -> String {
+    match instance.rest() {
+        _ if instance.is_paused() => "paused (the next call resumes it)".to_owned(),
+        Some(Rest::ByYou) => "stopped by the user (it stays stopped until they start it)".to_owned(),
+        Some(Rest::Idle(minutes)) => format!("stopped after {minutes} minutes without use (the next call starts it)"),
+        None => instance.status.to_lowercase(),
+    }
 }
 
 /// Refuse with a clear message before Incus has to. Incus enforces the same numbers, which
@@ -469,6 +518,45 @@ impl Sandbox {
         })
     }
 
+    /// Makes the sandbox `env_id` ready for an agent's call, and notes that it is in use: one
+    /// that is paused is resumed, and one the reap timer stopped for going unused is started
+    /// again. Says what it did, in words for the agent. One stopped from the window is refused:
+    /// only a person starts that one again.
+    async fn wake(&self, env_id: &str) -> Result<Option<String>> {
+        let instance = incus::instance(env_id).await?;
+        if instance.is_paused() {
+            incus::resume(env_id).await?;
+            return Ok(Some(format!(
+                "{env_id} was paused; it was resumed for this call, and what runs in it carries on where it was."
+            )));
+        }
+        match instance.rest() {
+            Some(Rest::ByYou) => bail!(
+                "{env_id} was stopped by the user from Heron's window. Its files are kept, but it stays stopped \
+                 until the user starts it again: ask them to, or spawn a new sandbox."
+            ),
+            Some(Rest::Idle(minutes)) => {
+                let template = self.template_of(&instance)?;
+                incus::start(env_id).await?;
+                incus::wait_ready(env_id, template, instance.internet()).await?;
+                Ok(Some(format!(
+                    "{env_id} had been stopped after {minutes} minutes without use, to free memory on this PC, and \
+                     was started again for this call. Its files are kept, but programs that were running in it, \
+                     such as servers or jobs in the background, were stopped: start them again if you need them."
+                )))
+            }
+            None => {
+                let noted = instance
+                    .used_at()
+                    .is_some_and(|at| incus::now() < at + USE_NOTED_WITHIN.as_secs());
+                if instance.is_running() && !noted {
+                    incus::mark_used(env_id).await?;
+                }
+                Ok(None)
+            }
+        }
+    }
+
     async fn describe_envs(&self) -> Result<String> {
         if !incus::project_exists().await? {
             return Ok("no sandboxes".to_owned());
@@ -494,7 +582,7 @@ impl Sandbox {
             let mut line = format!(
                 "{}: {}, template {}, network {}, {time_left}",
                 instance.name,
-                instance.status.to_lowercase(),
+                state(instance),
                 instance.template().unwrap_or("unknown"),
                 if instance.internet() { "internet" } else { "none" }
             );
@@ -548,4 +636,54 @@ pub async fn serve() -> Result<()> {
     let service = sandbox.serve(stdio()).await.context("MCP handshake failed")?;
     service.waiting().await.context("MCP server task failed")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rmcp::serde_json::json;
+
+    use super::*;
+
+    /// What was done to a sandbox before a call follows what the call says: its first line, the
+    /// one the action log keeps and the exit code is read from, stays the call's own.
+    #[test]
+    fn a_note_follows_what_the_call_says() {
+        let mut result = CallToolResult::success(vec![ContentBlock::text("exit code: 0\n--- stdout ---\nhi")]);
+        tell(
+            &mut result,
+            "debian-13-ab12cd was paused; it was resumed for this call.",
+        );
+        let text = result.content[0].as_text().unwrap().text.as_str();
+        assert_eq!(
+            text,
+            "exit code: 0\n--- stdout ---\nhi\n--- note ---\ndebian-13-ab12cd was paused; it was resumed for this call."
+        );
+        let mut empty = CallToolResult::success(Vec::new());
+        tell(&mut empty, "resumed");
+        assert_eq!(empty.content[0].as_text().unwrap().text, "--- note ---\nresumed");
+    }
+
+    /// list_envs says why a sandbox rests and what the next call does about it.
+    #[test]
+    fn list_envs_says_why_a_sandbox_rests() {
+        let with = |status: &str, rest: Option<&str>| {
+            let config = match rest {
+                Some(rest) => json!({"user.heron.rest": rest}),
+                None => json!({}),
+            };
+            let instance = json!({"name": "debian-13-ab12cd", "status": status, "config": config});
+            state(&rmcp::serde_json::from_value(instance).unwrap())
+        };
+        assert_eq!(with("Frozen", None), "paused (the next call resumes it)");
+        assert_eq!(
+            with("Stopped", Some("you")),
+            "stopped by the user (it stays stopped until they start it)"
+        );
+        assert_eq!(
+            with("Stopped", Some("idle:30")),
+            "stopped after 30 minutes without use (the next call starts it)"
+        );
+        assert_eq!(with("Stopped", None), "stopped");
+        assert_eq!(with("Running", Some("you")), "running");
+    }
 }
