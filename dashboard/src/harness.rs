@@ -36,14 +36,18 @@ impl Harness {
     }
 
     /// The command that starts it in `folder`, speaking the protocol its keeper reads, on
-    /// `model` or on the one it picks itself.
-    pub fn command(self, folder: &str, model: Option<&str>) -> Command {
+    /// `model` or on the one it picks itself. `note` is appended to its system prompt (for
+    /// example telling it that it works in its own copy of a git project).
+    pub fn command(self, folder: &str, model: Option<&str>, note: Option<&str>) -> Command {
         match self {
             Harness::Omp => {
                 let mut command = Command::new("omp");
                 command.args(["--mode", "rpc-ui", "--cwd", folder]);
                 if let Some(model) = model {
                     command.args(["--model", model]);
+                }
+                if let Some(note) = note {
+                    command.args(["--append-system-prompt", note]);
                 }
                 command
             }
@@ -117,7 +121,7 @@ mod tests {
     fn a_model_is_passed_only_when_picked() {
         let args = |model| {
             Harness::Omp
-                .command("/w", model)
+                .command("/w", model, None)
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()

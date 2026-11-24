@@ -200,6 +200,15 @@ in both.
     provider the plans file (`~/.config/heron/plans`) says is paid per token; a plan's own
     price stands beside this month's sum, never added to it.
 
+22. **Changes is a view over the whole window**, like History: a files list on the left and one
+    file's diff on the right (one at a time under 1150 pixels). Added lines stand up a step on
+    `GHOST` (`#2e4783`) with a thin mint left edge and `+` (changed words highlighted on `RISE`
+    `#3d5590`); taken-away lines sink a step on `DEEP` (`#132247`) with a thin pink left edge
+    and `−` (changed words underlined); unchanged lines lie on the well. A legend at the top
+    names mint as "added" and pink as "taken away". Clicking any line number adds a review
+    comment sent back to the agent; "Undo this file" and every copy finish choice ("Bring it
+    in", "Keep its branch", "Throw it away") ask first.
+
 ## Not allowed
 
 - A colour that is not in rule 2 or one of the tones named in `src/look.rs`, or one of them

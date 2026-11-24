@@ -41,6 +41,10 @@ pub const WELL: Color = color!(0x1a2d58);
 /// A button in a view that is not the one thing to do next: the navy a step lighter. Also
 /// what `inline code` lies on in what an agent wrote.
 pub const GHOST: Color = color!(0x2e4783);
+/// A line taken away in a diff: the well a step deeper, so it sinks below unchanged lines.
+pub const DEEP: Color = color!(0x132247);
+/// Changed words on an added line in a diff: a step lighter than `GHOST`.
+pub const RISE: Color = color!(0x3d5590);
 
 /// The waves and dials of the panel at the top of the wall, in order: the processor and the
 /// PC's memory, then each graphics card. Inside the panel these colours name what is
@@ -691,6 +695,20 @@ pub fn hollow_entry(of: Square) -> impl Fn(&Theme, button::Status) -> button::St
     }
 }
 
+/// The pressed-in floor of the selected hollow entry (e.g. the open file in Changes).
+pub fn hollow_active(of: Square) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, _| {
+        let palette = palette(theme);
+        button::Style {
+            background: Some(WELL.into()),
+            text_color: of.ink(palette),
+            border: border::rounded(ROUND_BUTTON),
+            snap: true,
+            ..Default::default()
+        }
+    }
+}
+
 /// `content` in a hollow pressed into a thing of `of`'s colour: on its floor, under the shade
 /// of its upper lip, with light along its lower lip. A card's facts lie in one; in a view each
 /// part that reads as one block does, so that the parts stand apart.
@@ -723,6 +741,34 @@ pub fn code_box<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> El
         .clip(true)
         .style(|_: &Theme| flat(WELL, ROUND_PLATE))
         .into()
+}
+
+/// Ground colour for one line in the Changes diff view (Look B): added lines stand up a step
+/// (`GHOST`), removed lines sink a step (`DEEP`), unchanged lines lie on the well.
+pub fn diff_line(kind: crate::changes::LineKind) -> impl Fn(&Theme) -> container::Style {
+    use crate::changes::LineKind;
+    move |_| {
+        let ground = match kind {
+            LineKind::Added => GHOST,
+            LineKind::Removed => DEEP,
+            LineKind::Same | LineKind::NoNewline => WELL,
+        };
+        flat(ground, 0.0)
+    }
+}
+
+/// Thin left edge for a diff line (Look B): mint for added, pink for taken away, named by a
+/// legend at the top of the Changes page.
+pub fn diff_edge(kind: crate::changes::LineKind) -> impl Fn(&Theme) -> container::Style {
+    use crate::changes::LineKind;
+    move |_| {
+        let colour = match kind {
+            LineKind::Added => MINT,
+            LineKind::Removed => PINK,
+            LineKind::Same | LineKind::NoNewline => WELL,
+        };
+        flat(colour, 0.0)
+    }
 }
 
 /// `text` as code, each line whole as it was written: one longer than the room scrolls
@@ -1232,6 +1278,10 @@ mod tests {
                 (ON_VIEW_SOFT, DIAL_LIT),
                 (ON_VIEW, dial_pressed()),
                 (ON_VIEW_SOFT, dial_pressed()),
+                // Diff lines in the Changes view (Look B).
+                (ON_VIEW, GHOST),
+                (ON_VIEW, RISE),
+                (ON_VIEW_SOFT, DEEP),
             ];
             for (ink, ground) in pressable.chain(in_hollows).chain(in_view_hollows).chain(elsewhere) {
                 assert!(

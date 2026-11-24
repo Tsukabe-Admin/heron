@@ -256,7 +256,8 @@ pub fn keep(id: &str, folder: &str, harness: &str, model: &str) -> Result<()> {
         .with_context(|| format!("could not listen on {}", keeper.socket_file.display()))?;
     fs::set_permissions(&keeper.socket_file, fs::Permissions::from_mode(0o600))?;
 
-    let mut command = harness.command(folder, model);
+    let copy_note = crate::copy::record(id).map(|copy| crate::copy::agent_note(&copy));
+    let mut command = harness.command(folder, model, copy_note.as_deref());
     command
         .current_dir(folder)
         .stdin(Stdio::piped())

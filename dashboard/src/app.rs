@@ -8,6 +8,7 @@
 //! done from a view, on purpose: answering an agent, giving an agent a task or telling it
 //! more, and ending a program, which asks first.
 
+mod changes_view;
 mod history_view;
 
 pub use history_view::{Sources, Start};
@@ -42,7 +43,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     awake::Awake,
     change::{self, DockerChange, Edit},
-    end,
+    changes, copy, end,
     folds::{self, Folds},
     form::{self, Answers, Form},
     graph,
@@ -148,6 +149,8 @@ pub enum Open {
     /// History: past sessions, what they used, and what agents did in sandboxes. It takes
     /// the whole window.
     History,
+    /// Changes of one agent: its files, diffs, undo, and line comments. Takes the whole window.
+    Changes(String),
     /// A task for a new agent, being written.
     NewTask,
 }
@@ -206,6 +209,31 @@ pub enum Message {
     Models(Harness, Result<Vec<String>, String>),
     Task(text_editor::Action),
     Start,
+    /// Switches whether a new task in a git project gets its own copy (a git worktree).
+    OwnCopy(bool),
+    /// Git facts read in the background for the folder typed in the new-task view.
+    GitFacts(String, Option<copy::GitFacts>),
+    /// Unfinished copies whose agent is gone, shown at the foot of the new-task view.
+    Orphans(Vec<copy::Copy>),
+    /// Actions inside the full-window Changes page.
+    Changes(changes_view::Act),
+    /// Asks whether to bring in, keep the branch of, or throw away an agent's copy.
+    Finish {
+        item: String,
+        copy: Box<copy::Copy>,
+        how: copy::Finish,
+        task: String,
+    },
+    FinishNow,
+    /// Result of finishing an agent's copy.
+    Finished(String, Result<copy::Outcome, String>),
+    /// Asks the agent to merge the user's branch into its copy after a conflict.
+    AskMerge {
+        item: String,
+        worker_id: String,
+        target: String,
+        files: Vec<String>,
+    },
     /// The new agent's id, or why it could not be started.
     Started(Result<String, String>),
     /// What is being typed to an agent Heron started, by its id.
@@ -418,10 +446,25 @@ pub struct App {
     /// How a past session is taken up again in Tern: `history_view::run_in_tern`. Tests put
     /// their own here, so that nothing is started.
     launcher: fn(&past::Session) -> anyhow::Result<String>,
+    /// State of the full-window Changes page.
+    changes_page: changes_view::Page,
+    /// Pending confirmation to finish an agent's copy: `(item id, copy, how, task)`.
+    finishing: Option<(String, copy::Copy, copy::Finish, String)>,
+    /// Outcome of finishing a copy, shown under "When it is done".
+    finished_note: Option<(String, String)>,
+    /// Merge conflict left in an agent's copy: `(item id, worker id, target branch, files)`.
+    conflict: Option<(String, String, String, Vec<String>)>,
+    /// Swappable seams for tests: starting an agent, undoing a file, finishing a copy.
+    starter: fn(&str, &str, Harness, Option<&str>, bool) -> anyhow::Result<String>,
+    undoer: fn(&changes::Since, &changes::FileSum) -> anyhow::Result<String>,
+    finisher: Finisher,
 }
 
+/// Function that ends an agent and brings in, keeps, or discards its copy.
+type Finisher =
+    fn(&copy::Copy, copy::Finish, &str, fn(&str, &Order) -> anyhow::Result<()>) -> anyhow::Result<copy::Outcome>;
+
 /// The task for a new agent, while it is written.
-#[derive(Default)]
 struct Draft {
     folder: String,
     harness: Harness,
@@ -430,9 +473,32 @@ struct Draft {
     task: text_editor::Content,
     /// Folders to pick from: where agents work now, then the projects changed last.
     folders: Vec<String>,
+    /// Whether a new task in a git project gets its own copy (worktree); on by default.
+    own_copy: bool,
+    /// Git facts of the currently typed folder, read in the background.
+    git_facts: Option<(String, Option<copy::GitFacts>)>,
+    /// Copies no running agent owns (swept when the task view opens).
+    orphans: Vec<copy::Copy>,
     problem: Option<String>,
     /// Sent off, and not yet known to have started.
     sending: bool,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Self {
+            folder: String::new(),
+            harness: Harness::default(),
+            model: None,
+            task: text_editor::Content::default(),
+            folders: Vec::new(),
+            own_copy: true,
+            git_facts: None,
+            orphans: Vec::new(),
+            problem: None,
+            sending: false,
+        }
+    }
 }
 
 /// The models a harness can use, for the picker of the view for a new task.
@@ -516,6 +582,13 @@ impl App {
             ender: end::end,
             past: history_view::Page::default(),
             launcher: history_view::run_in_tern,
+            changes_page: changes_view::Page::default(),
+            finishing: None,
+            finished_note: None,
+            conflict: None,
+            starter: workers::start,
+            undoer: changes::undo,
+            finisher: finish_copy,
         };
         if app.open == Some(Open::NewTask) {
             app.draft.folders = app.folders();
@@ -840,15 +913,22 @@ impl App {
                 Task::none()
             }
             Message::Open(open) if self.open.as_ref() != Some(&open) => {
+                let entering_changes = matches!(&open, Open::Changes(_));
                 self.leave_view();
                 if let Open::Thing(id) = &open {
                     self.unseen.remove(id);
+                }
+                if entering_changes {
+                    self.changes_page.reset();
                 }
                 self.open = Some(open);
                 match self.open {
                     Some(Open::NewTask) => {
                         self.draft.folders = self.folders();
-                        self.want_models(self.draft.harness)
+                        let models = self.want_models(self.draft.harness);
+                        let orphans = self.sweep_orphans();
+                        let git = self.probe_git_facts();
+                        Task::batch([models, orphans, git])
                     }
                     Some(Open::History) => self.enter_history(),
                     _ => Task::none(),
@@ -895,7 +975,91 @@ impl App {
             Message::Folder(folder) => {
                 self.draft.folder = folder;
                 self.draft.problem = None;
+                self.probe_git_facts()
+            }
+            Message::OwnCopy(on) => {
+                self.draft.own_copy = on;
                 Task::none()
+            }
+            Message::GitFacts(folder, facts) => {
+                if self.draft.folder.trim() == folder {
+                    self.draft.git_facts = Some((folder, facts));
+                }
+                Task::none()
+            }
+            Message::Orphans(orphans) => {
+                self.draft.orphans = orphans;
+                Task::none()
+            }
+            Message::Changes(act) => self.changes_act(act),
+            Message::Finish { item, copy, how, task } => {
+                self.finishing = Some((item, *copy, how, task));
+                self.conflict = None;
+                Task::none()
+            }
+            Message::FinishNow => match self.finishing.take() {
+                Some((item, copy, how, task)) => {
+                    self.finished_note = Some((item.clone(), "Finishing…".to_owned()));
+                    let finisher = self.finisher;
+                    let keeper = self.keeper;
+                    Task::perform(
+                        background(move || finisher(&copy, how, &task, keeper).map_err(|e| format!("{e:#}"))),
+                        move |result| Message::Finished(item, result),
+                    )
+                }
+                None => Task::none(),
+            },
+            Message::Finished(item, result) => {
+                match result {
+                    Ok(copy::Outcome::Done(words)) => {
+                        self.finished_note = Some((item, words));
+                        self.conflict = None;
+                        lookout::look_again();
+                        return self.sweep_orphans();
+                    }
+                    Ok(copy::Outcome::Conflict { target, files }) => {
+                        let worker_id = self.find(&item).and_then(|thing| match &thing.detail {
+                            Detail::Agent { worker: Some(w), .. } => Some(w.id.clone()),
+                            _ => None,
+                        });
+                        self.finished_note = Some((
+                            item.clone(),
+                            format!(
+                                "Conflicts with {target} in {}. The merge was undone in the copy so your folder stayed clean.",
+                                files.join(", ")
+                            ),
+                        ));
+                        if let Some(worker_id) = worker_id {
+                            self.conflict = Some((item, worker_id, target, files));
+                        }
+                    }
+                    Err(problem) => {
+                        self.finished_note = Some((item, problem));
+                    }
+                }
+                Task::none()
+            }
+            Message::AskMerge {
+                item,
+                worker_id,
+                target,
+                files,
+            } => {
+                self.conflict = None;
+                let text = format!(
+                    "Merge {target} into your branch, resolve the conflicts in {}, and commit.",
+                    files.join(", ")
+                );
+                let keeper = self.keeper;
+                self.finished_note = Some((item.clone(), format!("Asked it to merge {target}…")));
+                Task::perform(
+                    background(move || {
+                        keeper(&worker_id, &Order::Say { text })
+                            .map(|()| format!("Asked it to bring in {target}."))
+                            .map_err(|e| format!("Could not ask it: {e:#}"))
+                    }),
+                    move |result| Message::Done(item, result),
+                )
             }
             Message::Harness(harness) => {
                 if self.draft.harness != harness {
@@ -1002,6 +1166,7 @@ impl App {
                 self.changing = None;
                 self.snapshotting = None;
                 self.stopping = None;
+                self.finishing = None;
                 Task::none()
             }
             Message::Done(item, result) => {
@@ -1120,12 +1285,38 @@ impl App {
         let folder = with_home(self.draft.folder.trim());
         let task = self.draft.task.text();
         let (harness, model) = (self.draft.harness, self.draft.model.clone());
+        let own_copy = self.draft.own_copy;
+        let starter = self.starter;
         Task::perform(
             background(move || {
-                workers::start(&folder, &task, harness, model.as_deref()).map_err(|error| format!("{error:#}"))
+                starter(&folder, &task, harness, model.as_deref(), own_copy).map_err(|e| format!("{e:#}"))
             }),
             Message::Started,
         )
+    }
+
+    fn probe_git_facts(&self) -> Task<Message> {
+        let typed = self.draft.folder.trim().to_owned();
+        if typed.is_empty() {
+            return Task::none();
+        }
+        let expanded = with_home(&typed);
+        Task::perform(
+            background(move || copy::facts(std::path::Path::new(&expanded))),
+            move |facts| Message::GitFacts(typed, facts),
+        )
+    }
+
+    fn sweep_orphans(&self) -> Task<Message> {
+        let live: HashSet<String> = self
+            .things()
+            .iter()
+            .filter_map(|item| match &item.detail {
+                Detail::Agent { worker: Some(w), .. } => Some(w.id.clone()),
+                _ => None,
+            })
+            .collect();
+        Task::perform(background(move || copy::sweep(&live)), Message::Orphans)
     }
 
     fn end_now(&mut self, item: String, ending: Ending) -> Task<Message> {
@@ -1200,6 +1391,9 @@ impl App {
         self.snapshotting = None;
         self.snapshotted = None;
         self.stopping = None;
+        self.finishing = None;
+        self.finished_note = None;
+        self.conflict = None;
         self.folder = None;
         self.file = None;
         self.copied = None;
@@ -1328,12 +1522,21 @@ impl App {
                 folders.push(folder);
             }
         };
+        let copies = copy::records();
         for item in self.things() {
             if let Detail::Agent {
-                folder: Some(folder), ..
+                folder: Some(folder),
+                worker,
+                ..
             } = &item.detail
             {
-                add(look::short_path(folder));
+                // Map an agent's copy folder back to its real repo so suggestions stay clean.
+                let mapped = worker
+                    .as_ref()
+                    .and_then(|w| copies.iter().find(|c| c.id == w.id))
+                    .map(|c| c.repo.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| folder.clone());
+                add(look::short_path(&mapped));
             }
         }
         let home = std::env::var("HOME").unwrap_or_default();
@@ -1361,6 +1564,7 @@ impl App {
         // A view's own sources are read only while it is open: closing it ends them.
         let mut wants = self.open_thing().map(Want::of).unwrap_or_default();
         wants.extend(self.file_wants());
+        wants.extend(self.changes_wants());
         all.extend(
             wants
                 .into_iter()
@@ -1632,9 +1836,9 @@ impl App {
         };
         let page: Element<'_, Message> = match &self.open {
             None => wall(size.width).into(),
-            // History takes the whole window, as a view does in a narrow one.
+            // History and Changes take the whole window, as a view does in a narrow one.
             Some(Open::History) => self.history(size.width),
-            // The view stands beside the wall, as tall as the window.
+            Some(Open::Changes(item_id)) => self.changes_view(item_id, size.width),
             Some(open) if size.width >= WIDE => row![
                 wall(size.width - VIEW_WIDTH).width(Fill),
                 self.side(open, VIEW_WIDTH, true)
@@ -2179,6 +2383,7 @@ impl App {
         let room = width - left - VIEW_GAP - 2.0 * VIEW_PAD - look::SCROLLBAR_ROOM;
         let (heading, body) = match open {
             Open::History => return self.history(width),
+            Open::Changes(item_id) => return self.changes_view(item_id, width),
             Open::NewTask => (NEW_TASK.to_owned(), self.new_task()),
             Open::Thing(key) => match self.find(key) {
                 Some(item) => (item.name.clone(), self.about(item, room)),
@@ -2307,6 +2512,7 @@ impl App {
                         .push(space().height(look::S8))
                         .push(link("Whole session", Message::Past(whole)));
                 }
+                page = self.changes_part(page, item, inside);
                 if !helpers.is_empty() {
                     let mut under = Column::new().spacing(look::S4);
                     for helper in helpers {
@@ -3534,6 +3740,7 @@ impl App {
                 );
             }
         }
+        page = self.copy_switch_part(page);
         page = page
             .push(heading("Program"))
             .push(
@@ -3565,7 +3772,310 @@ impl App {
                 .push(space().height(look::S8))
                 .push(fact(problem.as_str(), ON_VIEW).wrapping(Wrapping::WordOrGlyph));
         }
+        page = self.orphans_part(page);
         page.into()
+    }
+
+    /// "What it changed" and (for a copy agent) "When it is done" in an agent's view.
+    fn changes_part<'a>(&'a self, mut page: Column<'a, Message>, item: &'a Item, inside: f32) -> Column<'a, Message> {
+        let Some((_, copy, summary)) = self.changed_of(item) else {
+            return page;
+        };
+        let has_changes = !summary.files.is_empty() || !summary.plain_names.is_empty();
+        if has_changes {
+            let (add, rem) = summary.totals();
+            let mut block = Column::new().spacing(look::S4);
+            if !summary.files.is_empty() {
+                block = block.push(fact(
+                    format!(
+                        "{} files changed: {add} lines added, {rem} taken away",
+                        summary.files.len()
+                    ),
+                    ON_VIEW,
+                ));
+                for file in summary.files.iter().take(10) {
+                    let counts = match (file.added, file.removed) {
+                        (Some(a), Some(r)) => format!("+{a} −{r}"),
+                        _ => "binary".to_owned(),
+                    };
+                    let label = look::cut_start(&file.path, look::fits_typed(inside - 90.0));
+                    block = block.push(
+                        row![typed(label, ON_VIEW).width(Fill), typed(counts, ON_VIEW_SOFT)]
+                            .spacing(look::S8)
+                            .align_y(Center),
+                    );
+                }
+                if summary.files.len() > 10 {
+                    block = block.push(fact(format!("… and {} more", summary.files.len() - 10), ON_VIEW_SOFT));
+                }
+            } else {
+                block = block.push(fact(
+                    format!("{} files touched (not a git project)", summary.plain_names.len()),
+                    ON_VIEW,
+                ));
+            }
+            block = block
+                .push(space().height(look::S4))
+                .push(link("See the changes", Message::Open(Open::Changes(item.id.clone()))));
+            page = page.push(part("What it changed", block));
+        }
+        if let Some(copy) = copy {
+            let task = match &item.detail {
+                Detail::Agent { worker: Some(w), .. } => w.task.clone(),
+                _ => item.name.clone(),
+            };
+            let asks_empty = matches!(&item.detail, Detail::Agent { asks, .. } if asks.is_empty());
+            let busy = item.running && item.active;
+            let bring_press = match !busy && has_changes && asks_empty {
+                true => Press::Go,
+                false => Press::Plain,
+            };
+            let project = copy.project_name();
+            let mut done = Column::new().spacing(look::S8);
+            if busy {
+                done = done.push(fact(
+                    "Stop it first to bring its work in, keep its branch, or throw its copy away.",
+                    ON_VIEW_SOFT,
+                ));
+            } else {
+                done = done.push(
+                    Row::new()
+                        .push(press(
+                            format!("Bring it into {project}"),
+                            bring_press,
+                            Message::Finish {
+                                item: item.id.clone(),
+                                copy: Box::new(copy.clone()),
+                                how: copy::Finish::BringIn,
+                                task: task.clone(),
+                            },
+                        ))
+                        .push(press(
+                            "Keep its branch",
+                            Press::Plain,
+                            Message::Finish {
+                                item: item.id.clone(),
+                                copy: Box::new(copy.clone()),
+                                how: copy::Finish::KeepBranch,
+                                task: task.clone(),
+                            },
+                        ))
+                        .push(press(
+                            "Throw it away",
+                            Press::Plain,
+                            Message::Finish {
+                                item: item.id.clone(),
+                                copy: Box::new(copy.clone()),
+                                how: copy::Finish::ThrowAway,
+                                task,
+                            },
+                        ))
+                        .spacing(look::S8)
+                        .wrap(),
+                );
+            }
+            done = done.push(
+                fact(
+                    format!(
+                        "It works in {} on {}.",
+                        look::short_path(&copy.path.to_string_lossy()),
+                        copy.branch
+                    ),
+                    ON_VIEW_SOFT,
+                )
+                .wrapping(Wrapping::WordOrGlyph),
+            );
+            if let Some((of, pending, how, _)) = &self.finishing
+                && of == &item.id
+            {
+                done = done.push(self.finish_question(pending, *how, summary.files.len()));
+            }
+            if let Some(words) = said(&self.finished_note, &item.id) {
+                done = done.push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
+            }
+            if let Some((of, worker_id, target, files)) = &self.conflict
+                && of == &item.id
+            {
+                done = done.push(press(
+                    format!("Ask it to merge {target}"),
+                    Press::Go,
+                    Message::AskMerge {
+                        item: item.id.clone(),
+                        worker_id: worker_id.clone(),
+                        target: target.clone(),
+                        files: files.clone(),
+                    },
+                ));
+            }
+            page = page.push(part("When it is done", done));
+        }
+        page
+    }
+
+    fn finish_question<'a>(&self, copy: &copy::Copy, how: copy::Finish, files: usize) -> Element<'a, Message> {
+        let project = copy.project_name();
+        let (question, yes) = match how {
+            copy::Finish::BringIn => (
+                format!(
+                    "Bring its work into {project}? {files} file(s) change in {}. The agent ends and its copy is removed.",
+                    look::short_path(&copy.repo.to_string_lossy())
+                ),
+                "Yes, bring it in",
+            ),
+            copy::Finish::KeepBranch => (
+                format!(
+                    "End it and keep its work on the branch {}? Its copy is removed; nothing is lost.",
+                    copy.branch
+                ),
+                "Yes, keep the branch",
+            ),
+            copy::Finish::ThrowAway => (
+                format!(
+                    "Throw away its work? {files} changed file(s) and its commits on {} are lost, and the agent ends.",
+                    copy.branch
+                ),
+                "Yes, throw it away",
+            ),
+        };
+        column![
+            fact(question, ON_VIEW).wrapping(Wrapping::WordOrGlyph),
+            row![
+                press(yes, Press::Plain, Message::FinishNow),
+                press("No", Press::Plain, Message::KeepIt),
+            ]
+            .spacing(BETWEEN),
+        ]
+        .spacing(look::S8)
+        .into()
+    }
+
+    /// "Its own copy" toggle and git notes under Folder in the new-task view.
+    fn copy_switch_part<'a>(&'a self, mut page: Column<'a, Message>) -> Column<'a, Message> {
+        let typed_folder = self.draft.folder.trim();
+        let Some((for_folder, facts)) = &self.draft.git_facts else {
+            return page;
+        };
+        if for_folder != typed_folder {
+            return page;
+        }
+        page = page.push(space().height(look::S8));
+        let Some(facts) = facts else {
+            return page.push(
+                fact(
+                    "Not a git project: it works in the folder itself, and only the names of the files it changes can be shown.",
+                    ON_VIEW_SOFT,
+                )
+                .wrapping(Wrapping::WordOrGlyph),
+            );
+        };
+        if facts.head.is_none() {
+            return page.push(
+                fact(
+                    "This git project has no commits yet: it works in the folder itself.",
+                    ON_VIEW_SOFT,
+                )
+                .wrapping(Wrapping::WordOrGlyph),
+            );
+        }
+        let toggle = row![
+            history_view::choice(
+                "Its own copy",
+                self.draft.own_copy,
+                Message::OwnCopy(!self.draft.own_copy)
+            ),
+            fact(if self.draft.own_copy { "on" } else { "off" }, ON_VIEW_SOFT),
+        ]
+        .spacing(look::S8)
+        .align_y(Center);
+        page = page.push(toggle);
+        let project = facts.repo.file_name().and_then(|n| n.to_str()).unwrap_or("the project");
+        let branch = facts.branch.as_deref().unwrap_or("HEAD");
+        let head_short = facts.head.as_deref().map(|sha| &sha[..sha.len().min(7)]).unwrap_or("");
+        let note = if self.draft.own_copy {
+            let mut text = format!(
+                "It works in a copy of {project} on a branch of its own (a git worktree), starting from {branch} ({head_short}). Your folder stays as it is until you bring its work in."
+            );
+            if facts.dirty_files > 0 {
+                text.push_str(&format!(
+                    " Your own {} uncommitted file(s) stay in your folder.",
+                    facts.dirty_files
+                ));
+            }
+            if !facts.will_copy.is_empty() {
+                text.push_str(&format!(" Copies in: {}.", facts.will_copy.join(", ")));
+            }
+            text
+        } else {
+            format!(
+                "It works straight in {}.",
+                look::short_path(&facts.repo.to_string_lossy())
+            )
+        };
+        page.push(space().height(look::S4))
+            .push(fact(note, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph))
+    }
+
+    /// Orphan worktree copies whose agent is gone, listed at the foot of the new-task view.
+    fn orphans_part<'a>(&'a self, mut page: Column<'a, Message>) -> Column<'a, Message> {
+        if self.draft.orphans.is_empty() {
+            return page;
+        }
+        page = page.push(heading("Copies no agent works in"));
+        let mut rows = Column::new().spacing(look::S8);
+        for orphan in &self.draft.orphans {
+            let item_key = format!("orphan:{}", orphan.id);
+            let mut block = column![
+                typed(&orphan.branch, ON_VIEW),
+                fact(
+                    format!("Copy of {}", look::short_path(&orphan.repo.to_string_lossy())),
+                    ON_VIEW_SOFT
+                ),
+                row![
+                    press(
+                        "Bring in",
+                        Press::Plain,
+                        Message::Finish {
+                            item: item_key.clone(),
+                            copy: Box::new(orphan.clone()),
+                            how: copy::Finish::BringIn,
+                            task: orphan.branch.clone(),
+                        },
+                    ),
+                    press(
+                        "Keep branch",
+                        Press::Plain,
+                        Message::Finish {
+                            item: item_key.clone(),
+                            copy: Box::new(orphan.clone()),
+                            how: copy::Finish::KeepBranch,
+                            task: orphan.branch.clone(),
+                        },
+                    ),
+                    press(
+                        "Throw away",
+                        Press::Plain,
+                        Message::Finish {
+                            item: item_key.clone(),
+                            copy: Box::new(orphan.clone()),
+                            how: copy::Finish::ThrowAway,
+                            task: orphan.branch.clone(),
+                        },
+                    ),
+                ]
+                .spacing(look::S8),
+            ]
+            .spacing(look::S4);
+            if let Some((of, pending, how, _)) = &self.finishing
+                && of == &item_key
+            {
+                block = block.push(self.finish_question(pending, *how, 0));
+            }
+            if let Some(words) = said(&self.finished_note, &item_key) {
+                block = block.push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
+            }
+            rows = rows.push(look::sunk(block, Square::Open));
+        }
+        page.push(rows)
     }
 
     /// The view of a thing that no longer exists, by its `id` and `name` as last seen: how the
@@ -3895,6 +4405,34 @@ fn keys(event: keyboard::Event) -> Option<Message> {
         }
         _ => None,
     }
+}
+
+/// Production finisher: ends the agent via its keeper (if running), waits briefly for it to exit,
+/// and completes the git worktree operation, then forgets the report.
+fn finish_copy(
+    copy: &copy::Copy,
+    how: copy::Finish,
+    task: &str,
+    keeper: fn(&str, &Order) -> anyhow::Result<()>,
+) -> anyhow::Result<copy::Outcome> {
+    let outcome = copy::finish(copy, how, task, || {
+        let _ = keeper(&copy.id, &Order::End);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let alive = workers::reports()
+                .into_iter()
+                .any(|r| r.id == copy.id && r.phase != crate::worker::Phase::Ended);
+            if !alive {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    })?;
+    if matches!(outcome, copy::Outcome::Done(_)) {
+        let _ = workers::forget(&copy.id);
+    }
+    Ok(outcome)
 }
 
 /// The window coming to the front or going behind another.
@@ -6312,5 +6850,184 @@ mod resting_tests {
         let _ = app.update(Message::NextNeedsYou { bare: false });
         assert_eq!(app.open, Some(Open::Thing("a1".to_owned())));
         assert!(app.unseen.is_empty());
+    }
+
+    /// Task view offers "Its own copy" (on by default) for a git folder; the agent view shows
+    /// changed files and ask-first copy finish buttons; Changes page opens, attaches a line
+    /// comment and sends it through the stand-in keeper, and asks before Undo.
+    #[test]
+    fn review_work_copy_switch_changes_comments_undo_and_finish_asks() {
+        use std::sync::Mutex;
+        static STARTED_COPY: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+        fn fake_start(_: &str, _: &str, _: Harness, _: Option<&str>, own_copy: bool) -> anyhow::Result<String> {
+            STARTED_COPY.lock().unwrap().push(own_copy);
+            Ok("aa11bb22".to_owned())
+        }
+        static ORDERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn fake_keeper(_: &str, order: &Order) -> anyhow::Result<()> {
+            if let Order::Say { text } = order {
+                ORDERS.lock().unwrap().push(text.clone());
+            }
+            Ok(())
+        }
+        let mut app = App::new(Some(Open::NewTask), Mode::LightGrey);
+        app.starter = fake_start;
+        app.keeper = fake_keeper;
+        let _ = app.update(Message::Folder("~/Projects/heron".to_owned()));
+        let _ = app.update(Message::GitFacts(
+            "~/Projects/heron".to_owned(),
+            Some(copy::GitFacts {
+                repo: PathBuf::from("/tmp/heron"),
+                sub: PathBuf::new(),
+                head: Some("58fe529abc".to_owned()),
+                branch: Some("main".to_owned()),
+                dirty_files: 2,
+                will_copy: vec![".env".to_owned(), "target".to_owned()],
+            }),
+        ));
+        assert!(shows(&app, "Its own copy"));
+        let _ = app.update(Message::Task(text_editor::Action::Edit(text_editor::Edit::Insert('x'))));
+        let started = app.update(Message::Start);
+        feed(&mut app, outputs(started));
+        assert_eq!(*STARTED_COPY.lock().unwrap(), [true]);
+
+        // Agent view with Changed + Copy loaded shows files, "See the changes", and "When it is done".
+        let agent = Item {
+            id: "worker:ab12".to_owned(),
+            source: Source::Process,
+            kind: Kind::Agent,
+            isolation: Isolation::Process,
+            name: "Fix it".to_owned(),
+            running: true,
+            started_by: "Heron".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: "waiting for you".to_owned(),
+            active: false,
+            since: Some(100),
+            detail: Detail::Agent {
+                harness: "omp".to_owned(),
+                pid: 42,
+                folder: Some("/tmp/copy-1".to_owned()),
+                pane: None,
+                session_file: None,
+                last_deed: None,
+                helpers: Vec::new(),
+                asks: Vec::new(),
+                worker: Some(crate::model::Worker {
+                    id: "ab12".to_owned(),
+                    model: None,
+                    task: "Fix it".to_owned(),
+                    said: None,
+                    ended: None,
+                }),
+            },
+            ending: None,
+        };
+        let mut app = App::new(Some(Open::Thing(agent.id.clone())), Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent.clone()],
+            ..Sight::default()
+        })));
+        app.keeper = fake_keeper;
+        let fake_copy = copy::Copy {
+            id: "ab12".to_owned(),
+            repo: PathBuf::from("/tmp/heron"),
+            sub: PathBuf::new(),
+            path: PathBuf::from("/tmp/copy-1"),
+            branch: "heron/fix-ab12".to_owned(),
+            base: "58fe529".to_owned(),
+            base_branch: Some("main".to_owned()),
+            made_at: 1000,
+            copied: Vec::new(),
+            finished: None,
+        };
+        let since = changes::Since::Start {
+            folder: PathBuf::from("/tmp/copy-1"),
+            commit: "58fe529".to_owned(),
+        };
+        let file = changes::FileSum {
+            path: "src/app.rs".to_owned(),
+            old_path: None,
+            status: changes::Status::Changed,
+            added: Some(1),
+            removed: Some(1),
+            its_own: true,
+        };
+        let changed_want = Want::Changed {
+            worker_id: Some("ab12".to_owned()),
+            folder: "/tmp/copy-1".to_owned(),
+            session_file: None,
+        };
+        let _ = app.update(Message::View((
+            changed_want.clone(),
+            Seen::Changed(Box::new(view::Changed {
+                since: since.clone(),
+                copy: Some(fake_copy),
+                summary: changes::Summary {
+                    files: vec![file.clone()],
+                    ..changes::Summary::default()
+                },
+            })),
+        )));
+        assert!(shows(&app, "See the changes"));
+        assert!(shows(&app, "Bring it into heron"));
+        // Clicking "Bring it into heron" asks first; "No" clears it.
+        let bring = clicks(&app, "Bring it into heron");
+        feed(&mut app, bring);
+        assert!(shows(&app, "Yes, bring it in"));
+        feed(&mut app, vec![Message::KeepIt]);
+        assert!(!shows(&app, "Yes, bring it in"));
+
+        // Open the Changes page, load a diff, add a line comment, send it, and check Undo asks first.
+        let _ = app.update(Message::Open(Open::Changes(agent.id.clone())));
+        let _ = app.update(Message::View((
+            changed_want,
+            Seen::Changed(Box::new(view::Changed {
+                since: since.clone(),
+                copy: None,
+                summary: changes::Summary {
+                    files: vec![file.clone()],
+                    ..changes::Summary::default()
+                },
+            })),
+        )));
+        let diff_want = Want::Diff {
+            since,
+            path: "src/app.rs".to_owned(),
+            old_path: None,
+            limit: changes::DEFAULT_CAP,
+        };
+        let _ = app.update(Message::View((
+            diff_want,
+            Seen::Diff(changes::parse_unified(
+                "@@ -1,1 +1,1 @@\n-old line\n+new line\n",
+                "src/app.rs",
+                changes::DEFAULT_CAP,
+            )),
+        )));
+        assert!(shows(&app, "app.rs"));
+        let _ = app.update(Message::Changes(changes_view::Act::PickFile("src/app.rs".to_owned())));
+        assert!(shows(&app, "Undo this file"));
+        let _ = app.update(Message::Changes(changes_view::Act::AskUndo(file)));
+        assert!(shows(&app, "Yes, undo it"));
+        let _ = app.update(Message::Changes(changes_view::Act::CancelUndo));
+        assert!(!shows(&app, "Yes, undo it"));
+
+        let _ = app.update(Message::Changes(changes_view::Act::StartComment {
+            path: "src/app.rs".to_owned(),
+            line: 1,
+            removed: false,
+            quote: "new line".to_owned(),
+        }));
+        let _ = app.update(Message::Changes(changes_view::Act::CommentText(
+            "Keep old line".to_owned(),
+        )));
+        let _ = app.update(Message::Changes(changes_view::Act::AddComment));
+        assert!(shows(&app, "Send 1 comment"));
+        let sent = app.update(Message::Changes(changes_view::Act::SendComments));
+        feed(&mut app, outputs(sent));
+        let orders = ORDERS.lock().unwrap();
+        assert!(orders.iter().any(|o| o.contains("Keep old line")), "{orders:?}");
     }
 }

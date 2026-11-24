@@ -20,9 +20,12 @@
 mod app;
 mod awake;
 mod change;
+mod changes;
+mod copy;
 mod end;
 mod folds;
 mod form;
+mod git;
 mod graph;
 mod harness;
 mod history;

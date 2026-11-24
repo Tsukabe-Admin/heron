@@ -1,0 +1,935 @@
+//! Reading, diffing, undoing and commenting on the files an agent changed.
+//!
+//! Uses a temporary git index (`git::TempIndex`) so untracked files show as added and the user's
+//! own index and `git status` are never touched.
+
+use std::{
+    collections::HashSet,
+    fs,
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+
+use crate::{git, sources::omp};
+
+/// Default line cap per open file diff before "Show the other N lines".
+pub const DEFAULT_CAP: usize = 400;
+/// Maximum diff bytes read from git for one file.
+const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
+
+/// Since when changes are counted, and in which folder.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize)]
+pub enum Since {
+    /// A Heron agent: its copy's base commit, or the snapshot ref made when it started.
+    Start { folder: PathBuf, commit: String },
+    /// Any other agent: the folder's last commit (`HEAD`).
+    LastCommit { folder: PathBuf },
+    /// One commit an agent made: what that commit changed.
+    Commit { folder: PathBuf, sha: String },
+}
+
+impl Since {
+    pub fn folder(&self) -> &Path {
+        match self {
+            Self::Start { folder, .. } | Self::LastCommit { folder } | Self::Commit { folder, .. } => folder,
+        }
+    }
+}
+
+/// How one file changed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Status {
+    Added,
+    Changed,
+    Deleted,
+    Renamed,
+}
+
+/// Summary of one changed file.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct FileSum {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: Status,
+    /// `None` for binary files.
+    pub added: Option<u32>,
+    pub removed: Option<u32>,
+    /// True when this session's `changes.jsonl` named this file (always true in a copy).
+    pub its_own: bool,
+}
+
+impl FileSum {
+    /// Lock files and generated artifacts folded by default in the files list.
+    pub fn is_generated(&self) -> bool {
+        let name = self.path.rsplit('/').next().unwrap_or(&self.path);
+        matches!(
+            name,
+            "Cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock"
+        ) || name.ends_with(".lock")
+    }
+}
+
+/// One commit recorded by an OMP session in `changes.jsonl`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct AgentCommit {
+    pub sha: String,
+    pub files: usize,
+}
+
+/// All files changed, plus any files an agent in a copy touched in the main repo and its commits.
+#[derive(Clone, PartialEq, Eq, Default, Debug, Serialize)]
+pub struct Summary {
+    pub files: Vec<FileSum>,
+    /// Files outside the agent's copy (in the main repo) touched in `changes.jsonl`.
+    pub escaped: Vec<String>,
+    /// Commits recorded by this session in `changes.jsonl`.
+    pub commits: Vec<AgentCommit>,
+    /// Names of files changed when the folder is not a git repo (from `changes.jsonl` only).
+    pub plain_names: Vec<String>,
+}
+
+impl Summary {
+    pub fn totals(&self) -> (u32, u32) {
+        self.files.iter().fold((0, 0), |(a, r), f| {
+            (a + f.added.unwrap_or(0), r + f.removed.unwrap_or(0))
+        })
+    }
+}
+
+/// Parsed unified diff for one file.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct Diff {
+    pub path: String,
+    pub status: Status,
+    pub binary: bool,
+    pub hunks: Vec<Hunk>,
+    /// Number of lines omitted past the cap, if any.
+    pub cut: Option<u32>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct Hunk {
+    pub old_start: u32,
+    pub new_start: u32,
+    pub old_count: u32,
+    pub new_count: u32,
+    pub lines: Vec<Line>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LineKind {
+    Same,
+    Added,
+    Removed,
+    NoNewline,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct Line {
+    pub kind: LineKind,
+    pub old: Option<u32>,
+    pub new: Option<u32>,
+    pub text: String,
+    /// Byte ranges within `text` of words that changed compared to the paired line.
+    pub marks: Vec<Range<usize>>,
+}
+
+/// A review comment attached to one line of a diff.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Comment {
+    pub path: String,
+    pub line: u32,
+    pub removed: bool,
+    pub quote: String,
+    pub note: String,
+}
+
+/// Takes a snapshot commit of `folder` at `refs/heron/<id>` without touching the user's index
+/// or `git status`, so changes made by an agent running without a copy can be diffed from start.
+pub fn snapshot(folder: &Path, id: &str) -> Result<String> {
+    let idx = git::TempIndex::of(folder)?;
+    let idx_path = idx.path_str()?;
+    let tree = String::from_utf8_lossy(&git::run_env(
+        folder,
+        &["write-tree"],
+        &[("GIT_INDEX_FILE", idx_path)],
+        None,
+    )?)
+    .trim()
+    .to_owned();
+    let head = git::text(folder, &["rev-parse", "--verify", "-q", "HEAD"]).ok();
+    let msg = format!("Heron: before agent {id}");
+    let mut args = vec!["commit-tree", "--no-gpg-sign"];
+    if let Some(parent) = &head {
+        args.extend(["-p", parent.as_str()]);
+    }
+    args.extend(["-m", &msg, &tree]);
+    let identity = [
+        ("GIT_AUTHOR_NAME", "Heron"),
+        ("GIT_AUTHOR_EMAIL", "heron@localhost"),
+        ("GIT_COMMITTER_NAME", "Heron"),
+        ("GIT_COMMITTER_EMAIL", "heron@localhost"),
+    ];
+    let sha = String::from_utf8_lossy(&git::run_env(folder, &args, &identity, None)?)
+        .trim()
+        .to_owned();
+    let refname = format!("refs/heron/{id}");
+    git::run(folder, &["update-ref", &refname, &sha])?;
+    Ok(sha)
+}
+
+/// Removes the start snapshot ref for agent `id`, if present.
+pub fn drop_snapshot(folder: &Path, id: &str) {
+    let refname = format!("refs/heron/{id}");
+    let _ = git::run(folder, &["update-ref", "-d", &refname]);
+}
+
+/// Checks whether a start snapshot ref exists for agent `id` in `folder`.
+pub fn has_snapshot(folder: &Path, id: &str) -> Option<String> {
+    let refname = format!("refs/heron/{id}");
+    git::text(folder, &["rev-parse", "--verify", "-q", &refname]).ok()
+}
+
+/// Reads the summary of changed files for `since` (plus `changes.jsonl` facts if known).
+pub fn summary(since: &Since, session_file: Option<&str>, main_repo: Option<&Path>) -> Result<Summary> {
+    let folder = since.folder();
+    let top = git::text(folder, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
+    let session_facts = session_file
+        .map(|file| read_session_changes(file, top.as_deref().ok(), main_repo))
+        .unwrap_or_default();
+
+    let Ok(repo_top) = top else {
+        return Ok(Summary {
+            plain_names: session_facts.own_paths.into_iter().collect(),
+            ..Summary::default()
+        });
+    };
+
+    let (numstat_bytes, status_bytes) = match since {
+        Since::Start { commit, .. } => {
+            let idx = git::TempIndex::of(&repo_top)?;
+            let env = [("GIT_INDEX_FILE", idx.path_str()?)];
+            let num = git::run_env(
+                &repo_top,
+                &[
+                    "diff",
+                    "--cached",
+                    "-z",
+                    "--numstat",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "-M",
+                    commit,
+                ],
+                &env,
+                None,
+            )?;
+            let st = git::run_env(
+                &repo_top,
+                &[
+                    "diff",
+                    "--cached",
+                    "-z",
+                    "--name-status",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "-M",
+                    commit,
+                ],
+                &env,
+                None,
+            )?;
+            (num, st)
+        }
+        Since::LastCommit { .. } => {
+            let idx = git::TempIndex::of(&repo_top)?;
+            let env = [("GIT_INDEX_FILE", idx.path_str()?)];
+            let num = git::run_env(
+                &repo_top,
+                &[
+                    "diff",
+                    "--cached",
+                    "-z",
+                    "--numstat",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "-M",
+                    "HEAD",
+                ],
+                &env,
+                None,
+            )?;
+            let st = git::run_env(
+                &repo_top,
+                &[
+                    "diff",
+                    "--cached",
+                    "-z",
+                    "--name-status",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "-M",
+                    "HEAD",
+                ],
+                &env,
+                None,
+            )?;
+            (num, st)
+        }
+        Since::Commit { sha, .. } => {
+            let num = git::run(
+                &repo_top,
+                &[
+                    "show",
+                    "--format=",
+                    "-z",
+                    "--numstat",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "-M",
+                    sha,
+                ],
+            )?;
+            let st = git::run(
+                &repo_top,
+                &[
+                    "show",
+                    "--format=",
+                    "-z",
+                    "--name-status",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "-M",
+                    sha,
+                ],
+            )?;
+            (num, st)
+        }
+    };
+
+    let all_own = matches!(since, Since::Start { .. } | Since::Commit { .. });
+    let mut files = parse_numstat_and_status(&numstat_bytes, &status_bytes, &session_facts.own_paths, all_own);
+    files.sort_by(|a, b| (!a.its_own, a.is_generated(), &a.path).cmp(&(!b.its_own, b.is_generated(), &b.path)));
+    Ok(Summary {
+        files,
+        escaped: session_facts.escaped,
+        commits: session_facts.commits,
+        plain_names: Vec::new(),
+    })
+}
+
+/// Reads and parses the unified diff for one file, capped at `max_lines` lines.
+pub fn diff(since: &Since, path: &str, old_path: Option<&str>, max_lines: usize) -> Result<Diff> {
+    let folder = since.folder();
+    let repo_top = PathBuf::from(git::text(folder, &["rev-parse", "--show-toplevel"])?);
+    let mut paths = vec!["--", path];
+    if let Some(old) = old_path {
+        paths.push(old);
+    }
+    let raw = match since {
+        Since::Start { commit, .. } => {
+            let idx = git::TempIndex::of(&repo_top)?;
+            let env = [("GIT_INDEX_FILE", idx.path_str()?)];
+            let mut args = vec![
+                "diff",
+                "--cached",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-M",
+                "-U3",
+                commit.as_str(),
+            ];
+            args.extend(paths);
+            git::run_env(&repo_top, &args, &env, None)?
+        }
+        Since::LastCommit { .. } => {
+            let idx = git::TempIndex::of(&repo_top)?;
+            let env = [("GIT_INDEX_FILE", idx.path_str()?)];
+            let mut args = vec![
+                "diff",
+                "--cached",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-M",
+                "-U3",
+                "HEAD",
+            ];
+            args.extend(paths);
+            git::run_env(&repo_top, &args, &env, None)?
+        }
+        Since::Commit { sha, .. } => {
+            let mut args = vec![
+                "show",
+                "--format=",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-M",
+                "-U3",
+                sha.as_str(),
+            ];
+            args.extend(paths);
+            git::run(&repo_top, &args)?
+        }
+    };
+    let slice = &raw[..raw.len().min(MAX_DIFF_BYTES)];
+    Ok(parse_unified(&String::from_utf8_lossy(slice), path, max_lines))
+}
+
+/// Undoes one file back to `since`'s base commit (or deletes it when it was newly created).
+pub fn undo(since: &Since, file: &FileSum) -> Result<String> {
+    let (folder, base) = match since {
+        Since::Start { folder, commit } => (folder.as_path(), commit.as_str()),
+        Since::LastCommit { folder } => (folder.as_path(), "HEAD"),
+        Since::Commit { .. } => bail!("cannot undo a file inside a past commit"),
+    };
+    let repo_top = PathBuf::from(git::text(folder, &["rev-parse", "--show-toplevel"])?);
+    match file.status {
+        Status::Added => {
+            let target = repo_top.join(&file.path);
+            if target.exists() {
+                fs::remove_file(&target).with_context(|| format!("could not delete {}", file.path))?;
+            }
+            let _ = git::run(
+                &repo_top,
+                &["rm", "-q", "--cached", "--ignore-unmatch", "--", &file.path],
+            );
+        }
+        Status::Changed | Status::Deleted => {
+            git::run(
+                &repo_top,
+                &["restore", &format!("--source={base}"), "--worktree", "--", &file.path],
+            )
+            .with_context(|| format!("could not put back {}", file.path))?;
+        }
+        Status::Renamed => {
+            let old = file.old_path.as_deref().unwrap_or(&file.path);
+            git::run(
+                &repo_top,
+                &["restore", &format!("--source={base}"), "--worktree", "--", old],
+            )
+            .with_context(|| format!("could not put back {old}"))?;
+            let new_target = repo_top.join(&file.path);
+            if new_target.exists() && file.path != old {
+                let _ = fs::remove_file(&new_target);
+            }
+            let _ = git::run(
+                &repo_top,
+                &["rm", "-q", "--cached", "--ignore-unmatch", "--", &file.path],
+            );
+        }
+    }
+    Ok(format!("Put back {}.", file.path))
+}
+
+/// Formats collected review comments, a general note, and any undone files into one message
+/// for the agent.
+pub fn comments_text(comments: &[Comment], general: &str, undone: &[String]) -> String {
+    let mut out = String::new();
+    if !comments.is_empty() {
+        out.push_str("I looked at your changes. My comments:\n\n");
+        for (idx, comment) in comments.iter().enumerate() {
+            let side = if comment.removed { " (line you took away)" } else { "" };
+            out.push_str(&format!(
+                "{}. {}, line {}{side}:\n",
+                idx + 1,
+                comment.path,
+                comment.line
+            ));
+            if !comment.quote.trim().is_empty() {
+                out.push_str(&format!("   > {}\n", comment.quote.trim()));
+            }
+            out.push_str(&format!("   {}\n\n", comment.note.trim()));
+        }
+    }
+    let general = general.trim();
+    if !general.is_empty() {
+        out.push_str(&format!("About all of it: {general}\n\n"));
+    }
+    for path in undone {
+        out.push_str(&format!(
+            "I put back {path} as it was before you started. Do not change it again unless I ask.\n"
+        ));
+    }
+    out.trim_end().to_owned()
+}
+
+/// Parses `git diff -z --numstat` + `git diff -z --name-status`.
+fn parse_numstat_and_status(numstat: &[u8], status: &[u8], own_paths: &HashSet<String>, all_own: bool) -> Vec<FileSum> {
+    let mut statuses = std::collections::HashMap::<String, (Status, Option<String>)>::new();
+    let mut parts = status.split(|&b| b == 0).filter(|s| !s.is_empty());
+    while let Some(code_bytes) = parts.next() {
+        let code = String::from_utf8_lossy(code_bytes);
+        let first = code.chars().next().unwrap_or('M');
+        match first {
+            'R' | 'C' => {
+                if let (Some(old), Some(new)) = (parts.next(), parts.next()) {
+                    let old = String::from_utf8_lossy(old).into_owned();
+                    let new = String::from_utf8_lossy(new).into_owned();
+                    statuses.insert(new, (Status::Renamed, Some(old)));
+                }
+            }
+            'A' => {
+                if let Some(p) = parts.next() {
+                    statuses.insert(String::from_utf8_lossy(p).into_owned(), (Status::Added, None));
+                }
+            }
+            'D' => {
+                if let Some(p) = parts.next() {
+                    statuses.insert(String::from_utf8_lossy(p).into_owned(), (Status::Deleted, None));
+                }
+            }
+            _ => {
+                if let Some(p) = parts.next() {
+                    statuses.insert(String::from_utf8_lossy(p).into_owned(), (Status::Changed, None));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut records = numstat.split(|&b| b == 0);
+    while let Some(rec) = records.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        let rec_str = String::from_utf8_lossy(rec);
+        let mut cols = rec_str.splitn(3, '\t');
+        let (Some(add_s), Some(rem_s), Some(path_s)) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        let added = add_s.parse::<u32>().ok();
+        let removed = rem_s.parse::<u32>().ok();
+        let (path, old_path) = if path_s.is_empty() {
+            let (Some(old), Some(new)) = (records.next(), records.next()) else {
+                break;
+            };
+            (
+                String::from_utf8_lossy(new).into_owned(),
+                Some(String::from_utf8_lossy(old).into_owned()),
+            )
+        } else {
+            (path_s.to_owned(), None)
+        };
+        let (status, st_old) = statuses.remove(&path).unwrap_or((Status::Changed, None));
+        let its_own = all_own || own_paths.contains(&path);
+        out.push(FileSum {
+            path,
+            old_path: old_path.or(st_old),
+            status,
+            added,
+            removed,
+            its_own,
+        });
+    }
+    out
+}
+
+/// Parses unified diff output into `Diff` with word-level `marks` and a `max_lines` cap.
+pub fn parse_unified(text: &str, fallback_path: &str, max_lines: usize) -> Diff {
+    let mut status = Status::Changed;
+    let mut binary = false;
+    let mut hunks = Vec::new();
+    let mut current: Option<Hunk> = None;
+    let mut old_line = 0u32;
+    let mut new_line = 0u32;
+    let mut shown = 0usize;
+    let mut omitted = 0u32;
+
+    for raw in text.lines() {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        if raw.starts_with("new file mode") {
+            status = Status::Added;
+        } else if raw.starts_with("deleted file mode") {
+            status = Status::Deleted;
+        } else if raw.starts_with("rename from ") {
+            status = Status::Renamed;
+        } else if raw.starts_with("Binary files ") || raw == "GIT binary patch" {
+            binary = true;
+        } else if let Some(header) = raw.strip_prefix("@@ ") {
+            if let Some(mut hunk) = current.take() {
+                mark_words(&mut hunk.lines);
+                hunks.push(hunk);
+            }
+            if let Some((os, oc, ns, nc)) = parse_hunk_header(header) {
+                old_line = os;
+                new_line = ns;
+                current = Some(Hunk {
+                    old_start: os,
+                    new_start: ns,
+                    old_count: oc,
+                    new_count: nc,
+                    lines: Vec::new(),
+                });
+            }
+        } else if let Some(hunk) = current.as_mut() {
+            if shown >= max_lines {
+                if raw.starts_with([' ', '+', '-']) {
+                    omitted += 1;
+                }
+                continue;
+            }
+            if let Some(body) = raw.strip_prefix('+') {
+                hunk.lines.push(Line {
+                    kind: LineKind::Added,
+                    old: None,
+                    new: Some(new_line),
+                    text: body.replace('\t', "    "),
+                    marks: Vec::new(),
+                });
+                new_line += 1;
+                shown += 1;
+            } else if let Some(body) = raw.strip_prefix('-') {
+                hunk.lines.push(Line {
+                    kind: LineKind::Removed,
+                    old: Some(old_line),
+                    new: None,
+                    text: body.replace('\t', "    "),
+                    marks: Vec::new(),
+                });
+                old_line += 1;
+                shown += 1;
+            } else if let Some(body) = raw.strip_prefix(' ') {
+                hunk.lines.push(Line {
+                    kind: LineKind::Same,
+                    old: Some(old_line),
+                    new: Some(new_line),
+                    text: body.replace('\t', "    "),
+                    marks: Vec::new(),
+                });
+                old_line += 1;
+                new_line += 1;
+                shown += 1;
+            } else if raw.starts_with("\\ No newline") {
+                hunk.lines.push(Line {
+                    kind: LineKind::NoNewline,
+                    old: None,
+                    new: None,
+                    text: "No newline at end of file".to_owned(),
+                    marks: Vec::new(),
+                });
+            }
+        }
+    }
+    if let Some(mut hunk) = current.take() {
+        mark_words(&mut hunk.lines);
+        hunks.push(hunk);
+    }
+    Diff {
+        path: fallback_path.to_owned(),
+        status,
+        binary,
+        hunks,
+        cut: (omitted > 0).then_some(omitted),
+    }
+}
+
+fn parse_hunk_header(after_at: &str) -> Option<(u32, u32, u32, u32)> {
+    let range_part = after_at.split(" @@").next()?;
+    let mut parts = range_part.split_whitespace();
+    let old = parts.next()?.strip_prefix('-')?;
+    let new = parts.next()?.strip_prefix('+')?;
+    let parse_pair = |s: &str| -> Option<(u32, u32)> {
+        match s.split_once(',') {
+            Some((a, b)) => Some((a.parse().ok()?, b.parse().ok()?)),
+            None => Some((s.parse().ok()?, 1)),
+        }
+    };
+    let (os, oc) = parse_pair(old)?;
+    let (ns, nc) = parse_pair(new)?;
+    Some((os, oc, ns, nc))
+}
+
+/// Pairs equal-length runs of removed + added lines and highlights changed words when the two
+/// lines share at least half their words (so whole-line rewrites are not noisily marked).
+fn mark_words(lines: &mut [Line]) {
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind != LineKind::Removed {
+            i += 1;
+            continue;
+        }
+        let rem_start = i;
+        while i < lines.len() && lines[i].kind == LineKind::Removed {
+            i += 1;
+        }
+        let rem_end = i;
+        let add_start = i;
+        while i < lines.len() && lines[i].kind == LineKind::Added {
+            i += 1;
+        }
+        let add_end = i;
+        if rem_end - rem_start == add_end - add_start {
+            for k in 0..(rem_end - rem_start) {
+                let (old_marks, new_marks) = word_marks(&lines[rem_start + k].text, &lines[add_start + k].text);
+                lines[rem_start + k].marks = old_marks;
+                lines[add_start + k].marks = new_marks;
+            }
+        }
+    }
+}
+
+/// Splits `s` into non-overlapping word/punctuation/space tokens with their byte ranges.
+fn tokenize(s: &str) -> Vec<(&str, Range<usize>)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut kind = 0u8; // 1 = alnum/_, 2 = space, 3 = punct
+    for (idx, ch) in s.char_indices() {
+        let k = if ch.is_alphanumeric() || ch == '_' {
+            1
+        } else if ch.is_whitespace() {
+            2
+        } else {
+            3
+        };
+        if idx > start && (k != kind || k == 3) {
+            out.push((&s[start..idx], start..idx));
+            start = idx;
+        }
+        kind = k;
+    }
+    if start < s.len() {
+        out.push((&s[start..], start..s.len()));
+    }
+    out
+}
+
+/// Word-level LCS diff between two lines; returns byte ranges of changed tokens on each line
+/// when similarity is >= 0.5, else empty.
+fn word_marks(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let a = tokenize(old);
+    let b = tokenize(new);
+    if a.is_empty() || b.is_empty() || a.len() > 200 || b.len() > 200 {
+        return (Vec::new(), Vec::new());
+    }
+    let (n, m) = (a.len(), b.len());
+    let mut dp = vec![vec![0u16; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i].0 == b[j].0 {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let shared = dp[0][0] as usize;
+    // Ratio check: 2 * shared / (n + m) >= 0.5  <=>  4 * shared >= n + m.
+    if 4 * shared < n + m {
+        return (Vec::new(), Vec::new());
+    }
+    let (mut i, mut j) = (0, 0);
+    let (mut old_m, mut new_m) = (Vec::new(), Vec::new());
+    while i < n && j < m {
+        if a[i].0 == b[j].0 {
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            push_range(&mut old_m, a[i].1.clone());
+            i += 1;
+        } else {
+            push_range(&mut new_m, b[j].1.clone());
+            j += 1;
+        }
+    }
+    while i < n {
+        push_range(&mut old_m, a[i].1.clone());
+        i += 1;
+    }
+    while j < m {
+        push_range(&mut new_m, b[j].1.clone());
+        j += 1;
+    }
+    (old_m, new_m)
+}
+
+fn push_range(list: &mut Vec<Range<usize>>, range: Range<usize>) {
+    if let Some(last) = list.last_mut()
+        && last.end == range.start
+    {
+        last.end = range.end;
+        return;
+    }
+    list.push(range);
+}
+
+#[derive(Default)]
+struct SessionChanges {
+    own_paths: HashSet<String>,
+    escaped: Vec<String>,
+    commits: Vec<AgentCommit>,
+}
+
+/// Reads an OMP session's `changes.jsonl` for the paths it touched, commits it made, and any
+/// edits that landed in `main_repo` instead of the agent's copy.
+fn read_session_changes(session_file: &str, repo_top: Option<&Path>, main_repo: Option<&Path>) -> SessionChanges {
+    let mut result = SessionChanges::default();
+    let Ok(text) = fs::read_to_string(omp::deeds_file(session_file)) else {
+        return result;
+    };
+    let mut escaped_set = HashSet::new();
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match value.get("type").and_then(serde_json::Value::as_str) {
+            Some("change") => {
+                let Some(raw) = value.get("path").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                // Strip OMP isolated helper worktree prefix `~/.omp/wt/<id>/m/` if present.
+                let stripped = strip_omp_wt(raw);
+                if let Some(top) = repo_top {
+                    if let Ok(rel) = Path::new(stripped).strip_prefix(top) {
+                        result.own_paths.insert(rel.to_string_lossy().into_owned());
+                    } else if let Some(main) = main_repo
+                        && main != top
+                        && let Ok(rel) = Path::new(stripped).strip_prefix(main)
+                    {
+                        let rel = rel.to_string_lossy().into_owned();
+                        if escaped_set.insert(rel.clone()) {
+                            result.escaped.push(rel);
+                        }
+                    } else if !Path::new(stripped).is_absolute() {
+                        result.own_paths.insert(stripped.to_owned());
+                    }
+                } else {
+                    result.own_paths.insert(stripped.to_owned());
+                }
+            }
+            Some("commit") => {
+                if let Some(sha) = value.get("sha").and_then(serde_json::Value::as_str) {
+                    let files = value
+                        .get("paths")
+                        .and_then(serde_json::Value::as_array)
+                        .map_or(0, Vec::len);
+                    result.commits.push(AgentCommit {
+                        sha: sha.to_owned(),
+                        files,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+fn strip_omp_wt(path: &str) -> &str {
+    if let Some(pos) = path.find("/.omp/wt/") {
+        let after = &path[pos + "/.omp/wt/".len()..];
+        if let Some((_, rest)) = after.split_once("/m/") {
+            return rest;
+        }
+    }
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_repo(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("heron-changes-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env = [
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_SYSTEM", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "Heron Test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "Heron Test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+        ];
+        git::run_env(&dir, &["init", "-q", "-b", "main"], &env, None).unwrap();
+        git::run_env(&dir, &["config", "user.name", "Heron Test"], &env, None).unwrap();
+        git::run_env(&dir, &["config", "user.email", "test@localhost"], &env, None).unwrap();
+        git::run_env(&dir, &["config", "commit.gpgsign", "false"], &env, None).unwrap();
+        fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        git::run_env(&dir, &["add", "a.txt"], &env, None).unwrap();
+        git::run_env(&dir, &["commit", "-q", "-m", "init"], &env, None).unwrap();
+        dir
+    }
+
+    #[test]
+    fn snapshot_summary_diff_and_undo_work_on_real_git() {
+        let repo = init_repo("full");
+        let base = snapshot(&repo, "test1234").unwrap();
+        assert_eq!(has_snapshot(&repo, "test1234").as_deref(), Some(base.as_str()));
+        fs::write(repo.join("a.txt"), "one\ntwo edited\nthree\n").unwrap();
+        fs::write(repo.join("new.txt"), "brand new\n").unwrap();
+
+        let since = Since::Start {
+            folder: repo.clone(),
+            commit: base,
+        };
+        let sum = summary(&since, None, None).unwrap();
+        assert_eq!(sum.files.len(), 2);
+        let a = sum.files.iter().find(|f| f.path == "a.txt").unwrap();
+        let n = sum.files.iter().find(|f| f.path == "new.txt").unwrap();
+        assert_eq!(a.status, Status::Changed);
+        assert_eq!(n.status, Status::Added);
+
+        let d = diff(&since, "a.txt", None, DEFAULT_CAP).unwrap();
+        assert_eq!(d.hunks.len(), 1);
+        let added = d.hunks[0].lines.iter().find(|l| l.kind == LineKind::Added).unwrap();
+        assert_eq!(added.text, "two edited");
+        assert!(!added.marks.is_empty(), "changed word should be marked");
+
+        undo(&since, a).unwrap();
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+        undo(&since, n).unwrap();
+        assert!(!repo.join("new.txt").exists());
+
+        drop_snapshot(&repo, "test1234");
+        assert!(has_snapshot(&repo, "test1234").is_none());
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn comments_text_formats_lines_general_and_undone() {
+        let text = comments_text(
+            &[Comment {
+                path: "src/app.rs".to_owned(),
+                line: 42,
+                removed: false,
+                quote: "let x = 1;".to_owned(),
+                note: "Make it 2.".to_owned(),
+            }],
+            "Run cargo test.",
+            &["src/look.rs".to_owned()],
+        );
+        assert!(text.contains("1. src/app.rs, line 42:"));
+        assert!(text.contains("> let x = 1;"));
+        assert!(text.contains("Make it 2."));
+        assert!(text.contains("About all of it: Run cargo test."));
+        assert!(text.contains("I put back src/look.rs"));
+    }
+
+    #[test]
+    fn unified_parser_caps_lines_and_handles_binary() {
+        let big = format!(
+            "@@ -1,5 +1,5 @@\n{}",
+            (0..20).map(|i| format!("+line {i}\n")).collect::<String>()
+        );
+        let parsed = parse_unified(&big, "big.txt", 5);
+        assert_eq!(parsed.hunks[0].lines.len(), 5);
+        assert_eq!(parsed.cut, Some(15));
+
+        let bin = parse_unified("Binary files a/x.png and b/x.png differ\n", "x.png", 10);
+        assert!(bin.binary);
+    }
+}

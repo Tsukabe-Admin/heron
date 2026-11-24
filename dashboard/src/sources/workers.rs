@@ -85,18 +85,47 @@ pub fn order(id: &str, order: &Order) -> Result<()> {
 }
 
 /// Starts an agent on `task` in `folder` with `harness`, on `model` or on the one the harness
-/// picks itself, and gives back its id. Its keeper runs in a session of its own, so that
-/// closing the window does not end it.
-pub fn start(folder: &str, task: &str, harness: Harness, model: Option<&str>) -> Result<String> {
+/// picks itself, and gives back its id. When `own_copy` is true and `folder` is a git project,
+/// a git worktree copy is made first so the user's checkout stays untouched; otherwise, if
+/// `folder` is a git project, a start snapshot ref (`refs/heron/<id>`) is recorded so changes
+/// since start can still be diffed. Its keeper runs in a session of its own, so that closing
+/// the window does not end it.
+pub fn start(folder: &str, task: &str, harness: Harness, model: Option<&str>, own_copy: bool) -> Result<String> {
     ensure!(Path::new(folder).is_dir(), "There is no folder {folder}.");
     ensure!(!task.trim().is_empty(), "Write what it should do.");
     let id = heron_core::random_hex(8)?;
+    let abs = std::path::absolute(folder).context("could not tell where the folder is")?;
+    let can_copy = own_copy && crate::copy::facts(&abs).is_some_and(|facts| facts.head.is_some());
+    let made_copy = match can_copy {
+        true => Some(crate::copy::make(&id, &abs, task)?),
+        false => {
+            let _ = crate::changes::snapshot(&abs, &id);
+            None
+        }
+    };
+    let run_folder = match &made_copy {
+        Some(copy) => copy.work_dir().to_string_lossy().into_owned(),
+        None => abs.to_string_lossy().into_owned(),
+    };
+    let launched = spawn_keeper(&id, &run_folder, task, harness, model);
+    if let Err(error) = launched {
+        if let Some(copy) = &made_copy {
+            let _ = crate::copy::finish(copy, crate::copy::Finish::ThrowAway, task, || Ok(()));
+        } else {
+            crate::changes::drop_snapshot(&abs, &id);
+        }
+        return Err(error);
+    }
+    Ok(id)
+}
+
+fn spawn_keeper(id: &str, folder: &str, task: &str, harness: Harness, model: Option<&str>) -> Result<()> {
     // Through `/proc/self/exe`, the program that runs now is started even when a newer build
     // has been installed over it since.
     let mut command = Command::new("/proc/self/exe");
     command
         .arg0("heron")
-        .args(keeper_args(&id, folder, harness, model)?)
+        .args(keeper_args(id, folder, harness, model)?)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -117,8 +146,7 @@ pub fn start(folder: &str, task: &str, harness: Harness, model: Option<&str>) ->
     // The keeper is this program's child: waiting for it here keeps it from lingering as a
     // zombie when it ends while the window is open.
     thread::spawn(move || keeper.wait());
-    handed.context("could not hand the task to the agent's keeper")?;
-    Ok(id)
+    handed.context("could not hand the task to the agent's keeper")
 }
 
 /// The words a keeper is started with, as `worker::keep` takes them; `keeps` knows it by the
@@ -159,10 +187,16 @@ pub fn on_its_own(command: &mut Command) {
     }
 }
 
-/// Takes away what is left of an agent that has ended.
+/// Takes away what is left of an agent that has ended, and drops any start snapshot ref it left.
 pub fn forget(id: &str) -> Result<()> {
     let dir = worker::dir()?;
-    for file in [worker::report_file(&dir, id), worker::socket_file(&dir, id)] {
+    let report_path = worker::report_file(&dir, id);
+    if let Ok(bytes) = fs::read(&report_path)
+        && let Ok(report) = serde_json::from_slice::<Report>(&bytes)
+    {
+        crate::changes::drop_snapshot(Path::new(&report.folder), id);
+    }
+    for file in [report_path, worker::socket_file(&dir, id)] {
         match fs::remove_file(&file) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(error).with_context(|| format!("could not remove {}", file.display()));

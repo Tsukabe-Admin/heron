@@ -1,0 +1,873 @@
+//! The Changes page: every file an agent changed, one file's diff at a time in Heron's look
+//! (Look B: lighter navy with a thin mint left edge for added lines, deeper navy with a thin
+//! pink left edge for taken-away lines, named by a legend), inline comments per line sent back
+//! to the agent (or copied for a Tern agent), and Undo per file (asked first).
+
+use std::collections::HashSet;
+
+use iced::{
+    Center, Element, Fill, Length, Padding, Task, clipboard,
+    widget::{
+        Column, Row, button, column, container, rich_text, row, scrollable, space,
+        text::{Span as Piece, Wrapping},
+        text_input,
+    },
+};
+
+use super::{App, Message, Open, VIEW_PAD, WIDE, background, heading, link, press, show_in_tern};
+use crate::{
+    changes::{self, Comment, DEFAULT_CAP, Diff, FileSum, Hunk, Line, LineKind, Since, Status, Summary},
+    copy::Copy as WorkCopy,
+    look::{self, ON_VIEW, ON_VIEW_SOFT, Press, fact, title, typed},
+    model::Detail,
+    view::{Seen, Want},
+    worker::Order,
+};
+
+/// State of the Changes page while `Open::Changes(item)` is open.
+#[derive(Default)]
+pub struct Page {
+    /// Selected file path in the files list.
+    pub open_file: Option<String>,
+    /// Selected commit SHA when browsing one of the agent's commits (`Since::Commit`).
+    pub open_commit: Option<String>,
+    /// Lock / generated files folded closed until clicked.
+    pub unfolded_generated: HashSet<String>,
+    /// Whether "Other changes in this folder since the last commit" (Tern agents) is open.
+    pub show_others: bool,
+    /// Line cap for the currently open file (starts at `DEFAULT_CAP`, doubles on "Show the other N lines").
+    pub line_cap: usize,
+    /// Collected line comments waiting to be sent.
+    pub comments: Vec<Comment>,
+    /// Inline comment currently being drafted: `(path, line, removed, quote, draft text)`.
+    pub writing: Option<(String, u32, bool, String, String)>,
+    /// "About all of it" general comment at the foot.
+    pub general: String,
+    /// Files undone in this review session (added as notes when sending comments).
+    pub undone: Vec<String>,
+    /// Pending Undo confirmation: file waiting for "Yes, undo it" / "No".
+    pub undoing: Option<FileSum>,
+    /// Outcome words shown at the top (e.g. "Sent.", "Copied.", undo result, error).
+    pub note: Option<String>,
+    /// On narrow screens (< WIDE), whether we are viewing the diff rather than the file list.
+    pub narrow_diff: bool,
+}
+
+impl Page {
+    pub fn reset(&mut self) {
+        *self = Self {
+            line_cap: DEFAULT_CAP,
+            ..Self::default()
+        };
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.comments.len() + usize::from(!self.general.trim().is_empty()) + self.undone.len()
+    }
+}
+
+/// Actions within the Changes page.
+#[derive(Clone, Debug)]
+pub enum Act {
+    PickFile(String),
+    PickCommit(Option<String>),
+    BackToList,
+    ToggleOthers,
+    ToggleGenerated(String),
+    ShowMore,
+    StartComment {
+        path: String,
+        line: u32,
+        removed: bool,
+        quote: String,
+    },
+    CommentText(String),
+    AddComment,
+    CancelComment,
+    RemoveComment(usize),
+    GeneralText(String),
+    SendComments,
+    CommentsSent(Result<String, String>),
+    CopyComments,
+    ShowInTern(u64),
+    AskUndo(FileSum),
+    ConfirmUndo,
+    CancelUndo,
+    Undone(String, Result<String, String>),
+}
+
+impl App {
+    /// The `Want::Changed` for `item` (if it is an agent with a folder), and the `Want::Diff`
+    /// for whichever file is selected on the Changes page.
+    pub(super) fn changes_wants(&self) -> Vec<Want> {
+        let Some(Open::Changes(item_id)) = &self.open else {
+            return Vec::new();
+        };
+        let Some(item) = self.find(item_id) else {
+            return Vec::new();
+        };
+        let Detail::Agent {
+            folder: Some(folder),
+            session_file,
+            worker,
+            ..
+        } = &item.detail
+        else {
+            return Vec::new();
+        };
+        let changed_want = Want::Changed {
+            worker_id: worker.as_ref().map(|w| w.id.clone()),
+            folder: folder.clone(),
+            session_file: session_file.clone(),
+        };
+        let mut wants = vec![changed_want.clone()];
+        if let Some(Seen::Changed(changed)) = self.seen.get(&changed_want) {
+            let (since, summary) = (&changed.since, &changed.summary);
+            let active_since = match &self.changes_page.open_commit {
+                Some(sha) => Since::Commit {
+                    folder: since.folder().to_path_buf(),
+                    sha: sha.clone(),
+                },
+                None => since.clone(),
+            };
+            let selected = self
+                .changes_page
+                .open_file
+                .as_deref()
+                .and_then(|path| summary.files.iter().find(|f| f.path == path))
+                .or_else(|| summary.files.iter().find(|f| !f.is_generated()))
+                .or_else(|| summary.files.first());
+            if let Some(file) = selected {
+                let cap = self.changes_page.line_cap.max(DEFAULT_CAP);
+                wants.push(Want::Diff {
+                    since: active_since,
+                    path: file.path.clone(),
+                    old_path: file.old_path.clone(),
+                    limit: cap,
+                });
+            }
+        }
+        wants
+    }
+
+    /// Reads the cached `(Since, Option<Copy>, Summary)` for `item`, if already loaded.
+    pub(super) fn changed_of(&self, item: &crate::model::Item) -> Option<(&Since, Option<&WorkCopy>, &Summary)> {
+        let Detail::Agent {
+            folder: Some(folder),
+            session_file,
+            worker,
+            ..
+        } = &item.detail
+        else {
+            return None;
+        };
+        let want = Want::Changed {
+            worker_id: worker.as_ref().map(|w| w.id.clone()),
+            folder: folder.clone(),
+            session_file: session_file.clone(),
+        };
+        match self.seen.get(&want) {
+            Some(Seen::Changed(changed)) => Some((&changed.since, changed.copy.as_ref(), &changed.summary)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn changes_act(&mut self, act: Act) -> Task<Message> {
+        match act {
+            Act::PickFile(path) => {
+                self.changes_page.open_file = Some(path);
+                self.changes_page.line_cap = DEFAULT_CAP;
+                self.changes_page.undoing = None;
+                self.changes_page.writing = None;
+                self.changes_page.narrow_diff = true;
+                Task::none()
+            }
+            Act::PickCommit(sha) => {
+                self.changes_page.open_commit = sha;
+                self.changes_page.line_cap = DEFAULT_CAP;
+                self.changes_page.undoing = None;
+                Task::none()
+            }
+            Act::BackToList => {
+                self.changes_page.narrow_diff = false;
+                Task::none()
+            }
+            Act::ToggleOthers => {
+                self.changes_page.show_others = !self.changes_page.show_others;
+                Task::none()
+            }
+            Act::ToggleGenerated(path) => {
+                if !self.changes_page.unfolded_generated.remove(&path) {
+                    self.changes_page.unfolded_generated.insert(path.clone());
+                }
+                self.changes_page.open_file = Some(path);
+                self.changes_page.narrow_diff = true;
+                Task::none()
+            }
+            Act::ShowMore => {
+                self.changes_page.line_cap = self.changes_page.line_cap.max(DEFAULT_CAP) + 800;
+                Task::none()
+            }
+            Act::StartComment {
+                path,
+                line,
+                removed,
+                quote,
+            } => {
+                self.changes_page.writing = Some((path, line, removed, quote, String::new()));
+                Task::none()
+            }
+            Act::CommentText(text) => {
+                if let Some(draft) = &mut self.changes_page.writing {
+                    draft.4 = text;
+                }
+                Task::none()
+            }
+            Act::AddComment => {
+                if let Some((path, line, removed, quote, note)) = self.changes_page.writing.take()
+                    && !note.trim().is_empty()
+                {
+                    self.changes_page.comments.push(Comment {
+                        path,
+                        line,
+                        removed,
+                        quote,
+                        note,
+                    });
+                }
+                Task::none()
+            }
+            Act::CancelComment => {
+                self.changes_page.writing = None;
+                Task::none()
+            }
+            Act::RemoveComment(index) => {
+                if index < self.changes_page.comments.len() {
+                    self.changes_page.comments.remove(index);
+                }
+                Task::none()
+            }
+            Act::GeneralText(text) => {
+                self.changes_page.general = text;
+                Task::none()
+            }
+            Act::SendComments => {
+                let text = changes::comments_text(
+                    &self.changes_page.comments,
+                    &self.changes_page.general,
+                    &self.changes_page.undone,
+                );
+                if text.is_empty() {
+                    return Task::none();
+                }
+                let Some(Open::Changes(item_id)) = &self.open else {
+                    return Task::none();
+                };
+                let worker_id = self.find(item_id).and_then(|item| match &item.detail {
+                    Detail::Agent { worker: Some(w), .. } => Some(w.id.clone()),
+                    _ => None,
+                });
+                let Some(worker_id) = worker_id else {
+                    return Task::none();
+                };
+                let keeper = self.keeper;
+                self.changes_page.note = Some("Sending comments…".to_owned());
+                Task::perform(
+                    background(move || {
+                        keeper(&worker_id, &Order::Say { text })
+                            .map(|()| "Sent.".to_owned())
+                            .map_err(|error| format!("Could not send comments: {error:#}"))
+                    }),
+                    |result| Message::Changes(Act::CommentsSent(result)),
+                )
+            }
+            Act::CommentsSent(result) => {
+                match result {
+                    Ok(words) => {
+                        self.changes_page.comments.clear();
+                        self.changes_page.general.clear();
+                        self.changes_page.undone.clear();
+                        self.changes_page.note = Some(words);
+                    }
+                    Err(problem) => {
+                        // Keep comments so nothing typed is lost on failure.
+                        self.changes_page.note = Some(problem);
+                    }
+                }
+                Task::none()
+            }
+            Act::CopyComments => {
+                let text = changes::comments_text(
+                    &self.changes_page.comments,
+                    &self.changes_page.general,
+                    &self.changes_page.undone,
+                );
+                if text.is_empty() {
+                    return Task::none();
+                }
+                self.changes_page.note = Some("Copied the comments to the clipboard.".to_owned());
+                clipboard::write(text)
+            }
+            Act::ShowInTern(pane) => Task::perform(background(move || show_in_tern(pane)), |result| {
+                Message::Changes(Act::CommentsSent(result.map(|_| "Shown in Tern.".to_owned())))
+            }),
+            Act::AskUndo(file) => {
+                self.changes_page.undoing = Some(file);
+                Task::none()
+            }
+            Act::CancelUndo => {
+                self.changes_page.undoing = None;
+                Task::none()
+            }
+            Act::ConfirmUndo => {
+                let Some(file) = self.changes_page.undoing.take() else {
+                    return Task::none();
+                };
+                let Some(Open::Changes(item_id)) = &self.open else {
+                    return Task::none();
+                };
+                let Some(item) = self.find(item_id) else {
+                    return Task::none();
+                };
+                let Some((since, ..)) = self.changed_of(item) else {
+                    return Task::none();
+                };
+                let since = since.clone();
+                let path = file.path.clone();
+                let undoer = self.undoer;
+                self.changes_page.note = Some(format!("Putting back {path}…"));
+                Task::perform(
+                    background(move || undoer(&since, &file).map_err(|error| format!("{error:#}"))),
+                    move |result| Message::Changes(Act::Undone(path, result)),
+                )
+            }
+            Act::Undone(path, result) => {
+                match result {
+                    Ok(words) => {
+                        if !self.changes_page.undone.contains(&path) {
+                            self.changes_page.undone.push(path);
+                        }
+                        self.changes_page.note = Some(words);
+                    }
+                    Err(problem) => {
+                        self.changes_page.note = Some(problem);
+                    }
+                }
+                Task::none()
+            }
+        }
+    }
+
+    /// Full-window Changes view for `item_id`.
+    pub(super) fn changes_view<'a>(&'a self, item_id: &'a str, width: f32) -> Element<'a, Message> {
+        let item = self.find(item_id);
+        let name = item.map_or("Agent", |item| item.name.as_str());
+        let (worker, pane) = item
+            .and_then(|item| match &item.detail {
+                Detail::Agent { worker, pane, .. } => Some((worker.as_ref(), *pane)),
+                _ => None,
+            })
+            .unwrap_or((None, None));
+        let changed = item.and_then(|item| self.changed_of(item));
+
+        let pending = self.changes_page.pending_count();
+        let mut header_actions = Row::new().spacing(look::S8).align_y(Center);
+        if pending > 0 {
+            if worker.is_some() {
+                let label = match pending {
+                    1 => "Send 1 comment".to_owned(),
+                    n => format!("Send {n} comments"),
+                };
+                header_actions = header_actions.push(press(label, Press::Go, Message::Changes(Act::SendComments)));
+            } else {
+                header_actions = header_actions.push(press(
+                    "Copy the comments",
+                    Press::Go,
+                    Message::Changes(Act::CopyComments),
+                ));
+                if let Some(pane) = pane {
+                    header_actions = header_actions.push(press(
+                        "Show in Tern",
+                        Press::Plain,
+                        Message::Changes(Act::ShowInTern(pane)),
+                    ));
+                }
+            }
+        }
+        header_actions = header_actions.push(press(
+            "Close",
+            Press::Plain,
+            Message::Open(Open::Thing(item_id.to_owned())),
+        ));
+
+        let subtitle = match changed {
+            Some((since, copy, summary)) => {
+                let (add, rem) = summary.totals();
+                let origin = match (copy, since) {
+                    (Some(copy), _) => format!("Since it started, in its own copy of {}.", copy.project_name()),
+                    (None, Since::Start { .. }) => "Since it started.".to_owned(),
+                    (None, Since::LastCommit { .. }) => "Since the last commit in this folder.".to_owned(),
+                    (None, Since::Commit { sha, .. }) => format!("Commit {}.", &sha[..sha.len().min(7)]),
+                };
+                format!("{origin} {} files, +{add} −{rem}.", summary.files.len())
+            }
+            None => "Reading what changed…".to_owned(),
+        };
+
+        // Legend for Look B: mint = added, pink = taken away.
+        let legend = row![
+            look::chip(look::MINT),
+            fact("added", ON_VIEW_SOFT),
+            space().width(look::S12),
+            look::chip(look::PINK),
+            fact("taken away", ON_VIEW_SOFT),
+        ]
+        .spacing(look::S4)
+        .align_y(Center);
+
+        let top = row![
+            column![
+                title(format!("Changes of \"{name}\""), ON_VIEW).wrapping(Wrapping::WordOrGlyph),
+                row![fact(subtitle, ON_VIEW_SOFT), space().width(look::S16), legend].align_y(Center),
+            ]
+            .spacing(look::S4)
+            .width(Fill),
+            header_actions,
+        ]
+        .spacing(look::S16)
+        .align_y(Center);
+
+        let mut page = column![top].spacing(look::S16);
+        if let Some(note) = &self.changes_page.note {
+            page = page.push(fact(note.as_str(), ON_VIEW).wrapping(Wrapping::Word));
+        }
+
+        let Some((since, copy, summary)) = changed else {
+            return container(page.padding(VIEW_PAD))
+                .width(Fill)
+                .height(Fill)
+                .style(look::view)
+                .into();
+        };
+
+        if !summary.escaped.is_empty() {
+            page = page.push(super::warned(format!(
+                "It also changed {} file(s) in your own folder: {}",
+                summary.escaped.len(),
+                summary.escaped.join(", ")
+            )));
+        }
+
+        if summary.files.is_empty() && !summary.plain_names.is_empty() {
+            let names: Vec<Element<'a, Message>> = summary
+                .plain_names
+                .iter()
+                .map(|p| typed(p.as_str(), ON_VIEW).into())
+                .collect();
+            page = page
+                .push(fact(
+                    "Not a git project: only the names of the files it changed are known.",
+                    ON_VIEW_SOFT,
+                ))
+                .push(Column::with_children(names).spacing(look::S4));
+            return container(page.padding(VIEW_PAD))
+                .width(Fill)
+                .height(Fill)
+                .style(look::view)
+                .into();
+        }
+
+        if summary.files.is_empty() {
+            page = page.push(fact("No files changed yet.", ON_VIEW_SOFT));
+            return container(page.padding(VIEW_PAD))
+                .width(Fill)
+                .height(Fill)
+                .style(look::view)
+                .into();
+        }
+
+        let selected = self
+            .changes_page
+            .open_file
+            .as_deref()
+            .and_then(|path| summary.files.iter().find(|f| f.path == path))
+            .or_else(|| summary.files.iter().find(|f| !f.is_generated()))
+            .or_else(|| summary.files.first());
+
+        let wide = width >= WIDE;
+        let files_pane = self.changes_files_pane(summary, selected.map(|f| f.path.as_str()));
+        let diff_pane = self.changes_diff_pane(since, copy, selected, worker.is_some(), !wide);
+
+        let body: Element<'a, Message> = if wide {
+            row![
+                container(files_pane).width(Length::FillPortion(30)).height(Fill),
+                container(diff_pane).width(Length::FillPortion(70)).height(Fill),
+            ]
+            .spacing(look::S20)
+            .height(Fill)
+            .into()
+        } else if self.changes_page.narrow_diff {
+            diff_pane
+        } else {
+            files_pane
+        };
+
+        let content = page.push(body).height(Fill);
+        container(content.padding(VIEW_PAD))
+            .width(Fill)
+            .height(Fill)
+            .style(look::view)
+            .into()
+    }
+
+    fn changes_files_pane<'a>(&'a self, summary: &'a Summary, selected: Option<&str>) -> Element<'a, Message> {
+        let mut list = Column::new().spacing(look::S4);
+        let (own, other): (Vec<&FileSum>, Vec<&FileSum>) = summary.files.iter().partition(|f| f.its_own);
+        for file in own {
+            list = list.push(self.file_row(file, selected == Some(file.path.as_str())));
+        }
+        if !other.is_empty() {
+            let toggle = link(
+                match self.changes_page.show_others {
+                    true => format!("Hide {} other changes in this folder", other.len()),
+                    false => format!("Other changes in this folder ({})", other.len()),
+                },
+                Message::Changes(Act::ToggleOthers),
+            );
+            list = list.push(space().height(look::S8)).push(toggle);
+            if self.changes_page.show_others {
+                for file in other {
+                    list = list.push(self.file_row(file, selected == Some(file.path.as_str())));
+                }
+            }
+        }
+        if !summary.commits.is_empty() {
+            list = list.push(heading("Its commits"));
+            if self.changes_page.open_commit.is_some() {
+                list = list.push(link("All changes together", Message::Changes(Act::PickCommit(None))));
+            }
+            for commit in &summary.commits {
+                let short = &commit.sha[..commit.sha.len().min(7)];
+                let label = format!("{short}  {} file(s)", commit.files);
+                list = list.push(link(label, Message::Changes(Act::PickCommit(Some(commit.sha.clone())))));
+            }
+        }
+        scrollable(list.padding(Padding::ZERO.right(look::S8)))
+            .direction(look::scrollbar_over())
+            .height(Fill)
+            .style(look::scroll(ON_VIEW_SOFT))
+            .into()
+    }
+
+    fn file_row<'a>(&'a self, file: &'a FileSum, active: bool) -> Element<'a, Message> {
+        let status_word = match file.status {
+            Status::Added => " new",
+            Status::Deleted => " deleted",
+            Status::Renamed => " renamed",
+            Status::Changed => "",
+        };
+        let counts = match (file.added, file.removed) {
+            (Some(a), Some(r)) => format!("+{a} −{r}"),
+            _ => "binary".to_owned(),
+        };
+        let generated = file.is_generated() && !self.changes_page.unfolded_generated.contains(&file.path);
+        let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+        let dir = file.path.strip_suffix(name).unwrap_or("").trim_end_matches('/');
+        let mut col = column![
+            row![
+                typed(format!("{name}{status_word}"), ON_VIEW).width(Fill),
+                typed(counts, ON_VIEW_SOFT),
+            ]
+            .spacing(look::S8)
+        ];
+        if !dir.is_empty() {
+            col = col.push(fact(look::cut_start(dir, 34), ON_VIEW_SOFT));
+        }
+        if generated {
+            col = col.push(fact("made by a program (click to open)", ON_VIEW_SOFT));
+        }
+        let message = if generated {
+            Message::Changes(Act::ToggleGenerated(file.path.clone()))
+        } else {
+            Message::Changes(Act::PickFile(file.path.clone()))
+        };
+        button(col)
+            .width(Fill)
+            .padding([look::S8, look::S12])
+            .style(move |theme, status| match active {
+                true => look::hollow_active(look::Square::Open)(theme, status),
+                false => look::hollow_entry(look::Square::Open)(theme, status),
+            })
+            .on_press(message)
+            .into()
+    }
+
+    fn changes_diff_pane<'a>(
+        &'a self,
+        since: &'a Since,
+        _copy: Option<&'a WorkCopy>,
+        selected: Option<&'a FileSum>,
+        is_heron_agent: bool,
+        narrow: bool,
+    ) -> Element<'a, Message> {
+        let mut col = Column::new().spacing(look::S12);
+        if narrow {
+            col = col.push(link("← Files", Message::Changes(Act::BackToList)));
+        }
+        let Some(file) = selected else {
+            return col.push(fact("Pick a file to see what changed.", ON_VIEW_SOFT)).into();
+        };
+
+        let active_since = match &self.changes_page.open_commit {
+            Some(sha) => Since::Commit {
+                folder: since.folder().to_path_buf(),
+                sha: sha.clone(),
+            },
+            None => since.clone(),
+        };
+        let cap = self.changes_page.line_cap.max(DEFAULT_CAP);
+        let want = Want::Diff {
+            since: active_since.clone(),
+            path: file.path.clone(),
+            old_path: file.old_path.clone(),
+            limit: cap,
+        };
+
+        let mut head = row![typed(&file.path, ON_VIEW).wrapping(Wrapping::WordOrGlyph).width(Fill),]
+            .spacing(look::S12)
+            .align_y(Center);
+        if !matches!(active_since, Since::Commit { .. }) {
+            head = head.push(press(
+                "Undo this file",
+                Press::Plain,
+                Message::Changes(Act::AskUndo(file.clone())),
+            ));
+        }
+        col = col.push(head);
+
+        // Ask-first confirmation for Undo.
+        if let Some(undoing) = &self.changes_page.undoing
+            && undoing.path == file.path
+        {
+            let question = match is_heron_agent {
+                true => format!(
+                    "Put back {} as it was before it started? What it changed in this file is lost.",
+                    file.path
+                ),
+                false => format!(
+                    "Put back {} as it was at the last commit? Every change made to it since, the agent's and yours, is lost.",
+                    file.path
+                ),
+            };
+            col = col.push(look::sunk(
+                column![
+                    fact(question, ON_VIEW).wrapping(Wrapping::Word),
+                    row![
+                        press("Yes, undo it", Press::Plain, Message::Changes(Act::ConfirmUndo)),
+                        press("No", Press::Plain, Message::Changes(Act::CancelUndo)),
+                    ]
+                    .spacing(look::S8),
+                ]
+                .spacing(look::S8),
+                look::Square::Open,
+            ));
+        }
+
+        if file.is_generated() && !self.changes_page.unfolded_generated.contains(&file.path) {
+            col = col.push(fact(
+                "Made by a program (lock file): folded to keep the window fast.",
+                ON_VIEW_SOFT,
+            ));
+        } else {
+            match self.seen.get(&want) {
+                Some(Seen::Diff(diff)) => {
+                    col = col.push(self.render_diff(diff));
+                }
+                Some(Seen::Nothing(why)) => {
+                    col = col.push(fact(why.as_str(), ON_VIEW_SOFT).wrapping(Wrapping::Word));
+                }
+                _ => {
+                    col = col.push(fact("Reading the diff…", ON_VIEW_SOFT));
+                }
+            }
+        }
+
+        // General comment input at the foot of the diff pane.
+        let general = text_input("About all of it…", &self.changes_page.general)
+            .on_input(|t| Message::Changes(Act::GeneralText(t)))
+            .padding(look::FIELD_PAD)
+            .style(look::field);
+        col = col.push(heading("About all of it")).push(general);
+
+        scrollable(col.padding(Padding::ZERO.right(look::S8)))
+            .direction(look::scrollbar_over())
+            .height(Fill)
+            .style(look::scroll(ON_VIEW_SOFT))
+            .into()
+    }
+
+    fn render_diff<'a>(&'a self, diff: &'a Diff) -> Element<'a, Message> {
+        if diff.binary {
+            return fact("A binary file: its contents are not shown.", ON_VIEW_SOFT).into();
+        }
+        if diff.hunks.is_empty() {
+            return fact("No line changes in this file.", ON_VIEW_SOFT).into();
+        }
+        let mut out = Column::new().spacing(look::S12);
+        let mut prev_new_end: Option<u32> = None;
+        for hunk in &diff.hunks {
+            if let Some(prev) = prev_new_end
+                && hunk.new_start > prev
+            {
+                let gap = hunk.new_start - prev;
+                out = out.push(fact(format!("{gap} lines not changed"), ON_VIEW_SOFT));
+            }
+            out = out.push(self.render_hunk(&diff.path, hunk));
+            prev_new_end = Some(hunk.new_start + hunk.new_count);
+        }
+        if let Some(left) = diff.cut {
+            out = out.push(link(
+                format!("Show the other {left} lines"),
+                Message::Changes(Act::ShowMore),
+            ));
+        }
+        out.into()
+    }
+
+    fn render_hunk<'a>(&'a self, path: &'a str, hunk: &'a Hunk) -> Element<'a, Message> {
+        let end = hunk.new_start + hunk.new_count.saturating_sub(1);
+        let header = fact(format!("Lines {}–{end}", hunk.new_start), ON_VIEW_SOFT);
+        let mut rows = Column::new();
+        for line in &hunk.lines {
+            rows = rows.push(self.render_line(path, line));
+            // Show any inline comment editor attached to this line.
+            if let Some((w_path, w_line, w_rem, _, text)) = &self.changes_page.writing
+                && w_path == path
+                && ((line.kind == LineKind::Removed && *w_rem && line.old == Some(*w_line))
+                    || (line.kind != LineKind::Removed && !*w_rem && line.new == Some(*w_line)))
+            {
+                rows = rows.push(
+                    container(
+                        column![
+                            text_input("Your comment on this line…", text)
+                                .on_input(|t| Message::Changes(Act::CommentText(t)))
+                                .on_submit(Message::Changes(Act::AddComment))
+                                .padding(look::FIELD_PAD)
+                                .style(look::field),
+                            row![
+                                press("Add", Press::Plain, Message::Changes(Act::AddComment)),
+                                link("Cancel", Message::Changes(Act::CancelComment)),
+                            ]
+                            .spacing(look::S12)
+                            .align_y(Center),
+                        ]
+                        .spacing(look::S8),
+                    )
+                    .padding([look::S8, look::S12])
+                    .width(Fill),
+                );
+            }
+            // Show saved comments attached to this line.
+            for (idx, comment) in self.changes_page.comments.iter().enumerate() {
+                let matches = comment.path == path
+                    && ((line.kind == LineKind::Removed && comment.removed && line.old == Some(comment.line))
+                        || (line.kind != LineKind::Removed && !comment.removed && line.new == Some(comment.line)));
+                if matches {
+                    rows = rows.push(
+                        container(look::sunk(
+                            row![
+                                fact(comment.note.as_str(), ON_VIEW)
+                                    .wrapping(Wrapping::Word)
+                                    .width(Fill),
+                                link("remove", Message::Changes(Act::RemoveComment(idx))),
+                            ]
+                            .spacing(look::S12)
+                            .align_y(Center),
+                            look::Square::Open,
+                        ))
+                        .padding([look::S4, look::S12])
+                        .width(Fill),
+                    );
+                }
+            }
+        }
+        column![header, look::code_box(rows)].spacing(look::S4).into()
+    }
+
+    fn render_line<'a>(&'a self, path: &'a str, line: &'a Line) -> Element<'a, Message> {
+        let sign = match line.kind {
+            LineKind::Added => "+",
+            LineKind::Removed => "−",
+            LineKind::Same => " ",
+            LineKind::NoNewline => "\\",
+        };
+        let ink = match line.kind {
+            LineKind::Added => ON_VIEW,
+            LineKind::Removed | LineKind::Same | LineKind::NoNewline => ON_VIEW_SOFT,
+        };
+        let num_str = match (line.old, line.new) {
+            (Some(o), Some(n)) => format!("{o:>4} {n:>4}"),
+            (Some(o), None) => format!("{o:>4}     "),
+            (None, Some(n)) => format!("     {n:>4}"),
+            (None, None) => "         ".to_owned(),
+        };
+        let target_line = match line.kind {
+            LineKind::Removed => line.old.map(|n| (n, true)),
+            _ => line.new.map(|n| (n, false)),
+        };
+        let gutter: Element<'a, Message> = match target_line {
+            Some((num, removed)) => button(typed(num_str, ON_VIEW_SOFT))
+                .padding([0, 4])
+                .style(look::gauge)
+                .on_press(Message::Changes(Act::StartComment {
+                    path: path.to_owned(),
+                    line: num,
+                    removed,
+                    quote: line.text.clone(),
+                }))
+                .into(),
+            None => container(typed(num_str, ON_VIEW_SOFT)).padding([0, 4]).into(),
+        };
+
+        let code_body: Element<'a, Message> = if line.marks.is_empty() {
+            typed(format!("{sign} {}", line.text), ink)
+                .wrapping(Wrapping::None)
+                .into()
+        } else {
+            let mut spans: Vec<Piece<'_, ()>> = vec![Piece::new(format!("{sign} ")).color(ink).font(look::MONO)];
+            let mut cursor = 0;
+            for range in &line.marks {
+                if range.start > cursor && range.start <= line.text.len() {
+                    spans.push(Piece::new(&line.text[cursor..range.start]).color(ink).font(look::MONO));
+                }
+                if range.end <= line.text.len() && range.start < range.end {
+                    let mut span = Piece::new(&line.text[range.start..range.end])
+                        .color(ink)
+                        .font(look::MONO);
+                    match line.kind {
+                        LineKind::Added => span = span.background(look::RISE),
+                        LineKind::Removed => span = span.underline(true),
+                        _ => {}
+                    }
+                    spans.push(span);
+                }
+                cursor = range.end;
+            }
+            if cursor < line.text.len() {
+                spans.push(Piece::new(&line.text[cursor..]).color(ink).font(look::MONO));
+            }
+            rich_text(spans).size(look::SMALL).wrapping(Wrapping::None).into()
+        };
+
+        // Thin 3 px mint/pink left edge for Look B!
+        let edge = container(space().width(3).height(20)).style(look::diff_edge(line.kind));
+        container(
+            row![edge, gutter, container(code_body).clip(true).width(Fill)]
+                .spacing(look::S4)
+                .align_y(Center),
+        )
+        .width(Fill)
+        .style(look::diff_line(line.kind))
+        .into()
+    }
+}

@@ -20,7 +20,7 @@ use heron_core::incus;
 use iced::futures::channel::mpsc;
 
 use crate::{
-    change,
+    change, changes, copy,
     model::{Detail, Ending, Gauge, Holder, Isolation, Item},
     sources::{
         gpu, holders, omp,
@@ -95,6 +95,19 @@ pub enum Want {
     },
     /// What holds the memory a dial shows: the programs in RAM, the processes on a card.
     Holders(Gauge),
+    /// Which files an agent changed, plus its copy record when Heron made one for it.
+    Changed {
+        worker_id: Option<String>,
+        folder: String,
+        session_file: Option<String>,
+    },
+    /// Unified diff of one file for the Changes page.
+    Diff {
+        since: changes::Since,
+        path: String,
+        old_path: Option<String>,
+        limit: usize,
+    },
 }
 
 #[derive(Clone, PartialEq, Debug, serde::Serialize)]
@@ -124,8 +137,18 @@ pub enum Seen {
     Limits(change::DockerLimits),
     Holders(Vec<Holder>),
     Runtime(runtimes::Report),
+    Changed(Box<Changed>),
+    Diff(changes::Diff),
     /// Why there is nothing to show.
     Nothing(String),
+}
+
+/// What an agent changed, plus its copy record when Heron made one for it.
+#[derive(Clone, PartialEq, Debug, serde::Serialize)]
+pub struct Changed {
+    pub since: changes::Since,
+    pub copy: Option<copy::Copy>,
+    pub summary: changes::Summary,
 }
 
 #[expect(clippy::ptr_arg, reason = "serde hands a field over as it is declared")]
@@ -169,12 +192,27 @@ impl Want {
                 let asked = Runtime::of(runtime).map(|runtime| Self::Runtime { runtime, pid: *pid });
                 asked.into_iter().chain([Self::Cards]).collect()
             }
-            Detail::Agent { session_file, .. } => session_file
-                .iter()
-                .map(|file| Self::Session {
-                    session_file: file.clone(),
-                })
-                .collect(),
+            Detail::Agent {
+                folder,
+                session_file,
+                worker,
+                ..
+            } => {
+                let mut wants = Vec::new();
+                if let Some(file) = session_file {
+                    wants.push(Self::Session {
+                        session_file: file.clone(),
+                    });
+                }
+                if let Some(folder) = folder {
+                    wants.push(Self::Changed {
+                        worker_id: worker.as_ref().map(|w| w.id.clone()),
+                        folder: folder.clone(),
+                        session_file: session_file.clone(),
+                    });
+                }
+                wants
+            }
         }
     }
 
@@ -193,7 +231,9 @@ impl Want {
             // It changes only when it is changed, from here or by hand.
             Self::DockerLimits { .. } => Duration::from_secs(5),
             // A file or a folder changes when an agent works in it.
-            Self::File { .. } | Self::Folder { windows: false, .. } => Duration::from_secs(5),
+            Self::File { .. } | Self::Folder { windows: false, .. } | Self::Changed { .. } | Self::Diff { .. } => {
+                Duration::from_secs(5)
+            }
             // PowerShell takes a second of the guest's processor to start.
             Self::Folder { windows: true, .. } => Duration::from_secs(15),
         }
@@ -230,6 +270,17 @@ impl Want {
             }),
             Self::Holders(Gauge::Ram) => holders::ram().map(Seen::Holders),
             Self::Holders(Gauge::Card(index)) => holders::card(*index).map(Seen::Holders),
+            Self::Changed {
+                worker_id,
+                folder,
+                session_file,
+            } => read_changed(worker_id.as_deref(), folder, session_file.as_deref()),
+            Self::Diff {
+                since,
+                path,
+                old_path,
+                limit,
+            } => changes::diff(since, path, old_path.as_deref(), *limit).map(Seen::Diff),
         };
         seen.unwrap_or_else(|error| Seen::Nothing(format!("{error:#}")))
     }
@@ -245,6 +296,30 @@ impl Want {
             _ => None,
         }
     }
+}
+
+/// Resolves an agent's copy/snapshot base and summarizes its changed files.
+fn read_changed(worker_id: Option<&str>, folder: &str, session_file: Option<&str>) -> Result<Seen> {
+    let folder_path = std::path::PathBuf::from(folder);
+    let copy = worker_id.and_then(copy::record);
+    let since = if let Some(copy) = &copy {
+        changes::Since::Start {
+            folder: copy.work_dir(),
+            commit: copy.base.clone(),
+        }
+    } else if let Some(id) = worker_id
+        && let Some(sha) = changes::has_snapshot(&folder_path, id)
+    {
+        changes::Since::Start {
+            folder: folder_path.clone(),
+            commit: sha,
+        }
+    } else {
+        changes::Since::LastCommit { folder: folder_path }
+    };
+    let main_repo = copy.as_ref().map(|c| c.repo.as_path());
+    let summary = changes::summary(&since, session_file, main_repo)?;
+    Ok(Seen::Changed(Box::new(Changed { since, copy, summary })))
 }
 
 /// Builds the stream for `Subscription::run_with`: what `want` shows, sent whenever it has
