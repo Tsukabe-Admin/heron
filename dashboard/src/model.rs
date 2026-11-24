@@ -6,6 +6,8 @@
 use heron_core::incus::Usage;
 use serde::{Deserialize, Serialize};
 
+use crate::look;
+
 /// How far a thing is kept apart from the rest of the PC. The wall is grouped by this.
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[serde(rename_all = "kebab-case")]
@@ -184,7 +186,7 @@ pub enum Detail {
         worker: Option<Worker>,
     },
     Model {
-        /// `ollama`, `lm-studio`, or the program's own name.
+        /// `ollama`, `llama.cpp`, `llama-swap`, `lm-studio`, `vllm`, or the program's own name.
         runtime: String,
         pid: u32,
         loaded: Vec<Loaded>,
@@ -207,14 +209,167 @@ pub enum Detail {
 }
 
 /// A language model that a runtime holds in memory.
-#[derive(Serialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Clone, PartialEq, Default, Debug)]
 pub struct Loaded {
     pub name: String,
+    /// How much memory it takes in all, as the runtime counts it; 0 where the runtime does not
+    /// say (only Ollama does).
     pub memory_mib: u64,
+    /// How much of that is on graphics cards.
     pub gpu_mib: u64,
+    /// How many tokens it reads at once; 0 where the runtime does not say.
     pub context: u64,
     /// Seconds since 1970 at which the runtime drops it, unless it is used again.
     pub unloads_at: Option<u64>,
+    /// How much of it lies in the PC's memory instead of on a graphics card, in percent. Ollama
+    /// says so; for llama.cpp it is the share of the model's layers it was told to keep off the
+    /// card. `None` where nobody tells.
+    pub in_ram_percent: Option<u32>,
+    /// The graphics cards it sits on, the first card first: what the process that runs it holds
+    /// on each. Empty where the window cannot tell which process runs it.
+    pub cards: Vec<OnCard>,
+    /// How busy the runtime is with it and how fast it answers, as far as the runtime tells.
+    pub speed: Speed,
+}
+
+impl Loaded {
+    /// How much of it, in percent, the PC's memory holds rather than a graphics card. The
+    /// processor works on that part, far slower than the card, and the card waits for it, so the
+    /// whole model answers slower. `None` while all of it is on a card, or nobody tells.
+    pub fn spilled(&self) -> Option<u32> {
+        self.in_ram_percent.filter(|percent| *percent > 0)
+    }
+
+    /// The warning about a model that spilled: "48% of it is in the PC's memory: it runs slower".
+    pub fn spill_warning(&self) -> Option<String> {
+        self.spilled().map(|percent| match percent {
+            100.. => "All of it is in the PC's memory: it runs slower".to_owned(),
+            percent => format!("{percent}% of it is in the PC's memory: it runs slower"),
+        })
+    }
+
+    /// Where it sits, in words: "9.1 GB in memory, 4.7 GB of it on card 1", "657 MB in memory,
+    /// all of it on card 1", or where the runtime does not say how much it takes in all, what
+    /// its process holds: "860 MB on card 1", "4.1 GB on card 0 and 3.2 GB on card 1". `None`
+    /// where nothing is known of its memory.
+    pub fn place(&self) -> Option<String> {
+        let on = match self.cards.as_slice() {
+            [] => "a graphics card".to_owned(),
+            cards => {
+                let names: Vec<String> = cards.iter().map(|on| format!("card {}", on.card)).collect();
+                names.join(" and ")
+            }
+        };
+        Some(match (self.memory_mib, self.gpu_mib) {
+            (0, _) if self.cards.is_empty() => return None,
+            (0, _) => {
+                let held: Vec<String> = self
+                    .cards
+                    .iter()
+                    .map(|on| format!("{} on card {}", look::memory(on.mib), on.card))
+                    .collect();
+                held.join(" and ")
+            }
+            (all, 0) => format!("{} in the PC's memory", look::memory(all)),
+            (all, gpu) if gpu >= all => format!("{} in memory, all of it on {on}", look::memory(all)),
+            (all, gpu) => format!("{} in memory, {} of it on {on}", look::memory(all), look::memory(gpu)),
+        })
+    }
+}
+
+/// How much of a model one graphics card holds.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OnCard {
+    /// The card's index, as `nvidia-smi` and the dials count them.
+    pub card: u32,
+    pub mib: u64,
+}
+
+/// How busy a runtime is with a model, and how fast it answers, as far as the runtime tells.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Speed {
+    /// Tokens it writes a second while it answers, in two digits that count: the average since
+    /// it started (llama.cpp, vLLM), or the middle one of its answers so far (llama-swap).
+    pub tokens_per_second: Option<u32>,
+    /// Requests it is answering now.
+    pub answering: Option<u32>,
+    /// Requests that wait for their turn.
+    pub waiting: Option<u32>,
+}
+
+impl Speed {
+    /// What it tells, a line each: "answering 2 requests, 1 waiting", "about 41 tokens a second
+    /// when it answers". Nothing where it tells nothing: Ollama does not, and the window does not
+    /// guess.
+    pub fn words(&self) -> Vec<String> {
+        let waiting = self
+            .waiting
+            .filter(|count| *count > 0)
+            .map(|count| format!(", {count} waiting"))
+            .unwrap_or_default();
+        let busy = self.answering.map(|count| match count {
+            0 if waiting.is_empty() => "answering nothing now".to_owned(),
+            1 => format!("answering 1 request{waiting}"),
+            count => format!("answering {count} requests{waiting}"),
+        });
+        let pace = self
+            .tokens_per_second
+            .map(|rate| format!("about {rate} tokens a second when it answers"));
+        busy.into_iter().chain(pace).collect()
+    }
+}
+
+/// A rate as `Speed` keeps it: whole, in two digits that count. `None` for one too small to be
+/// a measurement, or none at all.
+pub fn rate(per_second: f64) -> Option<u32> {
+    (per_second.is_finite() && per_second >= 0.5).then(|| two_digits(per_second.round() as u64) as u32)
+}
+
+/// How much more memory than its file a model takes once loaded, as a share of the file: a
+/// fifth. Beside its weights it keeps what it has read so far (the KV cache) and needs room to
+/// work. Measured here: phi4 14B, an 8.4 GB file, took 9.9 GB of card 1 with two requests of
+/// 3,072 tokens each, 17% more. A fifth leaves a little to spare; a model given a much longer
+/// context needs more.
+pub const ROOM_TO_WORK: u64 = 5;
+
+/// Whether a model whose file is `file_mib` would fit, and where, in words: "needs about 10.1
+/// GB: fits on card 1, 10.2 GB free". What it needs is an estimate (`ROOM_TO_WORK`), which the
+/// view says once above all of them. `free`: each graphics card's index and the memory free on
+/// it; `ram_free`: what the PC's own memory has free.
+pub fn fit(file_mib: u64, free: &[(u32, u64)], ram_free: Option<u64>) -> String {
+    let need = file_mib + file_mib / ROOM_TO_WORK;
+    let mut cards = free.to_vec();
+    cards.sort_by_key(|&(index, mib)| (std::cmp::Reverse(mib), index));
+    let on_cards: u64 = cards.iter().map(|(_, mib)| mib).sum();
+    // The fewest cards that hold it together, the roomiest first.
+    let mut together = 0;
+    let mut taken = 0;
+    for (_, mib) in &cards {
+        if together >= need {
+            break;
+        }
+        together += mib;
+        taken += 1;
+    }
+    let verdict = match cards.first() {
+        Some(&(index, mib)) if mib >= need => format!("fits on card {index}, {} free", look::memory(mib)),
+        _ if together >= need && taken == 2 && cards.len() == 2 => {
+            format!("needs both cards, {} free on them", look::memory(together))
+        }
+        _ if together >= need && taken > 1 => {
+            format!("needs {taken} cards together, {} free on them", look::memory(together))
+        }
+        _ => match ram_free {
+            Some(ram) if cards.is_empty() && ram >= need => {
+                "no graphics card is seen, so it would run in the PC's memory, slowly".to_owned()
+            }
+            Some(ram) if on_cards + ram >= need => {
+                "too big for the cards, so part of it would be in the PC's memory and run slower".to_owned()
+            }
+            _ => "too big for the memory free now".to_owned(),
+        },
+    };
+    format!("needs about {}: {verdict}", look::memory(need))
 }
 
 /// One place the window reads from, and whether it answered.
@@ -456,5 +611,102 @@ mod tests {
         assert_eq!(two_digits(1234), 1200);
         assert_eq!(two_digits(1296), 1300);
         assert_eq!(two_digits(11264), 11000);
+    }
+
+    #[test]
+    fn where_a_model_sits_is_said_by_what_is_known_of_it() {
+        let on = |card, mib| OnCard { card, mib };
+        let model = |memory_mib, gpu_mib, cards: Vec<OnCard>| Loaded {
+            name: "m".to_owned(),
+            memory_mib,
+            gpu_mib,
+            cards,
+            ..Loaded::default()
+        };
+        // Ollama says how much it takes; its runner says on which card.
+        assert_eq!(
+            model(657, 657, vec![on(1, 860)]).place().as_deref(),
+            Some("657 MB in memory, all of it on card 1")
+        );
+        assert_eq!(
+            model(9357, 4900, vec![on(1, 5100)]).place().as_deref(),
+            Some("9.1 GB in memory, 4.8 GB of it on card 1")
+        );
+        assert_eq!(
+            model(657, 657, Vec::new()).place().as_deref(),
+            Some("657 MB in memory, all of it on a graphics card")
+        );
+        assert_eq!(
+            model(4800, 0, Vec::new()).place().as_deref(),
+            Some("4.7 GB in the PC's memory")
+        );
+        // The others say nothing of how much it takes: what its process holds is all there is.
+        assert_eq!(
+            model(0, 0, vec![on(0, 4200), on(1, 3277)]).place().as_deref(),
+            Some("4.1 GB on card 0 and 3.2 GB on card 1")
+        );
+        assert_eq!(model(0, 0, Vec::new()).place(), None);
+    }
+
+    #[test]
+    fn a_runtime_that_tells_nothing_of_its_speed_gets_no_words_for_it() {
+        assert!(Speed::default().words().is_empty());
+        let idle = Speed {
+            answering: Some(0),
+            tokens_per_second: Some(41),
+            waiting: Some(0),
+        };
+        assert_eq!(
+            idle.words(),
+            ["answering nothing now", "about 41 tokens a second when it answers"]
+        );
+        let busy = Speed {
+            answering: Some(3),
+            ..Speed::default()
+        };
+        assert_eq!(busy.words(), ["answering 3 requests"]);
+        assert_eq!(
+            (rate(123.4), rate(41.3), rate(0.2), rate(f64::NAN)),
+            (Some(120), Some(41), None, None)
+        );
+    }
+
+    #[test]
+    fn whether_a_model_fits_is_an_estimate_with_room_to_work() {
+        // This PC: card 0 with 8.1 GB free, card 1 with 10.2 GB, 19 GB of RAM free.
+        let cards = [(0, 8251), (1, 10396)];
+        let ram = Some(19_456);
+        // phi4 14B, an 8.4 GB file: a fifth more is 10.1 GB, which only card 1 has.
+        assert_eq!(
+            fit(8633, &cards, ram),
+            "needs about 10.1 GB: fits on card 1, 10.2 GB free"
+        );
+        assert_eq!(
+            fit(1104, &cards, ram),
+            "needs about 1.3 GB: fits on card 1, 10.2 GB free"
+        );
+        // A 13.7 GB file needs both cards.
+        assert_eq!(
+            fit(14_000, &cards, ram),
+            "needs about 16.4 GB: needs both cards, 18.2 GB free on them"
+        );
+        // qwen3.8 27B, a 16.5 GB file, does not fit on both.
+        assert_eq!(
+            fit(16_919, &cards, ram),
+            "needs about 19.8 GB: too big for the cards, so part of it would be in the PC's memory and run slower"
+        );
+        assert_eq!(
+            fit(40_000, &cards, ram),
+            "needs about 46.9 GB: too big for the memory free now"
+        );
+        assert_eq!(
+            fit(4000, &[], ram),
+            "needs about 4.7 GB: no graphics card is seen, so it would run in the PC's memory, slowly"
+        );
+        // Three cards: the two roomiest hold it.
+        assert_eq!(
+            fit(14_000, &[(0, 6000), (1, 9000), (2, 9000)], None),
+            "needs about 16.4 GB: needs 2 cards together, 17.6 GB free on them"
+        );
     }
 }

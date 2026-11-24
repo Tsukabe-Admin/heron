@@ -1,5 +1,6 @@
 //! What the view of one item shows beyond the item itself: a virtual machine's screen, a
-//! container's console or log, a sandbox's snapshots, the graphics cards, an agent's latest deeds.
+//! container's console or log, a sandbox's snapshots, a model runtime's models, the graphics
+//! cards, an agent's latest deeds.
 //!
 //! Each is read only while its view is open: the thread that reads it starts when the view
 //! opens and ends when it closes.
@@ -21,7 +22,10 @@ use iced::futures::channel::mpsc;
 use crate::{
     change,
     model::{Detail, Ending, Gauge, Holder, Isolation, Item},
-    sources::{gpu, holders, omp},
+    sources::{
+        gpu, holders, omp,
+        runtimes::{self, Runtime},
+    },
 };
 
 const INCUS_SOCKET: &str = "/var/lib/incus/unix.socket";
@@ -54,6 +58,12 @@ pub enum Want {
         id: String,
     },
     Cards,
+    /// What a model runtime holds in memory and has: each model, on which card, how fast; and
+    /// the models it could load. By the kind of runtime and its topmost process.
+    Runtime {
+        runtime: Runtime,
+        pid: u32,
+    },
     /// The snapshots of a sandbox of Heron's own project, by its name: each with when it was
     /// taken.
     Snapshots {
@@ -84,6 +94,7 @@ pub enum Seen {
     },
     Limits(change::DockerLimits),
     Holders(Vec<Holder>),
+    Runtime(runtimes::Report),
     /// Why there is nothing to show.
     Nothing(String),
 }
@@ -124,7 +135,10 @@ impl Want {
                     id: container_id.clone(),
                 },
             ],
-            Detail::Model { .. } => vec![Self::Cards],
+            Detail::Model { runtime, pid, .. } => {
+                let asked = Runtime::of(runtime).map(|runtime| Self::Runtime { runtime, pid: *pid });
+                asked.into_iter().chain([Self::Cards]).collect()
+            }
             Detail::Agent { session_file, .. } => session_file
                 .iter()
                 .map(|file| Self::Session {
@@ -138,9 +152,12 @@ impl Want {
     fn period(&self) -> Duration {
         match self {
             Self::Screen { .. } | Self::Session { .. } => Duration::from_secs(1),
-            Self::Console { .. } | Self::DockerLog { .. } | Self::Cards | Self::Holders(_) | Self::Snapshots { .. } => {
-                Duration::from_secs(2)
-            }
+            Self::Console { .. }
+            | Self::DockerLog { .. }
+            | Self::Cards
+            | Self::Runtime { .. }
+            | Self::Holders(_)
+            | Self::Snapshots { .. } => Duration::from_secs(2),
             // It changes only when it is changed, from here or by hand.
             Self::DockerLimits { .. } => Duration::from_secs(5),
         }
@@ -159,6 +176,7 @@ impl Want {
             }
             Self::DockerLimits { id } => change::docker_limits(id).map(Seen::Limits),
             Self::Cards => gpu::cards().map(Seen::Cards),
+            Self::Runtime { runtime, pid } => runtimes::look(*runtime, *pid).map(Seen::Runtime),
             Self::Snapshots { name } => incus_get(&format!(
                 "/1.0/instances/{name}/snapshots?recursion=1&project={}",
                 incus::PROJECT
@@ -358,6 +376,27 @@ mod tests {
         let snapshots = Want::Snapshots { name: "win".to_owned() };
         assert_eq!(Want::of(&sandbox(true)), [console, snapshots.clone()]);
         assert_eq!(Want::of(&sandbox(false)), [snapshots]);
+        // A model runtime the window knows how to ask is asked about its models; any other
+        // program on a card shows the cards alone.
+        let runtime = |runtime: &str| Detail::Model {
+            runtime: runtime.to_owned(),
+            pid: 4123,
+            loaded: Vec::new(),
+        };
+        assert_eq!(
+            Want::of(&item(Isolation::Process, true, runtime("llama-swap"))),
+            [
+                Want::Runtime {
+                    runtime: Runtime::LlamaSwap,
+                    pid: 4123
+                },
+                Want::Cards
+            ]
+        );
+        assert_eq!(
+            Want::of(&item(Isolation::Process, true, runtime("python"))),
+            [Want::Cards]
+        );
     }
 
     #[test]

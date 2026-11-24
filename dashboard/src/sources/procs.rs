@@ -5,6 +5,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Instant,
 };
 
@@ -250,8 +251,102 @@ pub fn page_kib() -> u64 {
 
 /// How process `pid` was started, its words joined by spaces; `None` for the kernel's own.
 pub fn command_line(pid: u32) -> Option<String> {
-    let words = words(&fs::read(format!("/proc/{pid}/cmdline")).ok()?);
+    let words = command(pid);
     (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// The words process `pid` was started with; none for one that has ended or for the kernel's own.
+pub fn command(pid: u32) -> Vec<String> {
+    words(&fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default())
+}
+
+/// Process `pid` and every process under it, `pid` first. Each thread of a program can start
+/// processes and the kernel lists a thread's own, so every thread's are read.
+pub fn family(pid: u32) -> Vec<u32> {
+    let mut found = vec![pid];
+    let mut next = 0;
+    while let Some(&parent) = found.get(next) {
+        next += 1;
+        let threads = fs::read_dir(format!("/proc/{parent}/task"))
+            .into_iter()
+            .flatten()
+            .flatten();
+        let children: Vec<u32> = threads
+            .filter_map(|thread| fs::read_to_string(thread.path().join("children")).ok())
+            .flat_map(|list| {
+                list.split_whitespace()
+                    .filter_map(|pid| pid.parse().ok())
+                    .collect::<Vec<u32>>()
+            })
+            .collect();
+        for child in children {
+            if !found.contains(&child) {
+                found.push(child);
+            }
+        }
+    }
+    found
+}
+
+/// Where the processes `pids` wait for connections, the lowest port first: the address a
+/// program that listens on every address (`0.0.0.0`) is reached at from this PC. Only the user's
+/// own processes tell which sockets they hold.
+pub fn listening(pids: &[u32]) -> Vec<SocketAddr> {
+    let fds = pids
+        .iter()
+        .flat_map(|pid| fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten());
+    let sockets: HashSet<u64> = fds
+        .filter_map(|fd| {
+            let link = fs::read_link(fd.path()).ok()?;
+            link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()
+        })
+        .collect();
+    if sockets.is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<SocketAddr> = ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .flat_map(|table| parse_listening(&fs::read_to_string(table).unwrap_or_default(), &sockets))
+        .collect();
+    found.sort_by_key(|address| (address.port(), address.is_ipv6()));
+    found.dedup_by_key(|address| address.port());
+    found
+}
+
+/// The lines of `/proc/net/tcp` or `tcp6` that are one of `sockets` and listen (state `0A`):
+/// "sl local_address rem_address st … uid timeout inode", an address being the IP as the
+/// kernel keeps it in memory, in hexadecimal, a colon and the port.
+fn parse_listening(table: &str, sockets: &HashSet<u64>) -> Vec<SocketAddr> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (local, state, inode) = (fields.get(1)?, fields.get(3)?, fields.get(9)?.parse().ok()?);
+            if *state != "0A" || !sockets.contains(&inode) {
+                return None;
+            }
+            let (ip, port) = local.split_once(':')?;
+            let port = u16::from_str_radix(port, 16).ok()?;
+            // Each group of four bytes as the processor keeps a number: last byte first here.
+            let mut bytes = Vec::with_capacity(16);
+            for group in 0..ip.len() / 8 {
+                let word = u32::from_str_radix(ip.get(group * 8..group * 8 + 8)?, 16).ok()?;
+                bytes.extend(word.to_le_bytes());
+            }
+            let ip = match bytes.len() {
+                4 => IpAddr::from(<[u8; 4]>::try_from(bytes).ok()?),
+                16 => IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?),
+                _ => return None,
+            };
+            let ip = match ip {
+                IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                ip => ip,
+            };
+            Some(SocketAddr::new(ip, port))
+        })
+        .collect()
 }
 
 /// The words of a file of `/proc` that keeps them apart with NUL bytes.
@@ -354,5 +449,31 @@ Cached:         11798736 kB
         let stat = "cpu  100 10 50 800 40 0 0 0 7 0\ncpu0 50 5 25 400 20 0 0 0 0 0\n";
         assert_eq!(parse_processor(stat), Some((160, 1000)));
         assert_eq!(parse_processor("intr 5 6 7\n"), None);
+    }
+
+    #[test]
+    fn the_addresses_a_program_listens_on_are_read_from_the_kernels_table() {
+        // As this PC's kernel prints them.
+        let tcp = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 3500007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000   974        0 12631 1 0000000000000000 100 0 0 10 5
+   2: 0100007F:193F 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 110818 1 0000000000000000 100 0 0 10 0
+   3: 00000000:2EE0 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 220 1 0000000000000000 100 0 0 10 0
+   4: 0100007F:A1B2 0100007F:2EE0 01 00000000:00000000 00:00000000 00000000  1000        0 221 1 0000000000000000 100 0 0 10 0
+";
+        let tcp6 = "\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000000000000:14EB 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000   974        0 12624 1 0000000000000000 100 0 0 10 5
+   2: 00000000000000000000000001000000:2ED3 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 23341 1 0000000000000000 100 0 0 10 0
+";
+        let mine: HashSet<u64> = [110818, 220, 221, 23341].into();
+        let address = |text: &str| text.parse::<SocketAddr>().unwrap();
+        // Another's socket is left out, and so is one that is connected rather than listening.
+        // One that listens on every address is reached at this PC's own.
+        assert_eq!(
+            parse_listening(tcp, &mine),
+            [address("127.0.0.1:6463"), address("127.0.0.1:12000")]
+        );
+        assert_eq!(parse_listening(tcp6, &mine), [address("[::1]:11987")]);
     }
 }

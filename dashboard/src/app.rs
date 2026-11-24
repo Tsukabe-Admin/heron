@@ -322,6 +322,9 @@ pub struct App {
     mode: Mode,
     /// The switches at the foot of the wall beside the mode's.
     switches: Switches,
+    /// How Ollama is told to let go of a model: `ollama::unload`. Tests put their own here, so
+    /// that the real Ollama keeps its models.
+    unloader: fn(&str) -> anyhow::Result<()>,
     /// Whether the window is in front of you: notifications wait while it is.
     focused: bool,
     /// What the agents were doing at the last look, which tells what is news.
@@ -435,6 +438,7 @@ impl App {
             shell_opener: change::open_shell,
             mode,
             switches: Switches::default(),
+            unloader: ollama::unload,
             focused: false,
             watch: Watch::default(),
             notifier: |_| Ok(false),
@@ -518,8 +522,9 @@ impl App {
             // No question first: unloading loses nothing, and the next request loads the model again.
             Message::Unload { item, model } => {
                 self.outcome = Some((item.clone(), format!("Unloading {model}…")));
+                let unloader = self.unloader;
                 Task::perform(
-                    background(move || match ollama::unload(&model) {
+                    background(move || match unloader(&model) {
                         Ok(()) => Ok(format!(
                             "{model} is unloaded and its memory is free. The next request to it loads it again."
                         )),
@@ -2039,61 +2044,10 @@ impl App {
                     }
                 }
             }
-            Detail::Model { runtime, loaded, .. } => {
+            Detail::Model { runtime, pid, loaded } => {
                 page = self.actions(page, item);
-                page = page.push(heading("Models in memory"));
-                if loaded.is_empty() {
-                    page = page.push(fact("None that it tells about.", ON_VIEW_SOFT));
-                }
-                // Ollama lets go of a model when asked; the window knows of no other runtime that does.
-                let unloads = runtime == "ollama";
-                let button_room = look::takes(UNLOAD.len(), look::SMALL) + 2.0 * BUTTON_PAD + BETWEEN;
-                let name_room = if unloads { inside - button_room } else { inside };
-                let mut models = Column::new().spacing(look::S8);
-                for model in loaded {
-                    let kept = model
-                        .unloads_at
-                        .map(|at| format!(", kept for {}", look::span(at.saturating_sub(self.now_secs()))));
-                    let named = container(name(cut(&model.name, look::fits(name_room, look::BODY)), ON_VIEW))
-                        .width(Fill)
-                        .clip(true);
-                    let top: Element<'a, Message> = match unloads {
-                        true => row![
-                            named,
-                            press(
-                                UNLOAD,
-                                Press::Plain,
-                                Message::Unload {
-                                    item: item.id.clone(),
-                                    model: model.name.clone(),
-                                }
-                            )
-                        ]
-                        .spacing(BETWEEN)
-                        .align_y(Center)
-                        .into(),
-                        false => named.into(),
-                    };
-                    models = models.push(look::sunk(
-                        column![
-                            top,
-                            fact(
-                                format!(
-                                    "{} in memory, {} of it on a graphics card",
-                                    look::memory(model.memory_mib),
-                                    look::memory(model.gpu_mib)
-                                ),
-                                ON_VIEW_SOFT,
-                            ),
-                            fact(
-                                format!("reads {} tokens at once{}", model.context, kept.unwrap_or_default()),
-                                ON_VIEW_SOFT,
-                            ),
-                        ],
-                        Square::Open,
-                    ));
-                }
-                page = page.push(models).push(heading("Graphics cards"));
+                page = self.runtime_models(page, item, runtime, *pid, loaded, inside);
+                page = page.push(heading("Graphics cards"));
                 match self.seen.get(&Want::Cards) {
                     Some(Seen::Cards(cards)) => {
                         let mut shown = Column::new().spacing(look::S8);
@@ -2119,6 +2073,7 @@ impl App {
                     }
                     _ => {}
                 }
+                page = self.could_load(page, runtime, *pid, inside);
             }
             Detail::Incus { project, .. } => {
                 page = self.limits_part(page, item);
@@ -2141,6 +2096,131 @@ impl App {
             }
         }
         page.into()
+    }
+
+    /// What a model runtime said to its view, while it is open: what it holds and has, or why
+    /// it could not be asked. `None` before it has answered, and for a program the window knows
+    /// no questions for.
+    fn runtime_said(&self, runtime: &str, pid: u32) -> Option<&Seen> {
+        let runtime = crate::sources::runtimes::Runtime::of(runtime)?;
+        self.seen.get(&Want::Runtime { runtime, pid })
+    }
+
+    /// The models a model runtime holds in memory, each in a hollow: its name, where it sits, a
+    /// yellow plate when part of it spilled into the PC's memory, how much it reads at once and
+    /// how long it is kept, how busy and how fast the runtime is with it. What the runtime said
+    /// to its view is fresher and says more than what the wall has, `loaded`; until it has
+    /// answered, the wall's stands.
+    fn runtime_models<'a>(
+        &'a self,
+        mut page: Column<'a, Message>,
+        item: &'a Item,
+        runtime: &'a str,
+        pid: u32,
+        loaded: &'a [crate::model::Loaded],
+        inside: f32,
+    ) -> Column<'a, Message> {
+        let (loaded, why) = match self.runtime_said(runtime, pid) {
+            Some(Seen::Runtime(report)) => (report.loaded.as_slice(), None),
+            Some(Seen::Nothing(why)) => (loaded, Some(why.as_str())),
+            _ => (loaded, None),
+        };
+        page = page.push(heading("Models in memory"));
+        if loaded.is_empty() {
+            let none = why.unwrap_or("None that it tells about.").to_owned();
+            page = page.push(fact(none, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
+        }
+        // Ollama lets go of a model when asked; the window knows of no other runtime that does.
+        let unloads = runtime == "ollama";
+        let button_room = look::takes(UNLOAD.len(), look::SMALL) + 2.0 * BUTTON_PAD + BETWEEN;
+        let name_room = if unloads { inside - button_room } else { inside };
+        let mut models = Column::new().spacing(look::S8);
+        for model in loaded {
+            let named = container(name(cut(&model.name, look::fits(name_room, look::BODY)), ON_VIEW))
+                .width(Fill)
+                .clip(true);
+            let top: Element<'a, Message> = match unloads {
+                true => row![
+                    named,
+                    press(
+                        UNLOAD,
+                        Press::Plain,
+                        Message::Unload {
+                            item: item.id.clone(),
+                            model: model.name.clone(),
+                        }
+                    )
+                ]
+                .spacing(BETWEEN)
+                .align_y(Center)
+                .into(),
+                false => named.into(),
+            };
+            let mut lines = column![top];
+            if let Some(place) = model.place() {
+                lines = lines.push(fact(place, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
+            }
+            if let Some(warning) = model.spill_warning() {
+                lines = lines.push(warned(warning));
+            }
+            let reads = (model.context > 0).then(|| format!("reads {} tokens at once", model.context));
+            let kept = model
+                .unloads_at
+                .map(|at| format!("kept for {}", look::span(at.saturating_sub(self.now_secs()))));
+            let reading: Vec<String> = reads.into_iter().chain(kept).collect();
+            if !reading.is_empty() {
+                lines = lines.push(fact(reading.join(", "), ON_VIEW_SOFT));
+            }
+            for words in model.speed.words() {
+                lines = lines.push(fact(words, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
+            }
+            models = models.push(look::sunk(lines, Square::Open));
+        }
+        page.push(models)
+    }
+
+    /// The models a runtime has and does not hold, under a note that what each needs is an
+    /// estimate: each with the size of its file and whether it would fit on the graphics cards,
+    /// or in the PC's memory, as they are free now. Nothing while the runtime has told of none.
+    fn could_load<'a>(&self, page: Column<'a, Message>, runtime: &str, pid: u32, inside: f32) -> Column<'a, Message> {
+        let Some(Seen::Runtime(report)) = self.runtime_said(runtime, pid) else {
+            return page;
+        };
+        if report.installed.is_empty() {
+            return page;
+        }
+        let meters = self.sight.as_ref().map_or(&[][..], |sight| sight.meters.as_slice());
+        let free = |meter: &Meter| meter.total_mib.saturating_sub(meter.used_mib);
+        let cards: Vec<(u32, u64)> = meters
+            .iter()
+            .filter_map(|meter| match meter.gauge {
+                Gauge::Card(index) => Some((index, free(meter))),
+                Gauge::Ram => None,
+            })
+            .collect();
+        let ram = meters.iter().find(|meter| meter.gauge == Gauge::Ram).map(free);
+        let why = "What each needs is an estimate: its file and a fifth more, for what it keeps of what it \
+                   reads (its KV cache) and room to work.";
+        let size_room = look::takes("99.9 GB".len(), look::SMALL) + BETWEEN;
+        let mut list = column![fact(why, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph)].spacing(look::S8);
+        for model in &report.installed {
+            let named = container(fact(
+                cut(&model.name, look::fits(inside - size_room, look::SMALL)),
+                ON_VIEW,
+            ))
+            .width(Fill)
+            .clip(true);
+            let size = fact(model.mib.map(look::memory).unwrap_or_default(), ON_VIEW_SOFT);
+            let verdict = match model.mib {
+                Some(mib) => crate::model::fit(mib, &cards, ram),
+                None => "its size is not told, so whether it fits is not known".to_owned(),
+            };
+            list = list.push(column![
+                row![named, size].spacing(BETWEEN),
+                fact(verdict, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph)
+            ]);
+        }
+        page.push(part("Could be loaded", list))
     }
 
     /// The top of a thing's view: what it is doing, in the heavier weight, and under it each
@@ -5063,7 +5143,7 @@ mod tests {
                     memory_mib: 657,
                     gpu_mib: 657,
                     context: 4096,
-                    unloads_at: None,
+                    ..crate::model::Loaded::default()
                 }],
             },
             ending: Some(Ending::SystemService {
@@ -5074,20 +5154,123 @@ mod tests {
 
     #[test]
     fn a_model_ollama_holds_is_unloaded_from_its_view_without_a_question() {
+        static ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn kept(model: &str) -> anyhow::Result<()> {
+            ASKED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(model.to_owned());
+            Ok(())
+        }
         let mut app = viewing(ollama("ollama"));
+        // The real Ollama keeps its model: the unloading is only kept here.
+        app.unloader = kept;
         let unload = clicks(&app, UNLOAD);
         assert!(
             matches!(&unload[..], [Message::Unload { item, model }] if item == "process:1611" && model == "bge-m3-vault")
         );
-        // Not run here: it would unload the model from the real Ollama.
         let work = app.update(unload.into_iter().next().unwrap());
         assert!(work.units() > 0);
         assert!(shows(&app, "Unloading bge-m3-vault…"));
+        // The work starts at once, on a thread of its own.
+        let asked = || ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        for _ in 0..100 {
+            if asked().is_empty() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(asked(), ["bge-m3-vault"]);
         let refused = "bge-m3-vault could not be unloaded: Ollama answered: HTTP/1.1 404 Not Found";
         let _ = app.update(Message::Done("process:1611".to_owned(), Err(refused.to_owned())));
         assert!(shows(&app, refused));
         // Only Ollama is known to let go of a model when asked.
         assert!(!shows(&viewing(ollama("llama-server")), UNLOAD));
+    }
+
+    #[test]
+    fn a_runtimes_view_says_where_each_model_sits_how_fast_it_is_and_what_would_fit() {
+        use crate::{
+            model::{Loaded, OnCard, Speed},
+            sources::runtimes::{Installed, Report, Runtime},
+        };
+        let swap = ollama("llama-swap");
+        let mut app = viewing(swap.clone());
+        // The dials of the panel: card 0 with 8.1 GB free, card 1 with 10.2 GB.
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![swap],
+            meters: vec![
+                Meter::new(Gauge::Ram, "RAM", 11_878, 30_983),
+                Meter::new(Gauge::Card(0), "RTX 2080 Ti", 3_013, 11_264),
+                Meter::new(Gauge::Card(1), "RTX 2080 Ti", 868, 11_264),
+            ],
+            ..Sight::default()
+        })));
+        let report = Report {
+            loaded: vec![Loaded {
+                name: "qwen3-8b".to_owned(),
+                context: 8192,
+                in_ram_percent: Some(51),
+                cards: vec![OnCard { card: 1, mib: 3300 }],
+                speed: Speed {
+                    tokens_per_second: Some(41),
+                    answering: Some(1),
+                    waiting: None,
+                },
+                ..Loaded::default()
+            }],
+            installed: vec![
+                Installed {
+                    name: "phi4-14b".to_owned(),
+                    mib: Some(8633),
+                },
+                Installed {
+                    name: "gemma".to_owned(),
+                    mib: None,
+                },
+            ],
+        };
+        let asked = Want::Runtime {
+            runtime: Runtime::LlamaSwap,
+            pid: 1611,
+        };
+        let _ = app.update(Message::View((asked, Seen::Runtime(report))));
+        for words in [
+            "qwen3-8b",
+            "3.2 GB on card 1",
+            "51% of it is in the PC's memory: it runs slower",
+            "reads 8192 tokens at once",
+            "answering 1 request",
+            "about 41 tokens a second when it answers",
+            "Could be loaded",
+            "phi4-14b",
+            "8.4 GB",
+            "needs about 10.1 GB: fits on card 1, 10.2 GB free",
+            "its size is not told, so whether it fits is not known",
+            "What each needs is an estimate: its file and a fifth more, for what it keeps of what it reads (its KV \
+             cache) and room to work.",
+        ] {
+            assert!(shows(&app, words), "the view does not show {words:?}");
+        }
+        // What the runtime said replaces what the wall knew.
+        assert!(!shows(&app, "bge-m3-vault"));
+
+        // A runtime that cannot be asked says why, where its models would be.
+        let off = Item {
+            detail: Detail::Model {
+                runtime: "lm-studio".to_owned(),
+                pid: 1611,
+                loaded: Vec::new(),
+            },
+            ..ollama("lm-studio")
+        };
+        let mut app = viewing(off);
+        let why = "LM Studio's server is off: other programs, and this window, can ask it only while it runs";
+        let asked = Want::Runtime {
+            runtime: Runtime::LmStudio,
+            pid: 1611,
+        };
+        let _ = app.update(Message::View((asked, Seen::Nothing(why.to_owned()))));
+        assert!(shows(&app, why));
     }
 
     #[test]

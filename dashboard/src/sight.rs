@@ -24,12 +24,15 @@ use crate::{
 /// a terminal; their background helpers do not.
 const HARNESSES: [&str; 4] = ["omp", "claude", "codex", "opencode"];
 /// Programs that run language models, and what to call them. Anything else that only
-/// computes on a graphics card is taken for one as well.
-const RUNTIMES: [(&str, &str); 4] = [
+/// computes on a graphics card is taken for one as well. `vllm` is `vllm serve`; llama-swap
+/// starts the servers of its models, so it is one runtime with them.
+const RUNTIMES: [(&str, &str); 6] = [
     ("ollama", "Ollama"),
     ("llama-server", "llama.cpp"),
+    ("llama-swap", "llama-swap"),
     ("llmster", "LM Studio"),
     ("lm-studio", "LM Studio"),
+    ("vllm", "vLLM"),
 ];
 /// A model runtime that uses at least this much of one core is answering right now.
 const BUSY_PERCENT: u32 = 5;
@@ -639,7 +642,7 @@ mod tests {
                 memory_mib: 657,
                 gpu_mib: 657,
                 context: 4096,
-                unloads_at: None,
+                ..Loaded::default()
             }]),
             gpu: Ok(vec![
                 gpu::App {

@@ -148,22 +148,44 @@ fn reading(field: &str) -> Option<u32> {
 /// Every program that holds memory on the card `index`, the ones that draw too:
 /// `--query-compute-apps` leaves those out. `(pid, how it uses the card, MiB)`.
 pub fn held_on(index: u32) -> Result<Vec<(u32, &'static str, u64)>> {
-    Ok(parse_pids(&nvidia_smi(&[
-        "-q",
-        "-d",
-        "PIDS",
-        "-i",
-        &index.to_string(),
-    ])?))
+    let text = nvidia_smi(&["-q", "-d", "PIDS", "-i", &index.to_string()])?;
+    Ok(parse_pids(&text)
+        .into_iter()
+        .map(|(_, pid, how, mib)| (pid, how, mib))
+        .collect())
 }
 
-/// The process part of `nvidia-smi -q -d PIDS`: for each process its "Process ID", "Type"
-/// and "Used GPU Memory" lines, in that order. Memory the driver cannot tell is left out.
-fn parse_pids(text: &str) -> Vec<(u32, &'static str, u64)> {
+/// What one process holds on one card.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Held {
+    pub card: u32,
+    pub pid: u32,
+    pub mib: u64,
+}
+
+/// What every process holds on every card, in one call.
+pub fn held_on_every_card() -> Result<Vec<Held>> {
+    let text = nvidia_smi(&["-q", "-d", "PIDS"])?;
+    let held = parse_pids(&text)
+        .into_iter()
+        .map(|(card, pid, _, mib)| Held { card, pid, mib });
+    Ok(held.collect())
+}
+
+/// The process part of `nvidia-smi -q -d PIDS`: for each card a "GPU 00000000:01:00.0" line,
+/// in the order of the cards' indexes, then for each process its "Process ID", "Type" and
+/// "Used GPU Memory" lines. `(card, pid, how it uses the card, MiB)`, the card counted from
+/// the first one listed. Memory the driver cannot tell is left out.
+fn parse_pids(text: &str) -> Vec<(u32, u32, &'static str, u64)> {
     let mut held = Vec::new();
+    let mut card = None;
     let mut pid = None;
     let mut how = None;
     for line in text.lines() {
+        if line.starts_with("GPU ") {
+            card = Some(card.map_or(0, |card: u32| card + 1));
+            continue;
+        }
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
@@ -179,8 +201,8 @@ fn parse_pids(text: &str) -> Vec<(u32, &'static str, u64)> {
             }
             "Used GPU Memory" => {
                 let mib = value.strip_suffix("MiB").and_then(|mib| mib.trim().parse().ok());
-                if let (Some(pid), Some(how), Some(mib)) = (pid.take(), how.take(), mib) {
-                    held.push((pid, how, mib));
+                if let (Some(card), Some(pid), Some(how), Some(mib)) = (card, pid.take(), how.take(), mib) {
+                    held.push((card, pid, how, mib));
                 }
             }
             _ => {}
@@ -360,13 +382,28 @@ GPU 00000000:01:00.0
             Type                          : C+G
             Name                          : /home/u/.omp/tern/tern
             Used GPU Memory               : 643 MiB
+GPU 00000000:05:00.0
+    Processes
+        GPU instance ID                   : N/A
+        Compute instance ID               : N/A
+        Process ID                        : 8606
+            Type                          : G
+            Name                          : niri
+            Used GPU Memory               : 4 MiB
+        Process ID                        : 2133473
+            Type                          : C
+            Name                          : /usr/local/lib/ollama/llama-server
+            Used GPU Memory               : 860 MiB
 ";
+        // The second card's processes are on card 1: nvidia-smi lists the cards by index.
         assert_eq!(
             parse_pids(text),
             [
-                (5197, "computes", 1296),
-                (8606, "draws", 382),
-                (359284, "computes and draws", 643)
+                (0, 5197, "computes", 1296),
+                (0, 8606, "draws", 382),
+                (0, 359284, "computes and draws", 643),
+                (1, 8606, "draws", 4),
+                (1, 2133473, "computes", 860),
             ]
         );
     }

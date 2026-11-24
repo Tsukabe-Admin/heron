@@ -1,76 +1,109 @@
-//! Ollama: which language models it holds in memory right now, and letting go of one.
+//! Ollama: which language models it holds in memory right now, on which graphics card and
+//! whether part of one spilled into the PC's memory, which models it has that it could load,
+//! and letting go of one.
 //!
-//! Asked over its own local web address. `ollama ps` shows the same but only as a table,
-//! and LM Studio is deliberately never asked: its `lms ps` starts LM Studio when it is not
-//! running.
+//! Asked over its own local web address. `ollama ps` shows the same but only as a table.
+//! Ollama does not tell how fast it answers until it has answered, so the window says nothing
+//! of its speed.
 
-use std::{
-    io::{Read, Write},
-    net::{SocketAddr, TcpStream},
-    time::Duration,
-};
+use std::{net::SocketAddr, time::Duration};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::model::Loaded;
+use crate::{
+    model::Loaded,
+    sources::{
+        gpu, http, procs,
+        runtimes::{self, Installed, Report},
+    },
+};
 
-const ADDRESS: ([u8; 4], u16) = ([127, 0, 0, 1], 11434);
-const PATIENCE: Duration = Duration::from_millis(800);
+/// Where Ollama listens unless it is told otherwise.
+pub const PORT: u16 = 11434;
+const WHO: &str = "Ollama";
 /// How long Ollama may take to let go of a model: it first finishes what it is answering with it.
 const UNLOAD_PATIENCE: Duration = Duration::from_secs(30);
 
+/// The models the Ollama at its usual address holds, for the wall.
 pub fn loaded() -> Result<Vec<Loaded>> {
-    ask(b"GET /api/ps HTTP/1.0\r\nHost: localhost\r\n\r\n", PATIENCE, parse)
+    parse(&http::get(WHO, usual(), "/api/ps")?)
 }
 
 /// Has Ollama let go of `model` now, which frees the memory it holds, on the graphics card
 /// too. Nothing is lost: the next request for it loads it again.
 pub fn unload(model: &str) -> Result<()> {
-    ask(unloading(model).as_bytes(), UNLOAD_PATIENCE, |_| Ok(()))
+    http::ask(WHO, usual(), &unloading(model), UNLOAD_PATIENCE).map(drop)
+}
+
+fn usual() -> SocketAddr {
+    runtimes::local("127.0.0.1", PORT)
 }
 
 /// The request that unloads `model`, Ollama's own way: a generation with nothing to say, after
 /// which the model is kept for no time at all.
 fn unloading(model: &str) -> String {
-    let body = serde_json::json!({ "model": model, "keep_alive": 0 }).to_string();
-    format!(
-        "POST /api/generate HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
+    http::post("/api/generate", &serde_json::json!({ "model": model, "keep_alive": 0 }))
 }
 
-/// Sends `request` to Ollama, and `read`s the body of its answer, which must say it went well.
-fn ask<T>(request: &[u8], patience: Duration, read: impl FnOnce(&str) -> Result<T>) -> Result<T> {
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::from(ADDRESS), PATIENCE)
-        .context("Ollama does not answer on port 11434")?;
-    stream.set_read_timeout(Some(patience))?;
-    stream.set_write_timeout(Some(PATIENCE))?;
-    // HTTP/1.0: the answer ends when Ollama closes the connection, so there is nothing to
-    // piece together.
-    stream.write_all(request)?;
-    let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).context("Ollama stopped answering")?;
-    let answer = String::from_utf8_lossy(&answer);
-    let (head, body) = answer.split_once("\r\n\r\n").context("Ollama's answer is not HTTP")?;
-    ensure!(
-        head.starts_with("HTTP/1.") && head.contains(" 200 "),
-        "Ollama answered: {}{}",
-        head.lines().next().unwrap_or(""),
-        refusal(body).map(|why| format!(" ({why})")).unwrap_or_default()
-    );
-    read(body)
-}
-
-/// Why Ollama refused, as it says in the body of its answer: `{"error": "…"}`.
-fn refusal(body: &str) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Refusal {
-        error: String,
+/// What the Ollama at `address`, whose processes are `family` (itself first), holds and has.
+/// Each model it holds runs in a process of its own, a runner started with the model's file:
+/// what that runner holds on each card is where the model sits.
+pub fn report(address: SocketAddr, family: &[u32], held: &[gpu::Held]) -> Result<Report> {
+    let mut loaded = parse(&http::get(WHO, address, "/api/ps")?)?;
+    let runners: Vec<(u32, String)> = family
+        .iter()
+        .skip(1)
+        .filter_map(|&pid| {
+            let command = procs::command(pid);
+            runtimes::flag(&command, &["--model"]).map(|file| (pid, file.to_owned()))
+        })
+        .collect();
+    let one_model = loaded.len() == 1;
+    for model in &mut loaded {
+        // One runner for one model needs no asking; with more, Ollama names each model's file.
+        let runner = match runners.as_slice() {
+            [(pid, _)] if one_model => Some(*pid),
+            _ => file_of(address, &model.name)
+                .and_then(|file| runners.iter().find(|(_, of)| *of == file))
+                .map(|(pid, _)| *pid),
+        };
+        if let Some(pid) = runner {
+            model.cards = runtimes::cards_of(&procs::family(pid), held);
+        }
     }
-    serde_json::from_str::<Refusal>(body).ok().map(|refusal| refusal.error)
+    // A list that cannot be read leaves only that part of the view empty.
+    let installed = http::get(WHO, address, "/api/tags")
+        .and_then(|body| tags(&body))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|model| !loaded.iter().any(|held| held.name == model.name))
+        .collect();
+    Ok(Report { loaded, installed })
 }
 
+/// The file Ollama loads `model` from, as `/api/show` names it in the model's Modelfile. Asking
+/// this loads nothing.
+fn file_of(address: SocketAddr, model: &str) -> Option<String> {
+    let request = http::post("/api/show", &serde_json::json!({ "model": model }));
+    model_file(&http::ask(WHO, address, &request, http::PATIENCE).ok()?)
+}
+
+/// The line "FROM /usr/share/ollama/.ollama/models/blobs/sha256-…" of the Modelfile in what
+/// `/api/show` answers.
+fn model_file(body: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Show {
+        #[serde(default)]
+        modelfile: String,
+    }
+    let show: Show = serde_json::from_str(body).ok()?;
+    let path = show.modelfile.lines().find_map(|line| line.strip_prefix("FROM /"))?;
+    Some(format!("/{}", path.trim()))
+}
+
+/// What `/api/ps` answers: the models in memory, each with how much it takes in all, how much
+/// of that is on graphics cards, and when Ollama lets go of it.
 fn parse(body: &str) -> Result<Vec<Loaded>> {
     #[derive(Deserialize)]
     struct Ps {
@@ -90,13 +123,43 @@ fn parse(body: &str) -> Result<Vec<Loaded>> {
     }
     let ps: Ps = serde_json::from_str(body).context("unexpected answer from Ollama")?;
     let models = ps.models.into_iter().map(|model| Loaded {
-        name: model.name.strip_suffix(":latest").unwrap_or(&model.name).to_owned(),
+        name: short(&model.name),
         memory_mib: model.size >> 20,
         gpu_mib: model.size_vram >> 20,
         context: model.context_length,
         unloads_at: model.expires_at.as_deref().and_then(seconds_since_1970),
+        in_ram_percent: (model.size > 0).then(|| {
+            let in_ram = model.size.saturating_sub(model.size_vram);
+            ((in_ram * 100 + model.size / 2) / model.size) as u32
+        }),
+        ..Loaded::default()
     });
     Ok(models.collect())
+}
+
+/// What `/api/tags` answers: every model Ollama has, with the size of its files.
+fn tags(body: &str) -> Result<Vec<Installed>> {
+    #[derive(Deserialize)]
+    struct Tags {
+        #[serde(default)]
+        models: Vec<Tag>,
+    }
+    #[derive(Deserialize)]
+    struct Tag {
+        name: String,
+        size: Option<u64>,
+    }
+    let tags: Tags = serde_json::from_str(body).context("unexpected list of models from Ollama")?;
+    let models = tags.models.into_iter().map(|tag| Installed {
+        name: short(&tag.name),
+        mib: tag.size.map(|bytes| bytes >> 20),
+    });
+    Ok(models.collect())
+}
+
+/// A model's name as people write it: "qwen3:8b", and "bge-m3-vault" for "bge-m3-vault:latest".
+fn short(name: &str) -> String {
+    name.strip_suffix(":latest").unwrap_or(name).to_owned()
 }
 
 /// "2026-11-21T03:17:48.852742756-08:00" as seconds since 1970.
@@ -154,7 +217,59 @@ mod tests {
             (657, 657, 4096)
         );
         assert_eq!(loaded[0].unloads_at, Some(1_795_259_868));
+        // All of it is on the card: nothing spilled.
+        assert_eq!((loaded[0].in_ram_percent, loaded[0].spilled()), (Some(0), None));
         assert!(parse(r#"{"models":[]}"#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_model_that_did_not_fit_on_the_card_is_seen_to_have_spilled() {
+        // phi4 with too little of the card free: Ollama kept 48% of it in the PC's memory.
+        let body = r#"{"models":[{"name":"phi4:14b","size":9812000000,"size_vram":5100000000,
+            "context_length":4096,"expires_at":"2026-11-21T03:17:48Z"}]}"#;
+        let phi4 = &parse(body).unwrap()[0];
+        assert_eq!(phi4.spilled(), Some(48));
+        assert_eq!(
+            phi4.spill_warning().as_deref(),
+            Some("48% of it is in the PC's memory: it runs slower")
+        );
+        // On a PC without a card it runs on the processor alone.
+        let none = r#"{"models":[{"name":"qwen3:8b","size":5000000000,"size_vram":0}]}"#;
+        assert_eq!(parse(none).unwrap()[0].spilled(), Some(100));
+    }
+
+    #[test]
+    fn the_models_ollama_has_are_listed_with_their_size() {
+        // As this PC's Ollama (0.40.12) answers, cut short.
+        let body = r#"{"models":[{"name":"phi4:14b","model":"phi4:14b","modified_at":"2026-11-13T22:44:34.126217166-08:00",
+            "size":9053116391,"digest":"ac896e5b8b34","details":{"format":"gguf","family":"phi3","parameter_size":"14.7B",
+            "quantization_level":"Q4_K_M"}},{"name":"bge-m3-vault:latest","size":1157671198}]}"#;
+        assert_eq!(
+            tags(body).unwrap(),
+            [
+                Installed {
+                    name: "phi4:14b".to_owned(),
+                    mib: Some(8633)
+                },
+                Installed {
+                    name: "bge-m3-vault".to_owned(),
+                    mib: Some(1104)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_file_of_a_model_is_read_from_its_modelfile() {
+        // As this PC's Ollama answers `/api/show` for bge-m3-vault, cut short.
+        let body = r##"{"modelfile":"# Modelfile generated by \"ollama show\"\n# To build a new Modelfile based on this, replace FROM with:\n# FROM bge-m3-vault:latest\n\nFROM /usr/share/ollama/.ollama/models/blobs/sha256-d71c675775fb4b580803d43934bdf67f1e189c0ca502edfcd7d84ee2adf24a3e\nTEMPLATE {{ .Prompt }}\n","details":{"runner":"llamacpp"}}"##;
+        assert_eq!(
+            model_file(body).as_deref(),
+            Some(
+                "/usr/share/ollama/.ollama/models/blobs/sha256-d71c675775fb4b580803d43934bdf67f1e189c0ca502edfcd7d84ee2adf24a3e"
+            )
+        );
+        assert_eq!(model_file(r#"{"modelfile":"FROM llama3"}"#), None);
     }
 
     #[test]
@@ -177,14 +292,5 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(body).unwrap()["model"],
             r#"say "hi""#
         );
-    }
-
-    #[test]
-    fn ollama_says_why_it_refused() {
-        assert_eq!(
-            refusal(r#"{"error":"model 'gone' not found"}"#).as_deref(),
-            Some("model 'gone' not found")
-        );
-        assert_eq!(refusal("404 page not found"), None);
     }
 }

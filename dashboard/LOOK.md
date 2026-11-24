@@ -88,11 +88,18 @@ in both.
     by its name (started by, program, model, folder, image, uses). Then its buttons, on the
     navy. Then each part under its name in a hollow of its own: a question (its words, then
     each field with its legend), the task, what it said last, what it did last, what runs
-    under it; each model a runtime holds, and each graphics card. Each thing done in a sandbox
-    lies in a hollow of its own, like a block of code: when, where, how it ended, the command
-    typed, why it was refused; in the log a click on it opens that sandbox, and its floor
-    lightens under the pointer. What a console or a log printed lies in a code box: the well,
-    a step deeper than a hollow and less round (6), in JetBrains Mono.
+    under it; each model a runtime holds, and each graphics card. A model's hollow says where
+    it sits ("657 MB in memory, all of it on card 1"), what it reads at once, and how busy and
+    fast the runtime is with it where the runtime tells (never guessed); when part of it
+    spilled into the PC's memory a yellow plate warns: "48% of it is in the PC's memory: it
+    runs slower". After the cards, "Could be loaded": one hollow with the models the runtime
+    has and does not hold, under a line saying that what each needs is an estimate (its file
+    and a fifth more), each with its size and where it would fit ("needs about 10.1 GB: fits
+    on card 1, 10.2 GB free"). Each thing done in a sandbox lies in a hollow of its own, like
+    a block of code: when, where, how it ended, the command typed, why it was refused; in the
+    log a click on it opens that sandbox, and its floor lightens under the pointer. What a
+    console or a log printed lies in a code box: the well, a step deeper than a hollow and less
+    round (6), in JetBrains Mono.
 13. **The panel at the top is the PC's own instruments**, in the manner of GlassWire: a navy
     card like a view, in two groups, each under its heading, and under both the span its
     waves reach back over. "How busy", with its legend at the right of the heading (each
