@@ -401,6 +401,10 @@ pub struct Meter {
 }
 
 impl Meter {
+    /// How full a graphics card's memory may get before the window warns, in percent: at 95%
+    /// an 11 GB card has only ~550 MB left before a model spills into the PC's memory or fails.
+    pub const FULL_PERCENT: u64 = 95;
+
     pub fn new(gauge: Gauge, name: impl Into<String>, used_mib: u64, total_mib: u64) -> Self {
         Self {
             gauge,
@@ -425,6 +429,27 @@ impl Meter {
             Gauge::Ram => self.name.clone(),
             Gauge::Card(_) => format!("{} ({})", self.name, self.which()),
         }
+    }
+
+    /// How full a graphics card's memory is, in percent; `None` for the PC's memory.
+    pub fn full_percent(&self) -> Option<u64> {
+        matches!(self.gauge, Gauge::Card(_))
+            .then(|| (self.total_mib > 0).then(|| (self.used_mib * 100) / self.total_mib))
+            .flatten()
+    }
+
+    /// How full a graphics card's memory is when it is nearly full (`>= FULL_PERCENT`).
+    pub fn almost_full(&self) -> Option<u64> {
+        self.full_percent().filter(|&percent| percent >= Self::FULL_PERCENT)
+    }
+
+    /// The warning about a graphics card, in at most `letters`: too hot / slowed down first,
+    /// else nearly full memory ("96% full"). `None` for RAM or a healthy card.
+    pub fn card_warning(&self, letters: usize) -> Option<String> {
+        if let Some(warning) = self.health.and_then(|health| health.warning(letters)) {
+            return Some(warning);
+        }
+        self.almost_full().map(|percent| format!("{percent}% full"))
     }
 }
 

@@ -36,6 +36,7 @@ mod prose;
 mod samples;
 mod sight;
 mod sources;
+mod status;
 mod switches;
 mod view;
 mod worker;

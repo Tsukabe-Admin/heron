@@ -7,7 +7,7 @@
 //! Shown with `notify-send`, which waits until the notification is clicked or closed.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{BufRead, BufReader},
     sync::Mutex,
 };
@@ -17,7 +17,7 @@ use anyhow::{Context, Result, ensure};
 use crate::{
     form::Form,
     look,
-    model::{Ask, Detail, Item, Prompt},
+    model::{Ask, Detail, Gauge, HOT, Item, Meter, Prompt},
     prose,
     sources::feed,
 };
@@ -43,7 +43,13 @@ struct Was {
     at_work: bool,
 }
 
-/// What the agents were doing at the last look, which the next look is held against.
+/// A card's memory must drop below this percent before a new "almost full" warning fires.
+const FULL_CLEAR: u64 = 90;
+/// A card must cool this many degrees below `HOT` before a new "too hot" warning fires.
+const COOL_MARGIN: u32 = 3;
+
+/// What the agents, model runtimes and graphics cards were doing at the last look, which the
+/// next look is held against.
 #[derive(Default)]
 pub struct Watch {
     looked: bool,
@@ -54,12 +60,20 @@ pub struct Watch {
     /// When each question told of was asked, by the agent's id. Kept while the window is open,
     /// so that an agent that drops off the wall for a look and comes back asks nothing anew.
     told: HashMap<String, Vec<u64>>,
+    /// Running model runtimes at the last look, by id -> name.
+    models: HashMap<String, String>,
+    /// Models already warned of for spilling into the PC's memory: `(item id, model name)`.
+    spilled: HashSet<(String, String)>,
+    /// Graphics card indices currently in a "too hot / slowed down" warning episode.
+    hot_cards: HashSet<u32>,
+    /// Graphics card indices currently in an "almost full" memory warning episode.
+    full_cards: HashSet<u32>,
 }
 
 impl Watch {
-    /// What has happened since the last look at the wall, which now holds `items`, at `now` in
-    /// seconds since 1970. The first look only learns how things are.
-    pub fn news(&mut self, items: &[Item], now: u64) -> Vec<Notice> {
+    /// What has happened since the last look at the wall, which now holds `items` and `meters`,
+    /// at `now` in seconds since 1970. The first look only learns how things are.
+    pub fn news(&mut self, items: &[Item], meters: &[Meter], now: u64) -> Vec<Notice> {
         let first = !self.looked;
         if first {
             self.looked = true;
@@ -127,7 +141,92 @@ impl Watch {
             news.extend(notice);
         }
         self.was.retain(|id, _| items.iter().any(|item| item.id == *id));
+        self.watch_models(items, first, &mut news);
+        self.watch_cards(meters, first, &mut news);
         news
+    }
+
+    /// Model runtimes that stopped running, and models that spilled into the PC's memory.
+    fn watch_models(&mut self, items: &[Item], first: bool, news: &mut Vec<Notice>) {
+        let mut running_now = HashMap::new();
+        let mut spilled_now = HashSet::new();
+        for item in items {
+            let Detail::Model { loaded, .. } = &item.detail else {
+                continue;
+            };
+            if item.running {
+                running_now.insert(item.id.clone(), item.name.clone());
+                for model in loaded {
+                    if let Some(warning) = model.spill_warning() {
+                        let key = (item.id.clone(), model.name.clone());
+                        spilled_now.insert(key.clone());
+                        if !first && !self.spilled.contains(&key) {
+                            news.push(Notice {
+                                item: item.id.clone(),
+                                title: format!("{} spilled into this PC's memory", model.name),
+                                body: warning,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !first {
+            for (id, name) in &self.models {
+                if !running_now.contains_key(id) {
+                    let still_shown = items.iter().any(|item| item.id == *id);
+                    news.push(Notice {
+                        item: if still_shown { id.clone() } else { String::new() },
+                        title: format!("{name} stopped running"),
+                        body: "The model runtime is no longer running.".to_owned(),
+                    });
+                }
+            }
+        }
+        self.models = running_now;
+        self.spilled = spilled_now;
+    }
+
+    /// Graphics cards that got too hot, slowed themselves down, or nearly filled their memory.
+    fn watch_cards(&mut self, meters: &[Meter], first: bool, news: &mut Vec<Notice>) {
+        for meter in meters {
+            let Gauge::Card(index) = meter.gauge else {
+                continue;
+            };
+            let target = format!("card:{index}");
+            if let Some(percent) = meter.almost_full() {
+                if self.full_cards.insert(index) && !first {
+                    news.push(Notice {
+                        item: target.clone(),
+                        title: format!("{} memory is almost full", meter.full_name()),
+                        body: format!(
+                            "{} of {} in use ({percent}%).",
+                            look::memory(meter.used_mib),
+                            look::memory(meter.total_mib)
+                        ),
+                    });
+                }
+            } else if meter.full_percent().is_some_and(|percent| percent < FULL_CLEAR) {
+                self.full_cards.remove(&index);
+            }
+            if let Some(health) = meter.health {
+                if let Some(why) = health.warning(BODY) {
+                    if self.hot_cards.insert(index) && !first {
+                        let title = match health.celsius.is_some_and(|celsius| celsius > HOT) {
+                            true => format!("{} is too hot", meter.full_name()),
+                            false => format!("{} is slowing itself down", meter.full_name()),
+                        };
+                        news.push(Notice {
+                            item: target,
+                            title,
+                            body: why,
+                        });
+                    }
+                } else if health.celsius.is_none_or(|celsius| celsius <= HOT - COOL_MARGIN) {
+                    self.hot_cards.remove(&index);
+                }
+            }
+        }
     }
 }
 
@@ -313,20 +412,20 @@ mod tests {
             agent("busy", true, Some(4), None),
             agent("idle", false, Some(5), None),
         ];
-        assert!(watch.news(&wall, 1000).is_empty());
+        assert!(watch.news(&wall, &[], 1000).is_empty());
         // The same again: still nothing.
-        assert!(watch.news(&wall, 1002).is_empty());
+        assert!(watch.news(&wall, &[], 1002).is_empty());
     }
 
     #[test]
     fn an_agent_that_stops_working_or_asks_is_told_of_once() {
         let mut watch = Watch::default();
         let at_work = [agent("tern", true, Some(3), None), agent("loose", true, None, None)];
-        assert!(watch.news(&at_work, 1000).is_empty());
+        assert!(watch.news(&at_work, &[], 1000).is_empty());
 
         // The one in a tab waits for you; the one with no tab only went quiet.
         let quiet = [agent("tern", false, Some(3), None), agent("loose", false, None, None)];
-        let news = watch.news(&quiet, 1002);
+        let news = watch.news(&quiet, &[], 1002);
         assert_eq!(
             news,
             [Notice {
@@ -335,7 +434,7 @@ mod tests {
                 body: "It waits for what you tell it next.".to_owned(),
             }]
         );
-        assert!(watch.news(&quiet, 1004).is_empty(), "no repeat on the next look");
+        assert!(watch.news(&quiet, &[], 1004).is_empty(), "no repeat on the next look");
 
         // It asks something: told once, however many looks see the question.
         let asks = [asking(
@@ -343,21 +442,21 @@ mod tests {
             1005,
             "Delete the cache?\nIt holds 2 GB.",
         )];
-        let news = watch.news(&asks, 1006);
+        let news = watch.news(&asks, &[], 1006);
         assert_eq!(news.len(), 1);
         assert_eq!(news[0].title, "tern agent asks you something");
         assert_eq!(news[0].body, "Delete the cache?");
-        assert!(watch.news(&asks, 1008).is_empty());
+        assert!(watch.news(&asks, &[], 1008).is_empty());
         // It drops off the wall for a look and comes back with the same question.
-        assert!(watch.news(&[], 1010).is_empty());
-        assert!(watch.news(&asks, 1012).is_empty());
+        assert!(watch.news(&[], &[], 1010).is_empty());
+        assert!(watch.news(&asks, &[], 1012).is_empty());
     }
 
     #[test]
     fn an_agent_heron_started_says_it_has_finished_or_ended_by_itself() {
         let mut watch = Watch::default();
         let started = agent("worker:ab12", true, None, Some(worker(None, None)));
-        assert!(watch.news(std::slice::from_ref(&started), 1000).is_empty());
+        assert!(watch.news(std::slice::from_ref(&started), &[], 1000).is_empty());
 
         let finished = agent(
             "worker:ab12",
@@ -365,13 +464,13 @@ mod tests {
             None,
             Some(worker(Some("\n**Done:** the notes are tidy.\nTwo were merged."), None)),
         );
-        let news = watch.news(&[finished], 1002);
+        let news = watch.news(&[finished], &[], 1002);
         assert_eq!(news.len(), 1);
         assert_eq!(news[0].title, "worker:ab12 agent has finished");
         assert_eq!(news[0].body, "Done: the notes are tidy.");
 
         // Told to go on; then OMP fails.
-        assert!(watch.news(std::slice::from_ref(&started), 1004).is_empty());
+        assert!(watch.news(std::slice::from_ref(&started), &[], 1004).is_empty());
         let mut failed = agent(
             "worker:ab12",
             false,
@@ -379,10 +478,69 @@ mod tests {
             Some(worker(None, Some("OMP ended by itself (exit status: 1)"))),
         );
         failed.running = false;
-        let news = watch.news(&[failed], 1006);
+        let news = watch.news(&[failed], &[], 1006);
         assert_eq!(news.len(), 1);
         assert_eq!(news[0].title, "worker:ab12 agent ended by itself");
         assert_eq!(news[0].body, "OMP ended by itself (exit status: 1)");
+    }
+
+    #[test]
+    fn card_memory_heat_model_spills_and_stopped_runtimes_warn_once_per_episode() {
+        use crate::model::{Health, Loaded};
+        let card = |used: u64, celsius: u32| {
+            let mut meter = Meter::new(Gauge::Card(0), "RTX 2080 Ti", used, 11_264);
+            meter.health = Some(Health {
+                celsius: Some(celsius),
+                ..Health::default()
+            });
+            meter
+        };
+        let runtime = |spilled: Option<u32>| Item {
+            id: "model:ollama".to_owned(),
+            source: Source::Process,
+            kind: Kind::Model,
+            isolation: Isolation::Process,
+            name: "Ollama".to_owned(),
+            running: true,
+            started_by: "systemd".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: "running".to_owned(),
+            active: false,
+            since: None,
+            detail: Detail::Model {
+                runtime: "ollama".to_owned(),
+                pid: 99,
+                loaded: vec![Loaded {
+                    name: "qwen3:14b".to_owned(),
+                    in_ram_percent: spilled,
+                    ..Loaded::default()
+                }],
+            },
+            ending: None,
+        };
+        let mut watch = Watch::default();
+        // First look: healthy baseline.
+        assert!(watch.news(&[runtime(None)], &[card(4000, 60)], 1000).is_empty());
+        // Card fills up to 96%, heats to 87 °C, and a model spills: three warnings once.
+        let news = watch.news(&[runtime(Some(40))], &[card(10_850, 87)], 1002);
+        assert_eq!(news.len(), 3, "{news:?}");
+        assert!(
+            news.iter()
+                .any(|n| n.item == "card:0" && n.title.contains("almost full"))
+        );
+        assert!(news.iter().any(|n| n.item == "card:0" && n.title.contains("too hot")));
+        assert!(
+            news.iter()
+                .any(|n| n.item == "model:ollama" && n.title.contains("spilled"))
+        );
+        // Next look at the same values (and dipping slightly within hysteresis): no repeats.
+        assert!(watch.news(&[runtime(Some(40))], &[card(10_500, 84)], 1004).is_empty());
+        // Drops past hysteresis, then returns: warns again. And Ollama stops running.
+        assert!(watch.news(&[runtime(None)], &[card(8000, 70)], 1006).is_empty());
+        let news = watch.news(&[], &[card(10_850, 88)], 1008);
+        assert_eq!(news.len(), 3, "{news:?}");
+        assert!(news.iter().any(|n| n.title == "Ollama stopped running"));
     }
 
     #[test]

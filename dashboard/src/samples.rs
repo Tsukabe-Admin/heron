@@ -436,7 +436,17 @@ impl Recorder {
 /// `heron --sample`, which the timer runs each minute: a sample of the minute that has just
 /// ended, unless the window records.
 pub fn take() -> Result<()> {
-    take_into(&Store::real()?, SystemTime::now(), read_once).map(|_| ())
+    let mut cards_read = Vec::new();
+    let wrote = take_into(&Store::real()?, SystemTime::now(), || {
+        let cards = gpu::cards_now().unwrap_or_default();
+        let reading = reading_from_cards(&cards);
+        cards_read = cards;
+        reading
+    })?;
+    if wrote {
+        crate::status::write_from_sample(&cards_read);
+    }
+    Ok(())
 }
 
 /// Records into `store` the minute before the one `now` is in, from what `read` reads, and
@@ -457,14 +467,13 @@ fn take_into(store: &Store, now: SystemTime, read: impl FnOnce() -> Reading) -> 
 }
 
 /// One look at the processor's clock, the memory and the cards, keeping each card's own number.
-fn read_once() -> Reading {
-    let cards = gpu::cards_now().unwrap_or_default();
+fn reading_from_cards(cards: &[gpu::Now]) -> Reading {
     Reading {
         processor: None,
         ticks: procs::processor().map(|(worked, all)| [worked, all]),
         ram: procs::memory().map(|(used, total)| Memory { used, total }),
         cards: cards
-            .into_iter()
+            .iter()
             .map(|told| Card {
                 card: told.index,
                 busy: told.busy_percent.min(100),

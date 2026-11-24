@@ -17,6 +17,7 @@ use std::{
     fs,
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
+    path::PathBuf,
     process::Command,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -56,6 +57,7 @@ use crate::{
     samples::{self, Series, Span, Spread},
     sight,
     sources::{ollama, omp, workers},
+    status,
     switches::{Switch, Switches},
     view::{self, Seen, Want},
     worker::Order,
@@ -234,6 +236,11 @@ pub enum Message {
     /// "Open" was clicked on a notification about the item: its view opens, and the window is
     /// asked to come forward.
     Raise(String),
+    /// Opens the next agent that needs you (questions first, then waiting or unseen). `bare` is
+    /// a plain `n` press, ignored while a view or modal is open so typing is never hijacked.
+    NextNeedsYou {
+        bare: bool,
+    },
     /// Has Ollama let go of one of its models now, from the view of the item.
     Unload {
         item: String,
@@ -366,6 +373,13 @@ pub struct App {
     /// How a notification is shown and its "Open" waited for: `notify::show`. Tests put their own
     /// here, so that nothing is shown.
     notifier: fn(&Notice) -> anyhow::Result<bool>,
+    /// Agents that asked, finished or ended while you were not looking at them; cleared when
+    /// their view is opened (or the window regains focus while it is open).
+    unseen: HashSet<String>,
+    /// Where the window writes `now.json` for Skua (`None` in tests).
+    status_file: Option<PathBuf>,
+    /// Last summary written to `status_file`, to skip writing when nothing changed.
+    last_status: Option<status::Now>,
     /// The lock that keeps the PC from going to sleep while something is in use.
     awake: Awake,
     /// How many steps the blink of what is in use has taken.
@@ -483,6 +497,9 @@ impl App {
             focused: false,
             watch: Watch::default(),
             notifier: |_| Ok(false),
+            unseen: HashSet::new(),
+            status_file: None,
+            last_status: None,
             awake: Awake::default(),
             blink: 0,
             folds: Folds::default(),
@@ -523,6 +540,7 @@ impl App {
         self.switches = switches;
         self.notifier = notify::show;
         self.awake = Awake::real();
+        self.status_file = status::path();
         self
     }
 
@@ -545,10 +563,21 @@ impl App {
             }
             Message::Focus(focused) => {
                 self.focused = focused;
+                if focused && let Some(Open::Thing(id)) = &self.open {
+                    self.unseen.remove(id);
+                }
                 Task::none()
             }
             Message::Raise(item) => {
-                let open = self.update(Message::Open(Open::Thing(item)));
+                let open = if let Some(index) = item.strip_prefix("card:").and_then(|n| n.parse::<u32>().ok()) {
+                    self.inspecting = Some(Gauge::Card(index));
+                    Task::none()
+                } else if item.is_empty() {
+                    Task::none()
+                } else {
+                    self.unseen.remove(&item);
+                    self.update(Message::Open(Open::Thing(item)))
+                };
                 // On Wayland a window may take the focus only with a token from a click on it,
                 // which the notification does not pass on: there `gain_focus` does nothing, and
                 // niri marks the window as asking for attention instead (seen 2026-11-23).
@@ -559,6 +588,21 @@ impl App {
                     ])
                 });
                 Task::batch([open, forward])
+            }
+            Message::NextNeedsYou { bare } => {
+                if bare && (self.open.is_some() || self.inspecting.is_some()) {
+                    return Task::none();
+                }
+                let ids: Vec<String> = self.needs_you().into_iter().map(|item| item.id.clone()).collect();
+                let current = self.open_thing().map(|item| item.id.as_str());
+                let next = match current.and_then(|id| ids.iter().position(|candidate| candidate == id)) {
+                    Some(at) => ids.get((at + 1) % ids.len()),
+                    None => ids.first(),
+                };
+                match next {
+                    Some(id) => self.update(Message::Open(Open::Thing(id.clone()))),
+                    None => Task::none(),
+                }
             }
             // No question first: unloading loses nothing, and the next request loads the model again.
             Message::Unload { item, model } => {
@@ -588,6 +632,7 @@ impl App {
                 if self.starting.as_deref().is_some_and(|id| self.find(id).is_some()) {
                     self.starting = None;
                 }
+                self.publish_status();
                 let history = self.history_sees();
                 Task::batch([self.tell(), history])
             }
@@ -796,6 +841,9 @@ impl App {
             }
             Message::Open(open) if self.open.as_ref() != Some(&open) => {
                 self.leave_view();
+                if let Open::Thing(id) = &open {
+                    self.unseen.remove(id);
+                }
                 self.open = Some(open);
                 match self.open {
                     Some(Open::NewTask) => {
@@ -805,6 +853,10 @@ impl App {
                     Some(Open::History) => self.enter_history(),
                     _ => Task::none(),
                 }
+            }
+            Message::Open(Open::Thing(id)) => {
+                self.unseen.remove(&id);
+                Task::none()
             }
             Message::Open(_) => Task::none(),
             Message::Close => {
@@ -1322,10 +1374,13 @@ impl App {
         if self.blinking() {
             all.push(Subscription::run_with(BLINK_MILLIS, every).map(|()| Message::Blink));
         }
-        // What holds a memory is read only while its card is open; Escape closes the card.
+        // What holds a memory is read only while its card is open. Keys listen whenever Escape
+        // can close that card or `n` / `Alt+N` can jump to an agent that needs you.
         if let Some(gauge) = self.inspecting {
             all.push(Subscription::run_with(Want::Holders(gauge), view::watch).map(Message::View));
-            all.push(keyboard::listen().filter_map(escape));
+        }
+        if self.inspecting.is_some() || !self.needs_you().is_empty() {
+            all.push(keyboard::listen().filter_map(keys));
         }
         // History's index is written, and its open session followed, only while it is open.
         all.extend(self.history_subscriptions());
@@ -1389,11 +1444,27 @@ impl App {
     }
 
     /// Tells the desktop what is new on the wall since the last look, unless the window is in
-    /// front of you, where you see it anyway, or notifications are switched off. A click on a
-    /// notification's "Open" opens the view of its agent.
+    /// front of you, where you see it anyway, or notifications are switched off. Agent events
+    /// that happen while you are not looking at that agent also mark its card as unseen ("new").
     fn tell(&mut self) -> Task<Message> {
-        let items = self.sight.as_ref().map_or(&[][..], |sight| &sight.items);
-        let news = self.watch.news(items, heron_core::incus::now());
+        let (items, meters) = self
+            .sight
+            .as_ref()
+            .map_or((&[][..], &[][..]), |sight| (&sight.items, &sight.meters));
+        let news = self.watch.news(items, meters, heron_core::incus::now());
+        let open_id = match &self.open {
+            Some(Open::Thing(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        for notice in &news {
+            let is_agent = items
+                .iter()
+                .any(|item| item.id == notice.item && item.kind == Kind::Agent);
+            if is_agent && (!self.focused || open_id != Some(notice.item.as_str())) {
+                self.unseen.insert(notice.item.clone());
+            }
+        }
+        self.unseen.retain(|id| items.iter().any(|item| item.id == *id));
         if self.focused || !self.switches.is_on(Switch::Notify) {
             return Task::none();
         }
@@ -1408,6 +1479,57 @@ impl App {
             }))
             .and_then(|item| Task::done(Message::Raise(item)))
         }))
+    }
+
+    /// Agents that need your attention, in order: open questions first (oldest first), then
+    /// unseen or waiting agents (unseen first, then oldest first).
+    fn needs_you(&self) -> Vec<&Item> {
+        let mut waiting: Vec<(u8, u64, &Item)> = self
+            .things()
+            .iter()
+            .filter_map(|item| {
+                let Detail::Agent { asks, worker, pane, .. } = &item.detail else {
+                    return None;
+                };
+                let unseen = self.unseen.contains(&item.id);
+                if !asks.is_empty() {
+                    let oldest = asks.iter().map(|ask| ask.at).min().unwrap_or(u64::MAX);
+                    Some((0, oldest, item))
+                } else if unseen {
+                    Some((1, item.since.unwrap_or(u64::MAX), item))
+                } else if item.running && !item.active && (worker.is_some() || pane.is_some()) {
+                    Some((2, item.since.unwrap_or(u64::MAX), item))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        waiting.sort_by(|(a_rank, a_at, a), (b_rank, b_at, b)| {
+            (a_rank, a_at, a.id.as_str()).cmp(&(b_rank, b_at, b.id.as_str()))
+        });
+        waiting.into_iter().map(|(_, _, item)| item).collect()
+    }
+
+    /// Writes `~/.local/state/heron/now.json` for Skua whenever what it shows has changed or ten
+    /// seconds have passed.
+    fn publish_status(&mut self) {
+        let (Some(file), Some(sight)) = (&self.status_file, &self.sight) else {
+            return;
+        };
+        let at = heron_core::incus::now();
+        let now = status::Now::from_sight(sight, self.blinking(), at);
+        let unchanged = self
+            .last_status
+            .as_ref()
+            .is_some_and(|before| before.same_body(&now) && at.saturating_sub(before.at) < 10);
+        if unchanged {
+            return;
+        }
+        let file = file.clone();
+        self.last_status = Some(now.clone());
+        thread::spawn(move || {
+            let _ = status::write(&file, &now);
+        });
     }
 
     /// "Heron", with the live sign after it while something is in use: the user picked this
@@ -1557,11 +1679,15 @@ impl App {
     fn head(&self, width: f32, short: bool) -> Element<'_, Message> {
         let buttons = look::takes(NEW_TASK.len() + HISTORY.len(), look::SMALL) + 4.0 * BUTTON_PAD;
         let room = width - 2.0 * MARGIN - ICON - buttons - 3.0 * BETWEEN;
+        let mut subtitle = self.summary();
+        if self.open.is_none() && !self.needs_you().is_empty() {
+            subtitle.push_str(" · press n for next");
+        }
         let top = row![
             image(self.icon.clone()).width(ICON).height(ICON),
             column![
                 self.named(),
-                container(fact(cut(&self.summary(), look::fits(room, look::SMALL)), Tone::Soft)).clip(true),
+                container(fact(cut(&subtitle, look::fits(room, look::SMALL)), Tone::Soft)).clip(true),
             ]
             .width(Fill),
             press(NEW_TASK, Press::Main, Message::Open(Open::NewTask)),
@@ -1669,11 +1795,35 @@ impl App {
             .spacing(gap)
             .width(Length::FillPortion(38));
         let spans = Span::ALL.map(|span| history_view::choice(span.words(), span == self.span, Message::Span(span)));
-        let face = column![
-            row![waves, memory].spacing(look::S32),
-            Row::with_children(spans).spacing(look::S8)
-        ]
-        .spacing(if short { look::S12 } else { look::S16 });
+        let mut bottom = Row::with_children(spans).spacing(look::S8).align_y(Center);
+        // On longer spans the dials are hidden, so card warnings still show right beside them.
+        if self.span != Span::Live {
+            let alerts: Vec<Element<'_, Message>> = sight
+                .meters
+                .iter()
+                .filter_map(|meter| {
+                    let Gauge::Card(index) = meter.gauge else {
+                        return None;
+                    };
+                    let warning = meter.card_warning(24)?;
+                    let plate = warned(format!("Card {index}: {warning}"));
+                    Some(
+                        button(plate)
+                            .padding(0)
+                            .style(look::gauge)
+                            .on_press(Message::Inspect(meter.gauge))
+                            .into(),
+                    )
+                })
+                .collect();
+            if !alerts.is_empty() {
+                bottom = bottom
+                    .push(space().width(Fill))
+                    .push(Row::with_children(alerts).spacing(look::S8).align_y(Center));
+            }
+        }
+        let face =
+            column![row![waves, memory].spacing(look::S32), bottom].spacing(if short { look::S12 } else { look::S16 });
         let face = container(face)
             .padding([look::S16, look::S20])
             .width(Fill)
@@ -1890,12 +2040,27 @@ impl App {
                 false => fact(cut(&note, look::fits(room, look::SMALL)), ink),
             });
         }
+        let unseen = self.unseen.contains(&item.id);
         if item.running {
             facts = facts.push(fact(cut(&who(item), look::fits(room, look::SMALL)), ink));
-            let uses = numbers(item, true);
+            let mut uses = numbers(item, true);
+            if unseen {
+                uses.push("new".to_owned());
+            }
             if !uses.is_empty() {
                 facts = facts.push(plates(uses, square));
             }
+            if let Detail::Model { loaded, .. } = &item.detail
+                && let Some(percent) = loaded.iter().filter_map(|model| model.spilled()).max()
+            {
+                let words = match percent {
+                    100.. => "all in RAM: slower".to_owned(),
+                    percent => format!("{percent}% in RAM: slower"),
+                };
+                facts = facts.push(warned(words));
+            }
+        } else if unseen {
+            facts = facts.push(plates(vec!["new".to_owned()], square));
         }
         let lit = if self.in_use(item) { self.lit() } else { 1.0 };
         let folded = self.folds.is_folded(item);
@@ -3656,18 +3821,18 @@ fn dial(meter: &Meter, colour: Color, short: bool, room: f32) -> Element<'_, Mes
     if !short {
         under = under.push(fact(format!("of {}", look::memory(meter.total_mib)), ON_VIEW_SOFT));
     }
-    if let Some(health) = meter.health {
-        let plate_room = room - 2.0 * look::PLATE_PAD[1];
-        match health.warning(look::fits(plate_room, look::SMALL)) {
-            Some(warning) => under = under.push(warned(warning)),
-            None if !short => {
+    let plate_room = room - 2.0 * look::PLATE_PAD[1];
+    match meter.card_warning(look::fits(plate_room, look::SMALL)) {
+        Some(warning) => under = under.push(warned(warning)),
+        None if !short => {
+            if let Some(health) = meter.health {
                 let words = health.words(look::fits(room, look::SMALL));
                 if !words.is_empty() {
                     under = under.push(fact(words, ON_VIEW_SOFT));
                 }
             }
-            None => {}
         }
+        None => {}
     }
     let face = column![stack![ring, middle], under]
         .spacing(look::S4)
@@ -3707,13 +3872,27 @@ fn faring<'a>(mut lines: Column<'a, Message>, health: &Health) -> Column<'a, Mes
     }
 }
 
-/// Escape, pressed while a card stands open over the window, closes it.
-fn escape(event: keyboard::Event) -> Option<Message> {
+/// Keyboard shortcuts: Escape closes an open memory card; `n` (on the wall) or `Alt+N` (anywhere)
+/// jumps to the next agent that needs you.
+fn keys(event: keyboard::Event) -> Option<Message> {
     match event {
         keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Escape),
             ..
         } => Some(Message::Uninspect),
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(letter),
+            modifiers,
+            ..
+        } if letter.eq_ignore_ascii_case("n") => {
+            if modifiers.alt() && !modifiers.control() {
+                Some(Message::NextNeedsYou { bare: false })
+            } else if modifiers.is_empty() {
+                Some(Message::NextNeedsYou { bare: true })
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -6056,5 +6235,82 @@ mod resting_tests {
         assert_eq!(size(607), "607 B");
         assert_eq!(size(4300), "4.2 KB");
         assert_eq!(size(3 << 30), "3.0 GB");
+    }
+
+    /// An agent that finishes or asks while you are not looking gets a "new" plate until you open
+    /// its view; `n` on the wall (or `Alt+N` anywhere) opens the next agent needing you, questions
+    /// first; and a hot or nearly full card still warns when a longer span hides the dials.
+    #[test]
+    fn unseen_mark_next_key_and_warnings_at_every_span() {
+        let mut app = App::new(None, Mode::LightGrey);
+        let busy = |id: &str, name: &str| Item {
+            id: id.to_owned(),
+            source: Source::Process,
+            kind: Kind::Agent,
+            isolation: Isolation::Process,
+            name: name.to_owned(),
+            running: true,
+            started_by: "Tern, tab 1".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: "working".to_owned(),
+            active: true,
+            since: Some(100),
+            detail: Detail::Agent {
+                harness: "omp".to_owned(),
+                pid: 1,
+                folder: None,
+                pane: Some(1),
+                session_file: None,
+                last_deed: None,
+                helpers: Vec::new(),
+                asks: Vec::new(),
+                worker: None,
+            },
+            ending: None,
+        };
+        // First look: two busy agents, cool card.
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![busy("a1", "Alpha"), busy("a2", "Beta")],
+            meters: vec![Meter::new(Gauge::Card(0), "RTX 2080 Ti", 2000, 11_264)],
+            ..Sight::default()
+        })));
+        assert!(app.unseen.is_empty());
+        // Alpha stops working (waits), Beta asks a question, card 0 fills to 96%.
+        let mut alpha = busy("a1", "Alpha");
+        alpha.active = false;
+        let mut beta = busy("a2", "Beta");
+        beta.active = false;
+        if let Detail::Agent { asks, .. } = &mut beta.detail {
+            asks.push(Ask {
+                id: None,
+                at: heron_core::incus::now() + 10,
+                prompt: Prompt::Confirm {
+                    title: "Ship it?".to_owned(),
+                    message: String::new(),
+                },
+            });
+        }
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![alpha, beta],
+            meters: vec![Meter::new(Gauge::Card(0), "RTX 2080 Ti", 10_850, 11_264)],
+            ..Sight::default()
+        })));
+        assert!(app.unseen.contains("a1") && app.unseen.contains("a2"));
+        assert!(shows(&app, "new"));
+        assert!(shows(&app, "96% full"));
+        // On a 24 h span where dials are hidden, the card warning still shows.
+        let _ = app.update(Message::Span(Span::Day));
+        assert!(shows(&app, "Card 0: 96% full"));
+        // `n` on the wall opens Beta first (questions before waiting) and clears Beta's unseen mark.
+        let _ = app.update(Message::NextNeedsYou { bare: true });
+        assert_eq!(app.open, Some(Open::Thing("a2".to_owned())));
+        assert!(!app.unseen.contains("a2") && app.unseen.contains("a1"));
+        // While a view is open, bare `n` is ignored (so typing works), while `Alt+N` moves on to Alpha.
+        let _ = app.update(Message::NextNeedsYou { bare: true });
+        assert_eq!(app.open, Some(Open::Thing("a2".to_owned())));
+        let _ = app.update(Message::NextNeedsYou { bare: false });
+        assert_eq!(app.open, Some(Open::Thing("a1".to_owned())));
+        assert!(app.unseen.is_empty());
     }
 }

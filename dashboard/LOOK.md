@@ -117,9 +117,10 @@ in both.
     where the waves leave room for it, and "Card 0" where they do not. A wave and a dial in
     the same colour are of the same thing: pink the processor and the PC's memory, mint card
     0, yellow card 1. Under a card's dial a line says how warm it is and what it draws, "45 °C,
-    76 W"; past 85 °C, or when the card slows itself down to protect itself, that line is a
-    yellow plate instead ("87 °C"). At the right of "Memory in use", "Keeping the PC awake"
-    while Heron holds the PC from sleeping (rule 10's "in use").
+    76 W"; past 85 °C, when the card slows itself down to protect itself, or at 95 % of its
+    memory, that line is a yellow plate instead ("87 °C", "96% full"). At the right of
+    "Memory in use", "Keeping the PC awake" while Heron holds the PC from sleeping (rule 10's
+    "in use").
 
     **The span** is four choices built like History's (rule 21), "5 min", "1 h", "24 h" and
     "7 days"; the one picked lies pressed in. The window opens on "5 min", the live view: a
@@ -128,8 +129,9 @@ in both.
     least every four pixels, each the mean of its stretch of minutes and not evened out
     further, and a gap wherever nothing was written down (the PC was off or asleep), never a
     line across it. Over them "Memory in use" is waves too, in place of the dials: how full
-    each memory was, in the dials' colours, which the legend beside it names; the dials, a
-    card's warmth and its plate come back with "5 min". The times under the waves say the
+    each memory was, in the dials' colours, which the legend beside it names; any card
+    warning plate still shows beside the span choices (and opens what holds its memory on
+    click), while the dials and warmth come back with "5 min". The times under the waves say the
     span in words, "24 h ago", "18 h", "12 h", "6 h", "now"; where they do not all fit, the
     first and "now". While what was written down is read, and where nothing was, the waves'
     place says so in the softer ink. In a window under 700 pixels tall the panel is lower:
