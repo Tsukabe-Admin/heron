@@ -1062,7 +1062,7 @@ impl App {
             let mut held = reader.lock().map_err(|_| "The index could not be read.".to_owned())?;
             let index = match &mut *held {
                 Some(index) => index,
-                empty => empty.insert(Index::open(&path).map_err(|error| format!("{error:#}"))?),
+                empty => empty.insert(Index::open_read_only(&path).map_err(|error| format!("{error:#}"))?),
             };
             work(index).map_err(|error| format!("{error:#}"))
         })

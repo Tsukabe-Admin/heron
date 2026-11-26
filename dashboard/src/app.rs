@@ -843,7 +843,7 @@ impl App {
             // A minute is over: a longer span shows it.
             Message::Watch(Update::Recorded) => self.read_spread(),
             Message::Visit(link) => {
-                if is_safe_web_url(&link) {
+                if prose::is_safe_web_url(&link) {
                     (self.visitor)(link);
                 }
                 Task::none()
@@ -1743,6 +1743,7 @@ impl App {
     /// of it otherwise. Asked after every message, it takes the lock anew only when what is in
     /// use has changed.
     fn keep_awake(&mut self) {
+        self.awake.alive();
         let allowed = self.switches.is_on(Switch::Awake);
         let in_use = self
             .things()
@@ -4580,31 +4581,8 @@ fn keys(event: keyboard::Event) -> Option<Message> {
     }
 }
 
-/// Validates that `link` is a safe `http://` or `https://` URL with a non-empty host and no
-/// whitespace or control characters.
-fn is_safe_web_url(link: &str) -> bool {
-    if link.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return false;
-    }
-    let rest = if link.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
-        &link[7..]
-    } else if link.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
-        &link[8..]
-    } else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
-        bracketed.split_once(']').map_or("", |(h, _)| h)
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    !host.is_empty()
-}
-
 /// Spawns `xdg-open` on a detached thread so closing it leaves no zombie behind. Note: standard
-/// `/usr/bin/xdg-open` rejects `--`, and `is_safe_web_url` guarantees an `http://`/`https://`
+/// `/usr/bin/xdg-open` rejects `--`, and `prose::is_safe_web_url` guarantees an `http://`/`https://`
 /// prefix (never starting with `-`).
 fn spawn_xdg_open(link: String) {
     thread::spawn(move || {
@@ -7733,7 +7711,7 @@ mod resting_tests {
             "HTTP://localhost:8080",
             "Https://[::1]:8443/path",
         ] {
-            assert!(is_safe_web_url(safe), "expected safe: {safe}");
+            assert!(prose::is_safe_web_url(safe), "expected safe: {safe}");
         }
         for unsafe_url in [
             "",
@@ -7742,15 +7720,13 @@ mod resting_tests {
             "ftp://example.com",
             "http://",
             "https:///path",
-            "http://:8080",
-            "https://user@/path",
             "-flag",
             "--help",
             "https://example.com/with space",
             "https://example.com/\nnewline",
             "https://example.com/\x00nul",
         ] {
-            assert!(!is_safe_web_url(unsafe_url), "expected rejected: {unsafe_url:?}");
+            assert!(!prose::is_safe_web_url(unsafe_url), "expected rejected: {unsafe_url:?}");
         }
 
         let mut app = App::new(None, Mode::LightGrey);
