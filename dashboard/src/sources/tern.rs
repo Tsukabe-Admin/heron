@@ -6,14 +6,14 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::sources::omp;
+use crate::sources::{feed, omp};
 
 /// The kinds of `tern events` after which the panes are read again. Every `tern` command,
 /// this program's own included, also makes a `client_connected` and a `client_left` event:
@@ -36,9 +36,7 @@ pub struct Pane {
 }
 
 pub fn panes() -> Result<Vec<Pane>> {
-    let out = Command::new("tern")
-        .args(["inspect", "--json"])
-        .output()
+    let out = feed::output_within("tern", &["inspect", "--json"], Duration::from_secs(5))
         .context("could not run `tern`; is Tern installed?")?;
     ensure!(
         out.status.success(),

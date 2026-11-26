@@ -3,11 +3,11 @@
 //! asking again and again would.
 
 use std::{
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     os::unix::process::CommandExt,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How long to wait before starting a feed again that has ended: its program was stopped,
@@ -65,4 +65,88 @@ pub fn start(program: &str, args: &[&str]) -> io::Result<Child> {
         });
     }
     command.spawn()
+}
+
+/// Runs `program` with `args`, returning its output if it exits within `timeout`.
+/// Drains stdout and stderr on background threads so pipes never stall, and kills the child's
+/// process group if the deadline passes.
+pub fn output_within(program: &str, args: &[&str], timeout: Duration) -> io::Result<Output> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: runs in the child before `exec` and only invokes async-signal-safe `setpgid`.
+    unsafe {
+        command.pre_exec(|| {
+            let _ = libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    let out_thread = read_pipe(child.stdout.take());
+    let err_thread = read_pipe(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            // Kill the whole process group so forked grandchildren cannot linger or hold pipes open.
+            if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+                // SAFETY: `pgid` is the child's process group created via `setpgid(0, 0)`.
+                unsafe {
+                    libc::killpg(pgid, libc::SIGKILL);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{program} did not finish within {timeout:?}"),
+            ));
+        };
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    };
+    let stdout = out_thread
+        .join()
+        .map_err(|_| io::Error::other("stdout reader panicked"))??;
+    let stderr = err_thread
+        .join()
+        .map_err(|_| io::Error::other("stderr reader panicked"))??;
+    Ok(Output { status, stdout, stderr })
+}
+
+fn read_pipe(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        let Some(mut pipe) = pipe else {
+            return Ok(Vec::new());
+        };
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_within_returns_output_for_fast_commands_and_times_out_for_slow_ones() {
+        let ok = output_within("sh", &["-c", "printf 'out'; printf 'err' >&2"], Duration::from_secs(2)).unwrap();
+        assert!(ok.status.success());
+        assert_eq!(ok.stdout, b"out");
+        assert_eq!(ok.stderr, b"err");
+
+        let started = Instant::now();
+        let err = output_within("sh", &["-c", "sleep 5"], Duration::from_millis(100)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
 }

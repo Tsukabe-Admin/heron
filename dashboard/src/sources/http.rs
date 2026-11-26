@@ -5,12 +5,12 @@
 //! connection, and comes in one piece, so there is nothing to piece together.
 
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 /// How long a program may take to take the call, and to send each part of its answer.
@@ -21,16 +21,33 @@ const MAX_BODY: u64 = 4 * 1024 * 1024;
 /// Sends `request` to the program `who` at `address`, and gives back the body of its answer,
 /// which must say it went well.
 pub fn ask(who: &str, address: SocketAddr, request: &str, patience: Duration) -> Result<String> {
-    let mut stream = TcpStream::connect_timeout(&address, PATIENCE)
+    let deadline = Instant::now() + patience;
+    let mut stream = TcpStream::connect_timeout(&address, patience.min(PATIENCE))
         .with_context(|| format!("{who} does not answer on port {}", address.port()))?;
-    stream.set_read_timeout(Some(patience))?;
-    stream.set_write_timeout(Some(PATIENCE))?;
+    stream.set_write_timeout(Some(patience.min(PATIENCE)))?;
     stream.write_all(request.as_bytes())?;
     let mut answer = Vec::new();
-    stream
-        .take(MAX_BODY + 1)
-        .read_to_end(&mut answer)
-        .with_context(|| format!("{who} stopped answering"))?;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            bail!("{who} stopped answering");
+        };
+        if remaining.is_zero() {
+            bail!("{who} stopped answering");
+        }
+        stream.set_read_timeout(Some(remaining.min(patience)))?;
+        let left = (MAX_BODY + 1).saturating_sub(answer.len() as u64) as usize;
+        if left == 0 {
+            break;
+        }
+        let to_read = left.min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => answer.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).with_context(|| format!("{who} stopped answering")),
+        }
+    }
     ensure!(answer.len() as u64 <= MAX_BODY, "{who}'s answer is too large");
     let answer = String::from_utf8_lossy(&answer);
     let (head, body) = answer
@@ -127,6 +144,40 @@ mod tests {
         });
         let error = get("test", address, "/big").unwrap_err();
         assert!(format!("{error:#}").contains("too large"), "{error:#}");
+        let _ = server.join();
+    }
+
+    #[test]
+    fn a_slow_trickling_answer_times_out_within_patience() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0; 256];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+                for _ in 0..30 {
+                    std::thread::sleep(Duration::from_millis(25));
+                    if stream.write_all(b"a").is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let started = Instant::now();
+        let error = ask(
+            "test",
+            address,
+            "GET /slow HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(format!("{error:#}").contains("stopped answering"), "{error:#}");
         let _ = server.join();
     }
 }

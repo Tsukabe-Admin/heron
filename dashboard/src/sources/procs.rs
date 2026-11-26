@@ -64,8 +64,12 @@ impl Procs {
     /// The process and everything it started that is still running.
     pub fn tree(&self, pid: u32) -> Vec<&Proc> {
         let mut found = Vec::new();
+        let mut seen = HashSet::new();
         let mut todo = vec![pid];
         while let Some(pid) = todo.pop() {
+            if !seen.insert(pid) {
+                continue;
+            }
             if let Some(proc) = self.by_pid.get(&pid) {
                 found.push(proc);
                 todo.extend(self.children.get(&pid).into_iter().flatten());
@@ -76,9 +80,15 @@ impl Procs {
 
     /// The programs above `pid`, nearest first.
     pub fn ancestors(&self, pid: u32) -> impl Iterator<Item = &Proc> {
+        let mut seen = HashSet::from([pid]);
         let mut next = self.by_pid.get(&pid).map(|proc| proc.parent);
         std::iter::from_fn(move || {
-            let proc = self.by_pid.get(&next?)?;
+            let pid = next?;
+            if !seen.insert(pid) {
+                next = None;
+                return None;
+            }
+            let proc = self.by_pid.get(&pid)?;
             next = Some(proc.parent);
             Some(proc)
         })
@@ -442,6 +452,15 @@ Cached:         11798736 kB
             look.ancestors(40).map(|proc| proc.pid).collect::<Vec<_>>(),
             [30, 20, 10]
         );
+
+        let cyclic = Procs::told(vec![
+            (10, 20, "a", false, About::default()),
+            (20, 10, "b", false, About::default()),
+        ]);
+        let mut cycle_tree: Vec<u32> = cyclic.tree(10).iter().map(|proc| proc.pid).collect();
+        cycle_tree.sort_unstable();
+        assert_eq!(cycle_tree, [10, 20]);
+        assert_eq!(cyclic.ancestors(10).map(|proc| proc.pid).collect::<Vec<_>>(), [20]);
     }
 
     #[test]

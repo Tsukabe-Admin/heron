@@ -143,25 +143,81 @@ pub fn flag<'a>(command: &'a [String], names: &[&str]) -> Option<&'a str> {
 }
 
 /// The address at which this PC reaches a program that listens on `host`: one that listens on
-/// every address (`0.0.0.0`, `::`) or on a name is reached at this PC's own.
+/// every address (`0.0.0.0`, `::`) or on a local name is reached at this PC's own. Remote IPs
+/// and external hostnames fall back to loopback rather than probing another machine.
 pub fn local(host: &str, port: u16) -> SocketAddr {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let ip = match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        Ok(IpAddr::V6(ip)) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        Ok(ip) => ip,
-        Err(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-    };
-    SocketAddr::new(ip, port)
+    SocketAddr::new(
+        local_ip(host, is_host_ip).unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        port,
+    )
 }
 
 /// An address as Go programs take it: ":8080", "127.0.0.1:8080", "[::]:8080", "localhost:8080";
 /// or as a web address names it: "http://127.0.0.1:5800/v1".
+/// Rejects remote IPs and non-local hostnames so untrusted arguments cannot probe off-host.
 pub fn listen_address(text: &str) -> Option<SocketAddr> {
+    listen_address_with(text, is_host_ip)
+}
+
+fn listen_address_with(text: &str, is_host_ip: impl Fn(IpAddr) -> bool) -> Option<SocketAddr> {
     let text = text.split_once("://").map_or(text, |(_, rest)| rest);
     let text = text.split('/').next()?;
     let (host, port) = text.rsplit_once(':')?;
-    Some(local(host, port.parse().ok()?))
+    let ip = local_ip(host, is_host_ip)?;
+    Some(SocketAddr::new(ip, port.parse().ok()?))
+}
+
+pub(crate) fn local_ip(host: &str, is_host_ip: impl Fn(IpAddr) -> bool) -> Option<IpAddr> {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+    let ip = host.parse::<IpAddr>().ok()?;
+    match ip {
+        IpAddr::V4(v4) if v4.is_unspecified() => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        IpAddr::V6(v6) if v6.is_unspecified() => Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        ip if ip.is_loopback() || is_host_ip(ip) => Some(ip),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_host_ip(target: IpAddr) -> bool {
+    let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` allocates a linked list of interface addresses freed below by `freeifaddrs`.
+    if unsafe { libc::getifaddrs(&mut addrs) } != 0 {
+        return false;
+    }
+    let mut found = false;
+    let mut cursor = addrs;
+    while !cursor.is_null() {
+        // SAFETY: `cursor` is a non-null node in the linked list returned by `getifaddrs`.
+        let ifa = unsafe { &*cursor };
+        if !ifa.ifa_addr.is_null() {
+            // SAFETY: `ifa_addr` points to a valid `sockaddr` whose `sa_family` identifies the variant.
+            let family = libc::c_int::from(unsafe { (*ifa.ifa_addr).sa_family });
+            let ip = match family {
+                libc::AF_INET => {
+                    // SAFETY: `AF_INET` indicates a `sockaddr_in` layout; `read_unaligned` avoids alignment assumptions.
+                    let addr = unsafe { std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
+                    Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr))))
+                }
+                libc::AF_INET6 => {
+                    // SAFETY: `AF_INET6` indicates a `sockaddr_in6` layout; `read_unaligned` avoids alignment assumptions.
+                    let addr = unsafe { std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>()) };
+                    Some(IpAddr::V6(Ipv6Addr::from(addr.sin6_addr.s6_addr)))
+                }
+                _ => None,
+            };
+            if ip == Some(target) {
+                found = true;
+                break;
+            }
+        }
+        cursor = ifa.ifa_next;
+    }
+    // SAFETY: `addrs` was allocated by `getifaddrs`.
+    unsafe { libc::freeifaddrs(addrs) };
+    found
 }
 
 /// The sum of every sample of `name` in Prometheus's text format, whatever its labels:
@@ -206,10 +262,19 @@ mod tests {
     #[test]
     fn a_program_that_listens_everywhere_is_reached_at_this_pc() {
         let address = |text: &str| text.parse::<SocketAddr>().unwrap();
+        let bridge = "10.43.83.1".parse::<IpAddr>().unwrap();
         assert_eq!(local("0.0.0.0", 8000), address("127.0.0.1:8000"));
         assert_eq!(local("::", 8000), address("[::1]:8000"));
         assert_eq!(local("localhost", 8000), address("127.0.0.1:8000"));
-        assert_eq!(local("10.43.83.1", 8000), address("10.43.83.1:8000"));
+        // External / non-local IPs never leave this host.
+        assert_eq!(local("93.184.216.34", 8000), address("127.0.0.1:8000"));
+        // A verified local host interface IP is accepted; an unverified one is rejected.
+        assert_eq!(local_ip("10.43.83.1", |ip| ip == bridge), Some(bridge));
+        assert_eq!(local_ip("10.43.83.1", |_| false), None);
+        assert_eq!(
+            listen_address_with("http://10.43.83.1:5800", |ip| ip == bridge),
+            Some(address("10.43.83.1:5800"))
+        );
         assert_eq!(listen_address(":8080"), Some(address("127.0.0.1:8080")));
         assert_eq!(listen_address("[::]:9292"), Some(address("[::1]:9292")));
         assert_eq!(listen_address("http://127.0.0.1:5800"), Some(address("127.0.0.1:5800")));
@@ -217,6 +282,8 @@ mod tests {
             listen_address("http://localhost:5801/v1"),
             Some(address("127.0.0.1:5801"))
         );
+        assert_eq!(listen_address("http://93.184.216.34:5800"), None);
+        assert_eq!(listen_address("http://evil.example.com:5800"), None);
         assert_eq!(listen_address("8080"), None);
     }
 

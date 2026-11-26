@@ -436,34 +436,52 @@ impl Recorder {
 /// `heron --sample`, which the timer runs each minute: a sample of the minute that has just
 /// ended, unless the window records.
 pub fn take() -> Result<()> {
-    let mut cards_read = Vec::new();
-    let wrote = take_into(&Store::real()?, SystemTime::now(), || {
-        let cards = gpu::cards_now().unwrap_or_default();
-        let reading = reading_from_cards(&cards);
-        cards_read = cards;
-        reading
-    })?;
-    if wrote {
-        crate::status::write_from_sample(&cards_read);
-    }
+    let store = Store::real()?;
+    take_with(
+        &store,
+        SystemTime::now(),
+        || {
+            let cards = gpu::cards_now().unwrap_or_default();
+            (reading_from_cards(&cards), cards)
+        },
+        |cards| {
+            let cards = cards.unwrap_or_else(|| gpu::cards_now().unwrap_or_default());
+            crate::status::write_from_sample(&cards);
+        },
+    )?;
     Ok(())
 }
 
 /// Records into `store` the minute before the one `now` is in, from what `read` reads, and
-/// says whether it did. While another holds the lock, or that minute was already written (for
-/// example by a window that closed seconds before the timer ran), it reads and writes nothing.
-fn take_into(store: &Store, now: SystemTime, read: impl FnOnce() -> Reading) -> Result<bool> {
+/// says whether a sample was written. While another holds the lock, it reads and writes nothing
+/// and skips `after`. When the lock is taken, `after` runs while the lock is still held, even
+/// when that minute was already written (for example by a window that closed seconds before).
+fn take_with<T>(
+    store: &Store,
+    now: SystemTime,
+    read: impl FnOnce() -> (Reading, T),
+    after: impl FnOnce(Option<T>),
+) -> Result<bool> {
     let Some(_held) = store.lock()? else {
         return Ok(false);
     };
     let minute = minute_of(now);
     let at = minute.saturating_sub(1);
     let newest = store.newest();
-    if newest.as_ref().is_some_and(|sample| sample.at >= at) {
-        return Ok(false);
-    }
-    store.write(&timed(minute, read(), newest))?;
-    Ok(true)
+    let (wrote, extra) = if newest.as_ref().is_some_and(|sample| sample.at >= at) {
+        (false, None)
+    } else {
+        let (reading, extra) = read();
+        store.write(&timed(minute, reading, newest))?;
+        (true, Some(extra))
+    };
+    after(extra);
+    Ok(wrote)
+}
+
+#[cfg(test)]
+fn take_into(store: &Store, now: SystemTime, read: impl FnOnce() -> Reading) -> Result<bool> {
+    take_with(store, now, || (read(), ()), |_| {})
 }
 
 /// One look at the processor's clock, the memory and the cards, keeping each card's own number.
@@ -825,6 +843,54 @@ mod tests {
         let written = store.read(0, u64::MAX).unwrap();
         assert_eq!(written.len(), 1);
         assert_eq!(written[0].processor, Some(42));
+        let _ = fs::remove_dir_all(&store.dir);
+    }
+
+    #[test]
+    fn take_with_holds_lock_across_after_even_when_minute_already_written() {
+        let store = store("after-lock");
+        let _held = store.lock().unwrap().unwrap();
+        // While another holds the lock, `after` must not run.
+        let mut after_called = false;
+        assert!(!take_with(&store, at(60), || (reading(1, 1, 1, 1), ()), |_| after_called = true).unwrap());
+        assert!(!after_called);
+        drop(_held);
+
+        // First run writes the sample and runs `after(Some(()))` while still holding the lock.
+        let mut saw_wrote = None;
+        let mut lock_held_in_after = false;
+        assert!(
+            take_with(
+                &store,
+                at(60),
+                || (reading(10, 1000, 0, 2000), ()),
+                |extra: Option<()>| {
+                    saw_wrote = Some(extra.is_some());
+                    lock_held_in_after = store.lock().unwrap().is_none();
+                }
+            )
+            .unwrap()
+        );
+        assert_eq!(saw_wrote, Some(true));
+        assert!(lock_held_in_after);
+
+        // Same minute again: skips writing sample, still runs `after(None)` under the lock.
+        let mut saw_wrote = None;
+        let mut lock_held_in_after = false;
+        assert!(
+            !take_with(
+                &store,
+                at(62),
+                || panic!("should not re-sample already written minute"),
+                |extra: Option<()>| {
+                    saw_wrote = Some(extra.is_some());
+                    lock_held_in_after = store.lock().unwrap().is_none();
+                }
+            )
+            .unwrap()
+        );
+        assert_eq!(saw_wrote, Some(false));
+        assert!(lock_held_in_after);
         let _ = fs::remove_dir_all(&store.dir);
     }
 }

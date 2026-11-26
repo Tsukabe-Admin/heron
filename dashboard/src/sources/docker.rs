@@ -1,9 +1,11 @@
 //! Docker: the containers that exist, running or not.
 
-use std::{collections::HashMap, fs, process::Command};
+use std::{collections::HashMap, fs, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+
+use crate::sources::feed;
 
 #[derive(Deserialize, Clone, PartialEq, Debug)]
 pub struct Container {
@@ -58,10 +60,12 @@ impl Container {
 }
 
 pub fn containers() -> Result<Vec<Container>> {
-    let out = Command::new("docker")
-        .args(["ps", "--all", "--no-trunc", "--format", "{{json .}}"])
-        .output()
-        .context("could not run `docker`; is Docker installed?")?;
+    let out = feed::output_within(
+        "docker",
+        &["ps", "--all", "--no-trunc", "--format", "{{json .}}"],
+        Duration::from_secs(10),
+    )
+    .context("could not run `docker`; is Docker installed?")?;
     ensure!(
         out.status.success(),
         "{}",

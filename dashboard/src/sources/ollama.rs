@@ -6,7 +6,10 @@
 //! Ollama does not tell how fast it answers until it has answered, so the window says nothing
 //! of its speed.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -62,7 +65,42 @@ fn uses_tools(body: &str) -> bool {
 }
 
 fn usual() -> SocketAddr {
-    runtimes::local("127.0.0.1", PORT)
+    let raw = std::env::var("OLLAMA_HOST").ok();
+    parse_host(raw.as_deref(), runtimes::is_host_ip)
+}
+
+fn parse_host(raw: Option<&str>, is_host_ip: impl Fn(IpAddr) -> bool) -> SocketAddr {
+    let default = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), PORT);
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default;
+    };
+    let text = raw.split_once("://").map_or(raw, |(_, rest)| rest);
+    let text = text.split('/').next().unwrap_or("");
+    let (host, port) = if text.starts_with('[') {
+        let Some((host, rest)) = text.split_once(']') else {
+            return default;
+        };
+        if rest.is_empty() {
+            (host, PORT)
+        } else if let Some(port) = rest.strip_prefix(':').and_then(|p| p.parse().ok()) {
+            (host, port)
+        } else {
+            return default;
+        }
+    } else if text.parse::<IpAddr>().is_ok() {
+        (text, PORT)
+    } else if let Some((host, port)) = text.rsplit_once(':') {
+        if host.contains(':') {
+            return default;
+        }
+        let Ok(port) = port.parse() else {
+            return default;
+        };
+        (host, port)
+    } else {
+        (text, PORT)
+    };
+    runtimes::local_ip(host, is_host_ip).map_or(default, |ip| SocketAddr::new(ip, port))
 }
 
 /// The request that unloads `model`, Ollama's own way: a generation with nothing to say, after
@@ -325,6 +363,36 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(body).unwrap()["model"],
             r#"say "hi""#
+        );
+    }
+
+    #[test]
+    fn ollama_host_is_respected_when_local_and_defaults_safely() {
+        let addr = |text: &str| text.parse::<SocketAddr>().unwrap();
+        let none = |_: IpAddr| false;
+        assert_eq!(parse_host(None, none), addr("127.0.0.1:11434"));
+        assert_eq!(parse_host(Some(""), none), addr("127.0.0.1:11434"));
+        assert_eq!(parse_host(Some("127.0.0.1:11435"), none), addr("127.0.0.1:11435"));
+        assert_eq!(
+            parse_host(Some("http://127.0.0.1:11435/"), none),
+            addr("127.0.0.1:11435")
+        );
+        assert_eq!(
+            parse_host(Some("http://localhost:11436"), none),
+            addr("127.0.0.1:11436")
+        );
+        assert_eq!(parse_host(Some("localhost"), none), addr("127.0.0.1:11434"));
+        assert_eq!(parse_host(Some("0.0.0.0"), none), addr("127.0.0.1:11434"));
+        assert_eq!(parse_host(Some("[::1]:11437"), none), addr("[::1]:11437"));
+        assert_eq!(parse_host(Some("::1"), none), addr("[::1]:11434"));
+        // Off-host / external targets fall back to default loopback.
+        assert_eq!(
+            parse_host(Some("http://93.184.216.34:11435"), none),
+            addr("127.0.0.1:11434")
+        );
+        assert_eq!(
+            parse_host(Some("remote.example.com:11435"), none),
+            addr("127.0.0.1:11434")
         );
     }
 }

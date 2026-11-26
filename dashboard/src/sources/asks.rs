@@ -99,14 +99,14 @@ fn agent_of(items: &[Item], question: &Question) -> Option<usize> {
     let by_pane = pane.and_then(|pane| {
         items
             .iter()
-            .position(|item| matches!(item.detail, Detail::Agent { pane: Some(of), .. } if of == pane))
+            .position(|item| item.running && matches!(item.detail, Detail::Agent { pane: Some(of), .. } if of == pane))
     });
     by_pane.or_else(|| {
         agent.ancestors.split(',').find_map(|entry| {
             let pid: u32 = entry.split_once(':')?.0.parse().ok()?;
-            items
-                .iter()
-                .position(|item| matches!(item.detail, Detail::Agent { pid: of, .. } if of == pid))
+            items.iter().position(|item| {
+                item.running && matches!(item.detail, Detail::Agent { pid: of, .. } if of != 0 && of == pid)
+            })
         })
     })
 }
@@ -272,5 +272,26 @@ mod tests {
             (socket.as_str(), *tries, asks[0].id.as_deref()),
             ("proxy.sock", Some(3), Some("q-3f9a1c2b7d10"))
         );
+    }
+
+    #[test]
+    fn ended_or_zero_pid_agents_do_not_claim_new_tool_asks() {
+        let mut ended = item("worker:old", "ended worker", agent(20, Some(7)));
+        ended.running = false;
+        let zero_pid = item("worker:starting", "starting worker", agent(0, None));
+        let live = item("process:20", "live agent", agent(20, None));
+        let mut items = vec![ended, zero_pid, live];
+        let q = question(
+            Kind::Tool,
+            Some(Agent {
+                ancestors: "0:sh,20:omp".to_owned(),
+                tern_pane: Some("7".to_owned()),
+                client: Some("omp".to_owned()),
+            }),
+            None,
+        );
+        attach(&mut items, &[q]);
+        let counts: Vec<usize> = items.iter().map(asks_of).collect();
+        assert_eq!(counts, [0, 0, 1]);
     }
 }

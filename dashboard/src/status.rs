@@ -18,13 +18,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use heron_core::asks::{Kind as AskKind, Question};
 use serde::Serialize;
 
 use crate::{
     model::{Detail, Gauge, Meter, Sight},
     sight,
     sources::{
-        gpu, omp,
+        asks, gpu, omp,
         procs::{self, Procs},
         tern::{self, Pane},
         workers,
@@ -91,6 +92,9 @@ impl Now {
                         waiting += 1;
                     }
                 }
+                Detail::Incus { asks: open_asks, .. } if !open_asks.is_empty() => {
+                    asks += 1;
+                }
                 Detail::Model { loaded, .. } if item.running => {
                     spilled_warnings += loaded.iter().filter(|model| model.spilled().is_some()).count();
                 }
@@ -137,8 +141,17 @@ impl Now {
     pub fn from_quick_look(cards_now: &[gpu::Now], at: u64) -> Self {
         let panes = tern::panes().unwrap_or_default();
         let processes = procs::Scanner::default().look();
+        let questions = asks::questions();
         let asking = |session_file: &str| omp::open_question(session_file).is_some();
-        Self::quick(&workers::reports(), &panes, &processes, asking, cards_now, at)
+        Self::quick(
+            &workers::reports(),
+            &panes,
+            &processes,
+            asking,
+            &questions,
+            cards_now,
+            at,
+        )
     }
 
     /// `from_quick_look` from what was read, counting agents by the window's own rule: an agent
@@ -149,6 +162,7 @@ impl Now {
         panes: &[Pane],
         processes: &Procs,
         asking: impl Fn(&str) -> bool,
+        questions: &[Question],
         cards_now: &[gpu::Now],
         at: u64,
     ) -> Self {
@@ -157,10 +171,19 @@ impl Now {
         let mut waiting = 0;
         let mut in_use = false;
         let mut counted = HashSet::new();
+        let mut matched = vec![false; questions.len()];
         for report in reports.iter().filter(|report| report.phase != Phase::Ended) {
             agents += 1;
             counted.extend(report.pid);
-            if !report.asks.is_empty() {
+            let pid = report.pid.unwrap_or(0);
+            let mut has_rule_ask = false;
+            for (index, question) in questions.iter().enumerate() {
+                if matches_agent(question, pid, None) {
+                    matched[index] = true;
+                    has_rule_ask = true;
+                }
+            }
+            if !report.asks.is_empty() || has_rule_ask {
                 asks += 1;
             } else if report.phase == Phase::Waiting {
                 waiting += 1;
@@ -178,13 +201,42 @@ impl Now {
                 .about(proc.pid)
                 .pane
                 .and_then(|id| panes.iter().find(|pane| pane.id == id));
-            let Some(pane) = pane else { continue };
-            if pane.session_file.as_deref().is_some_and(&asking) {
+            let pane_id = pane.map(|pane| pane.id);
+            let mut has_rule_ask = false;
+            for (index, question) in questions.iter().enumerate() {
+                if matches_agent(question, proc.pid, pane_id) {
+                    matched[index] = true;
+                    has_rule_ask = true;
+                }
+            }
+            let Some(pane) = pane else {
+                if has_rule_ask {
+                    asks += 1;
+                }
+                continue;
+            };
+            if pane.session_file.as_deref().is_some_and(&asking) || has_rule_ask {
                 asks += 1;
             } else if pane.working {
                 in_use = true;
             } else {
                 waiting += 1;
+            }
+        }
+        let mut site_envs: HashSet<Option<&str>> = HashSet::new();
+        for (index, question) in questions.iter().enumerate() {
+            if matched[index] {
+                continue;
+            }
+            match question.about.kind {
+                AskKind::Site => {
+                    if site_envs.insert(question.about.env_id.as_deref()) {
+                        asks += 1;
+                    }
+                }
+                AskKind::Tool => {
+                    asks += 1;
+                }
             }
         }
         let mut warnings = 0;
@@ -230,6 +282,23 @@ impl Now {
     }
 }
 
+fn matches_agent(question: &Question, pid: u32, pane: Option<u64>) -> bool {
+    if question.about.kind != AskKind::Tool {
+        return false;
+    }
+    let Some(agent) = &question.agent else {
+        return false;
+    };
+    let by_pane = pane.is_some() && agent.tern_pane.as_deref().and_then(|value| value.parse::<u64>().ok()) == pane;
+    by_pane
+        || (pid != 0
+            && agent
+                .ancestors
+                .split(',')
+                .filter_map(|entry| entry.split_once(':')?.0.parse::<u32>().ok())
+                .any(|ancestor| ancestor == pid))
+}
+
 /// Where Heron writes its live summary: `~/.local/state/heron/now.json`.
 pub fn path() -> Option<PathBuf> {
     Some(heron_core::state_dir().ok()?.join("now.json"))
@@ -261,15 +330,21 @@ pub fn write(file: &Path, now: &Now, turn: u64) -> std::io::Result<()> {
         .write(true)
         .mode(0o600)
         .open(&fresh)?;
-    handle.write_all(&json)?;
-    handle.write_all(b"\n")?;
+    if let Err(error) = handle.write_all(&json).and_then(|()| handle.write_all(b"\n")) {
+        drop(handle);
+        let _ = fs::remove_file(&fresh);
+        return Err(error);
+    }
     drop(handle);
     let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
     let latest = written.entry(file.to_path_buf()).or_default();
     if turn < *latest {
         return fs::remove_file(&fresh);
     }
-    fs::rename(&fresh, file)?;
+    if let Err(error) = fs::rename(&fresh, file) {
+        let _ = fs::remove_file(&fresh);
+        return Err(error);
+    }
     *latest = turn;
     Ok(())
 }
@@ -431,12 +506,161 @@ mod tests {
             said: None,
             ended: None,
         };
-        let now = Now::quick(&[worker], &panes, &processes, |file| file == "/s/asks.jsonl", &[], 9);
+        let now = Now::quick(
+            &[worker],
+            &panes,
+            &processes,
+            |file| file == "/s/asks.jsonl",
+            &[],
+            &[],
+            9,
+        );
         assert_eq!(
             (now.agents, now.asks, now.waiting, now.in_use),
             (5, 1, 1, true),
             "{now:?}"
         );
+    }
+
+    #[test]
+    fn from_sight_and_quick_count_incus_and_pending_rule_asks() {
+        use crate::{
+            model::{Ask, Choice, Limits, Prompt},
+            sources::procs::About,
+        };
+        let rule_ask = Ask {
+            id: Some("q-1".to_owned()),
+            at: 100,
+            prompt: Prompt::Rule {
+                socket: "proxy.sock".to_owned(),
+                title: "Allow pypi.org?".to_owned(),
+                detail: String::new(),
+                choices: vec![Choice {
+                    key: "deny".to_owned(),
+                    label: "Deny".to_owned(),
+                }],
+                note: false,
+                gives_up_at: None,
+                tries: Some(1),
+                last_tried_at: None,
+            },
+        };
+        let sandbox = Item {
+            id: "incus:ai-sandbox/debian-13-a1".to_owned(),
+            source: Source::Incus,
+            kind: Kind::Machine,
+            isolation: Isolation::Container,
+            name: "debian-13-a1".to_owned(),
+            running: true,
+            started_by: "Heron".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: "running".to_owned(),
+            active: false,
+            since: None,
+            detail: Detail::Incus {
+                project: "ai-sandbox".to_owned(),
+                template: Some("debian-13".to_owned()),
+                task: None,
+                expires_at: None,
+                snapshots: Vec::new(),
+                limits: Limits::default(),
+                asks: vec![rule_ask],
+            },
+            ending: None,
+        };
+        let from_sight = Now::from_sight(
+            &Sight {
+                items: vec![sandbox],
+                ..Sight::default()
+            },
+            false,
+            10,
+        );
+        assert_eq!(from_sight.asks, 1);
+
+        let q = |id: &str, kind: AskKind, env_id: Option<&str>, pane: Option<&str>, ancestors: &str| -> Question {
+            serde_json::from_value(serde_json::json!({
+                "v": 1,
+                "id": id,
+                "asked_at": 100,
+                "gives_up_at": null,
+                "asker": {"pid": 1, "started": 1, "socket": "s.sock"},
+                "about": {"kind": match kind { AskKind::Site => "site", AskKind::Tool => "tool" }, "rule": "r", "env_id": env_id},
+                "agent": {"ancestors": ancestors, "tern_pane": pane, "client": "omp"},
+                "title": "t",
+                "detail": "d",
+                "choices": [{"key": "deny", "label": "Deny"}],
+                "note": false
+            }))
+            .unwrap()
+        };
+        let processes = Procs::told(vec![(
+            50,
+            1,
+            "omp",
+            true,
+            About {
+                pane: Some(8),
+                ..About::default()
+            },
+        )]);
+        let panes = [Pane {
+            id: 8,
+            tab: None,
+            title: String::new(),
+            folder: String::new(),
+            session_file: Some("/s/asks.jsonl".to_owned()),
+            working: false,
+            last_output: 0,
+        }];
+        let questions = [
+            // Deduplicated with omp::open_question on pane 8.
+            q("q-1", AskKind::Tool, None, Some("8"), "50:omp"),
+            // Unmatched tool ask (e.g. non-harness caller).
+            q("q-2", AskKind::Tool, None, None, "999:node"),
+            // Two site asks in the same sandbox collapse to one asking sandbox.
+            q("q-3", AskKind::Site, Some("debian-13-a1"), None, ""),
+            q("q-4", AskKind::Site, Some("debian-13-a1"), None, ""),
+            // Another sandbox's site ask counts separately.
+            q("q-5", AskKind::Site, Some("debian-13-b2"), None, ""),
+        ];
+        let quick = Now::quick(
+            &[],
+            &panes,
+            &processes,
+            |file| file == "/s/asks.jsonl",
+            &questions,
+            &[],
+            9,
+        );
+        assert_eq!((quick.agents, quick.asks, quick.waiting), (1, 4, 0));
+    }
+
+    #[test]
+    fn write_cleans_up_temp_file_when_rename_fails() {
+        let dir = std::env::temp_dir().join(format!("heron-status-cleanup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("now.json");
+        // Making target a directory guarantees fs::rename(&fresh, &target) fails.
+        fs::create_dir_all(&target).unwrap();
+        let now = Now {
+            at: 1,
+            open: true,
+            in_use: false,
+            agents: 0,
+            asks: 0,
+            waiting: 0,
+            warnings: 0,
+            cards: Vec::new(),
+        };
+        assert!(write(&target, &now, turn()).is_err());
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(left, ["now.json"]);
     }
 
     /// Two writes from one window never share a file, and the older of two that end out of

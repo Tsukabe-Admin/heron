@@ -270,6 +270,7 @@ mod tests {
             runtimes::listen_address(&qwen.proxy),
             Some("127.0.0.1:5800".parse().unwrap())
         );
+        assert_eq!(runtimes::listen_address("http://198.51.100.10:5800"), None);
         assert!(qwen.cmd.contains("-ngl 20"));
         // Older versions listed the names alone; nothing runs is an empty list.
         assert_eq!(running(r#"{"running":["llama3"]}"#).unwrap()[0].model, "llama3");

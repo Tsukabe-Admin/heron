@@ -138,13 +138,14 @@ fn speed(slots: Option<&str>, metrics: Option<&str>) -> Speed {
 /// number (it then puts on the card what fits, which only its log tells), or the model's file
 /// cannot be read.
 pub fn in_ram(command: &[String], file: Option<&str>) -> Option<u32> {
-    let on_card: u32 = runtimes::flag(command, &["-ngl", "--gpu-layers", "--n-gpu-layers"])?
+    let on_card: u64 = runtimes::flag(command, &["-ngl", "--gpu-layers", "--n-gpu-layers"])?
         .parse()
         .ok()?;
     let file = Path::new(file?);
-    let layers = layers(file.is_absolute().then_some(file)?)? + 1;
+    let layers = u64::from(layers(file.is_absolute().then_some(file)?)?).checked_add(1)?;
     let off = layers.saturating_sub(on_card);
-    Some((off * 100 + layers / 2) / layers)
+    let percent = off.checked_mul(100)?.checked_add(layers / 2)? / layers;
+    u32::try_from(percent).ok()
 }
 
 /// How many layers the model in the GGUF file at `path` has: the `<architecture>.block_count`
@@ -156,6 +157,7 @@ pub fn layers(path: &Path) -> Option<u32> {
 /// Bounds on a GGUF header read: a corrupt or hostile file cannot spin or overflow the stack.
 const MAX_HEADER: u64 = 16 * 1024 * 1024;
 const MAX_ENTRIES: u64 = 100_000;
+const MAX_LAYERS: u32 = 100_000;
 const MAX_DEPTH: usize = 8;
 
 /// Reads a GGUF header up to the key that ends in ".block_count". The header lists the model's
@@ -177,11 +179,14 @@ fn read_layers(file: &mut impl Read) -> Option<u32> {
         let key = read_string(&mut file)?;
         let kind = read_u32(&mut file)?;
         if key.ends_with(".block_count") {
-            return match kind {
-                4 | 5 => read_u32(&mut file),
-                10 | 11 => u32::try_from(read_u64(&mut file)?).ok(),
-                _ => None,
+            let layers = match kind {
+                4 => read_u32(&mut file)?,
+                5 => u32::try_from(read_i32(&mut file)?).ok()?,
+                10 => u32::try_from(read_u64(&mut file)?).ok()?,
+                11 => u32::try_from(read_i64(&mut file)?).ok()?,
+                _ => return None,
             };
+            return (1..=MAX_LAYERS).contains(&layers).then_some(layers);
         }
         skip(&mut file, kind, 0)?;
     }
@@ -243,10 +248,22 @@ fn read_u32(file: &mut impl Read) -> Option<u32> {
     Some(u32::from_le_bytes(bytes))
 }
 
+fn read_i32(file: &mut impl Read) -> Option<i32> {
+    let mut bytes = [0; 4];
+    file.read_exact(&mut bytes).ok()?;
+    Some(i32::from_le_bytes(bytes))
+}
+
 fn read_u64(file: &mut impl Read) -> Option<u64> {
     let mut bytes = [0; 8];
     file.read_exact(&mut bytes).ok()?;
     Some(u64::from_le_bytes(bytes))
+}
+
+fn read_i64(file: &mut impl Read) -> Option<i64> {
+    let mut bytes = [0; 8];
+    file.read_exact(&mut bytes).ok()?;
+    Some(i64::from_le_bytes(bytes))
 }
 
 #[cfg(test)]
@@ -405,5 +422,57 @@ llamacpp:requests_deferred 2
             hostile.extend(1u64.to_le_bytes());
         }
         assert_eq!(read_layers(&mut hostile.as_slice()), None);
+    }
+
+    #[test]
+    fn negative_zero_and_excessive_block_counts_are_rejected() {
+        let with_block_count = |kind: u32, payload: &[u8]| {
+            let mut file = b"GGUF".to_vec();
+            file.extend(3u32.to_le_bytes());
+            file.extend(0u64.to_le_bytes());
+            file.extend(1u64.to_le_bytes());
+            let key = "qwen3.block_count";
+            file.extend((key.len() as u64).to_le_bytes());
+            file.extend(key.as_bytes());
+            file.extend(kind.to_le_bytes());
+            file.extend(payload);
+            file
+        };
+        assert_eq!(
+            read_layers(&mut with_block_count(5, &u32::MAX.to_le_bytes()).as_slice()),
+            None
+        );
+        assert_eq!(
+            read_layers(&mut with_block_count(5, &0i32.to_le_bytes()).as_slice()),
+            None
+        );
+        assert_eq!(
+            read_layers(&mut with_block_count(5, &32i32.to_le_bytes()).as_slice()),
+            Some(32)
+        );
+        assert_eq!(
+            read_layers(&mut with_block_count(4, &0u32.to_le_bytes()).as_slice()),
+            None
+        );
+        assert_eq!(
+            read_layers(&mut with_block_count(4, &100_001u32.to_le_bytes()).as_slice()),
+            None
+        );
+        assert_eq!(
+            read_layers(&mut with_block_count(11, &(-1i64).to_le_bytes()).as_slice()),
+            None
+        );
+        assert_eq!(
+            read_layers(&mut with_block_count(11, &40i64.to_le_bytes()).as_slice()),
+            Some(40)
+        );
+        assert_eq!(
+            read_layers(&mut with_block_count(10, &0u64.to_le_bytes()).as_slice()),
+            None
+        );
+        assert_eq!(
+            read_layers(&mut with_block_count(10, &100_001u64.to_le_bytes()).as_slice()),
+            None
+        );
     }
 }

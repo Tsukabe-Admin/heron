@@ -307,7 +307,9 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
     let agents: Vec<(u32, Option<u64>, String, String)> = items
         .iter()
         .filter_map(|item| match &item.detail {
-            Detail::Agent { pid, pane, .. } => Some((*pid, *pane, item.id.clone(), item.name.clone())),
+            Detail::Agent { pid, pane, .. } if item.running && *pid != 0 => {
+                Some((*pid, *pane, item.id.clone(), item.name.clone()))
+            }
             _ => None,
         })
         .collect();
@@ -320,21 +322,23 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
             .iter()
             .find(|(name, _)| *name == proc.name)
             .map(|(_, label)| *label);
-        let loaded = if proc.name == "ollama" {
+        let container = docker::container_of(&about.cgroup, containers);
+        let in_container = container.is_some() || about.cgroup.contains("lxc.payload");
+        let loaded = if proc.name == "ollama" && !in_container {
             answer(&facts.loaded).to_vec()
         } else {
             Vec::new()
         };
-        let container = docker::container_of(&about.cgroup, containers);
         let owner = procs
             .ancestors(root)
             .find_map(|above| agents.iter().find(|(pid, ..)| *pid == above.pid));
         let uses = uses_of(&tree, container.is_none_or(Container::has_network));
+        let runtime_key = known.map_or_else(|| proc.name.clone(), |label| label.to_lowercase().replace(' ', "-"));
         items.push(Item {
             id: format!("process:{root}"),
             source: Source::Process,
             kind: Kind::Model,
-            isolation: if container.is_some() || about.cgroup.contains("lxc.payload") {
+            isolation: if in_container {
                 Isolation::Container
             } else {
                 Isolation::Process
@@ -357,7 +361,12 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
             uses,
             since: None,
             detail: Detail::Model {
-                runtime: known.map_or_else(|| proc.name.clone(), |label| label.to_lowercase().replace(' ', "-")),
+                // Containerized runtimes cannot be probed on host loopback, so suppress `Want::Runtime`.
+                runtime: if in_container {
+                    format!("container:{runtime_key}")
+                } else {
+                    runtime_key
+                },
                 pid: root,
                 loaded,
             },
@@ -945,10 +954,95 @@ mod tests {
             (Isolation::Container, "Docker container ollama")
         );
         assert_eq!(runtime.uses.network, Some(NetworkUse::None));
+        assert_eq!(runtime.now, "no model loaded");
+        assert!(matches!(&runtime.detail, Detail::Model { loaded, .. } if loaded.is_empty()));
+        assert!(
+            !crate::view::Want::of(runtime)
+                .iter()
+                .any(|want| matches!(want, crate::view::Want::Runtime { .. })),
+            "containerized runtime must not be probed on host loopback"
+        );
         let machine = items.iter().find(|item| item.id == "docker:ollama").unwrap();
         assert_eq!(
             (machine.kind, machine.running, machine.started_by.as_str()),
             (Kind::Machine, true, "docker run")
         );
+
+        // Incus container runtimes are likewise suppressed from host probing and host loaded models.
+        let mut incus_facts = machine_with_lxc_ollama(&facts);
+        let incus_items = assemble(&incus_facts);
+        let incus_runtime = named(&incus_items, "Ollama");
+        assert_eq!(incus_runtime.isolation, Isolation::Container);
+        assert_eq!(incus_runtime.now, "no model loaded");
+        assert!(
+            !crate::view::Want::of(incus_runtime)
+                .iter()
+                .any(|want| matches!(want, crate::view::Want::Runtime { .. }))
+        );
+        incus_facts.procs = Procs::default();
+    }
+
+    fn machine_with_lxc_ollama(base: &Facts) -> Facts {
+        Facts {
+            procs: Procs::told(vec![(
+                90,
+                1,
+                "ollama",
+                false,
+                about(
+                    "ollama serve",
+                    "/lxc.payload.debian-13/system.slice/ollama.service",
+                    None,
+                ),
+            )]),
+            loaded: base.loaded.clone(),
+            ..Facts::default()
+        }
+    }
+
+    #[test]
+    fn an_ended_worker_sharing_a_pid_with_a_live_process_does_not_claim_sandboxes() {
+        let mut facts = machine();
+        facts.workers.push(Report {
+            id: "dead".to_owned(),
+            keeper: 80,
+            pid: Some(20),
+            folder: "/home/u/work".to_owned(),
+            task: "Old task".to_owned(),
+            harness: Harness::Omp,
+            model: None,
+            started_at: 100,
+            session_file: None,
+            phase: Phase::Ended,
+            since: 101,
+            asks: Vec::new(),
+            said: None,
+            ended: Some("done".to_owned()),
+        });
+        facts.instances = Ok(vec![instance(serde_json::json!({
+            "name": "s1",
+            "status": "Running",
+            "project": "ai-sandbox",
+            "type": "container",
+            "config": {"user.heron.template": "debian-13", "user.heron.started_by": "999:sh,20:omp"}
+        }))]);
+        let items = assemble(&facts);
+        let sandbox = named(&items, "s1");
+        assert_eq!(sandbox.owner.as_deref(), Some("process:20"));
+        assert_eq!(sandbox.started_by, "MCP: Test the sandbox tools");
+
+        // An ended worker whose PID has no live agent leaves the sandbox unowned rather than claiming it.
+        facts.procs = Procs::told(vec![(20, 1, "omp", false, About::default())]);
+        facts.instances = Ok(vec![instance(serde_json::json!({
+            "name": "s2",
+            "status": "Running",
+            "project": "ai-sandbox",
+            "type": "container",
+            "config": {"user.heron.template": "debian-13", "user.heron.started_by": "999:sh,20:omp"}
+        }))]);
+        let items = assemble(&facts);
+        let orphan = named(&items, "s2");
+        assert_eq!(orphan.owner, None);
+        assert_eq!(orphan.started_by, "a session of omp that has ended");
     }
 }

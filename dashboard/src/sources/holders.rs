@@ -1,7 +1,10 @@
 //! What holds memory: the programs in the PC's RAM, and the processes on a graphics card.
 //! Read only while the card that shows it is open over the window.
 
-use std::{collections::HashMap, fs};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+};
 
 use anyhow::{Context, Result};
 
@@ -75,7 +78,11 @@ fn programs(samples: Vec<Sample>, command: impl Fn(u32) -> Option<String>) -> Ve
     let mut totals: HashMap<u32, (u32, u64)> = HashMap::new();
     for sample in &samples {
         let mut first = sample;
-        while let Some(parent) = by_pid.get(&first.parent).filter(|parent| same_program(parent, first)) {
+        let mut seen = HashSet::from([first.pid]);
+        while let Some(parent) = by_pid
+            .get(&first.parent)
+            .filter(|parent| seen.insert(parent.pid) && same_program(parent, first))
+        {
             first = *parent;
         }
         let total = totals.entry(first.pid).or_default();
@@ -193,5 +200,18 @@ mod tests {
             ]
         );
         assert_eq!(programs[0].command, "command of 11");
+    }
+
+    #[test]
+    fn cyclic_parent_pids_terminate_cleanly() {
+        let python = Some("/usr/bin/python3.14");
+        let samples = vec![
+            sample(10, 20, "python", python, 50),
+            sample(20, 10, "python", python, 30),
+            sample(30, 30, "python", python, 20),
+        ];
+        let programs = programs(samples, |pid| Some(format!("cmd {pid}")));
+        let total_mib: u64 = programs.iter().map(|h| h.mib).sum();
+        assert_eq!(total_mib, 100);
     }
 }

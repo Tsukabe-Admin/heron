@@ -215,18 +215,10 @@ fn run(sender: &mpsc::UnboundedSender<Update>) {
 /// something is can only be told from two looks.
 pub fn once() -> anyhow::Result<Sight> {
     let mut lookout = Lookout::new()?;
-    // No feed runs for one look: the cards are asked once.
-    let cards = gpu::cards().unwrap_or_default();
-    for (index, card) in (0..).zip(&cards) {
-        let now = gpu::Now {
-            index,
-            used_mib: card.used_mib,
-            total_mib: card.total_mib,
-            busy_percent: card.busy_percent.min(100) as u8,
-            health: card.health,
-            model: card.name.clone(),
-        };
-        lookout.cards.insert(index, (now, Instant::now()));
+    // No feed runs for one look: the cards are asked once, preserving each card's real index.
+    let now = Instant::now();
+    for card in gpu::cards_now().unwrap_or_default() {
+        lookout.cards.insert(card.index, (card, now));
     }
     lookout.refresh(&mut ALL.into());
     thread::sleep(Duration::from_millis(500));
@@ -244,6 +236,9 @@ struct Lookout {
     scanner: Scanner,
     docker_load: docker::Load,
     meters_at: Option<Instant>,
+    /// When `Src::Incus` last updated `facts.instances`, and which poll `read_meters` already consumed.
+    incus_at: Option<Instant>,
+    incus_polled_at: Option<Instant>,
     /// Processor time each Incus instance had used, and when that was read.
     incus_cpu: HashMap<String, (u64, Instant)>,
     /// The budget in use, and what it was counted from: it changes only when that does, as when
@@ -286,6 +281,8 @@ impl Lookout {
             scanner: Scanner::default(),
             docker_load: docker::Load::default(),
             meters_at: None,
+            incus_at: None,
+            incus_polled_at: None,
             incus_cpu: HashMap::new(),
             budget: Usage::default(),
             budget_for: None,
@@ -440,6 +437,9 @@ impl Lookout {
             Src::Docker => self.facts.containers = docker::containers().map_err(said),
             Src::Incus => {
                 self.facts.instances = self.runtime.block_on(incus::list_everything()).map_err(said);
+                if self.facts.instances.is_ok() {
+                    self.incus_at = Some(Instant::now());
+                }
                 self.count_budget();
             }
             Src::Ollama => {
@@ -517,7 +517,6 @@ impl Lookout {
 
     /// How busy and how big the containers and virtual machines are.
     fn read_meters(&mut self) {
-        let now = Instant::now();
         let mut load = HashMap::new();
         let containers = self.facts.containers.as_deref().unwrap_or(&[]);
         let by_id = self.docker_load.of(containers);
@@ -533,37 +532,14 @@ impl Lookout {
                 );
             }
         }
-        let mut cpu = HashMap::new();
-        for instance in self
-            .facts
-            .instances
-            .iter()
-            .flatten()
-            .filter(|instance| instance.is_running())
-        {
-            let id = sight::incus_id(instance);
-            let nanos = instance.cpu_nanos();
-            let cpu_percent = nanos.zip(self.incus_cpu.get(&id)).and_then(|(nanos, &(before, then))| {
-                let passed = now.duration_since(then).as_nanos() as u64;
-                (passed > 0 && nanos >= before).then(|| ((nanos - before) * 100 / passed) as u32)
-            });
-            // The same reading asked about twice says nothing new: keep the older one.
-            match (nanos, self.incus_cpu.get(&id)) {
-                (Some(nanos), Some(&(before, then))) if nanos == before => cpu.insert(id.clone(), (before, then)),
-                (Some(nanos), _) => cpu.insert(id.clone(), (nanos, now)),
-                (None, _) => None,
-            };
-            let memory_mib = instance.memory_bytes().map(|bytes| bytes >> 20);
-            let known = self.facts.load.get(&id).and_then(|load| load.cpu_percent);
-            load.insert(
-                id,
-                Load {
-                    cpu_percent: cpu_percent.or(known),
-                    memory_mib,
-                },
-            );
-        }
-        self.incus_cpu = cpu;
+        let instances = self.facts.instances.as_deref().unwrap_or(&[]);
+        load.extend(incus_loads(
+            instances,
+            self.incus_at,
+            &mut self.incus_polled_at,
+            &mut self.incus_cpu,
+            &self.facts.load,
+        ));
         self.facts.load = load;
     }
 
@@ -676,6 +652,65 @@ impl Lookout {
     }
 }
 
+/// Computes CPU% and memory usage for running Incus instances. CPU% deltas are only computed
+/// when `incus_at` holds a fresh poll timestamp not yet consumed in `last_polled_at`; otherwise
+/// the previously known CPU% is preserved instead of overwriting it with `0%`.
+fn incus_loads(
+    instances: &[incus::Instance],
+    incus_at: Option<Instant>,
+    last_polled_at: &mut Option<Instant>,
+    incus_cpu: &mut HashMap<String, (u64, Instant)>,
+    previous_load: &HashMap<String, Load>,
+) -> HashMap<String, Load> {
+    let fresh_at = incus_at.filter(|&at| Some(at) != *last_polled_at);
+    if let Some(at) = fresh_at {
+        *last_polled_at = Some(at);
+    }
+    let mut load = HashMap::new();
+    let mut cpu = HashMap::new();
+    for instance in instances.iter().filter(|instance| instance.is_running()) {
+        let id = sight::incus_id(instance);
+        let memory_mib = instance.memory_bytes().map(|bytes| bytes >> 20);
+        let known = previous_load.get(&id).and_then(|load| load.cpu_percent);
+        let cpu_percent = if let Some(at) = fresh_at {
+            let nanos = instance.cpu_nanos();
+            let pct = nanos.zip(incus_cpu.get(&id)).and_then(|(nanos, &(before, then))| {
+                let passed = at.duration_since(then).as_nanos() as u64;
+                (passed > 0 && nanos >= before).then(|| ((nanos - before) * 100 / passed) as u32)
+            });
+            if let Some(nanos) = nanos {
+                // Rapid duplicate readings within a couple hundred ms keep the earlier timestamp.
+                match incus_cpu.get(&id) {
+                    Some(&(before, then))
+                        if nanos == before && at.duration_since(then) < Duration::from_millis(200) =>
+                    {
+                        cpu.insert(id.clone(), (before, then));
+                    }
+                    _ => {
+                        cpu.insert(id.clone(), (nanos, at));
+                    }
+                }
+            }
+            pct.or(known)
+        } else {
+            known
+        };
+        load.insert(
+            id,
+            Load {
+                cpu_percent,
+                memory_mib,
+            },
+        );
+    }
+    if fresh_at.is_some() {
+        *incus_cpu = cpu;
+    } else {
+        incus_cpu.retain(|id, _| load.contains_key(id));
+    }
+    load
+}
+
 /// Adds `value` to `history`, and lets the oldest go once it holds five minutes.
 fn keep(history: &mut VecDeque<u8>, value: u8) {
     if history.len() == HISTORY {
@@ -782,5 +817,69 @@ mod tests {
         lookout.sample(start + STALE * 2);
         assert_eq!(lookout.cards.get(&0).map(|(card, _)| card), Some(&card));
         assert_eq!(lookout.cards_busy[&0], [97]);
+    }
+
+    #[test]
+    fn incus_cpu_percent_preserves_known_load_when_incus_was_not_polled() {
+        let vm = |cpu_ns: u64| -> incus::Instance {
+            serde_json::from_value(json!({
+                "name": "vm1",
+                "status": "Running",
+                "project": "ai-sandbox",
+                "state": {
+                    "cpu": { "usage": cpu_ns },
+                    "memory": { "usage": 1024 * 1024 * 512 }
+                }
+            }))
+            .unwrap()
+        };
+        let id = "incus:ai-sandbox/vm1";
+        let t0 = Instant::now();
+        let mut last_polled = None;
+        let mut incus_cpu = HashMap::new();
+        let mut prev_load = HashMap::new();
+
+        // First poll records baseline.
+        prev_load = incus_loads(
+            &[vm(1_000_000_000)],
+            Some(t0),
+            &mut last_polled,
+            &mut incus_cpu,
+            &prev_load,
+        );
+        assert_eq!(prev_load[id].cpu_percent, None);
+
+        // Second poll 2s later with 1s CPU used -> 50%.
+        let t1 = t0 + Duration::from_secs(2);
+        prev_load = incus_loads(
+            &[vm(2_000_000_000)],
+            Some(t1),
+            &mut last_polled,
+            &mut incus_cpu,
+            &prev_load,
+        );
+        assert_eq!(prev_load[id].cpu_percent, Some(50));
+
+        // Meter refresh without a new Src::Incus poll (same t1 timestamp, stale cpu_ns) must preserve 50%, not 0%.
+        prev_load = incus_loads(
+            &[vm(2_000_000_000)],
+            Some(t1),
+            &mut last_polled,
+            &mut incus_cpu,
+            &prev_load,
+        );
+        assert_eq!(prev_load[id].cpu_percent, Some(50));
+        assert_eq!(incus_cpu.get(id), Some(&(2_000_000_000, t1)));
+
+        // A real new poll 2s later with 1s more CPU used uses real incus_at delta (50%).
+        let t2 = t1 + Duration::from_secs(2);
+        prev_load = incus_loads(
+            &[vm(3_000_000_000)],
+            Some(t2),
+            &mut last_polled,
+            &mut incus_cpu,
+            &prev_load,
+        );
+        assert_eq!(prev_load[id].cpu_percent, Some(50));
     }
 }

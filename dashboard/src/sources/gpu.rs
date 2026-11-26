@@ -1,11 +1,11 @@
 //! The graphics cards: which programs hold memory on them, and for what; how warm they are,
 //! the power they draw, and their fans.
 
-use std::{collections::HashMap, process::Command};
+use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::model::Health;
+use crate::{model::Health, sources::feed};
 
 /// A program that holds memory on a graphics card.
 #[derive(Clone, PartialEq, Debug)]
@@ -42,7 +42,7 @@ impl Kinds {
         let held: Vec<(u32, u64)> = table.lines().filter_map(held).collect();
         if held.iter().any(|(pid, _)| !self.computes_only.contains_key(pid)) {
             let kinds = parse_apps(&nvidia_smi(&["pmon", "--count", "1", "--select", "m"])?);
-            self.computes_only = kinds.into_iter().map(|app| (app.pid, app.computes_only)).collect();
+            self.computes_only = fold_kinds(kinds);
         }
         // A number that is free again may be given to another program.
         self.computes_only
@@ -216,10 +216,19 @@ fn parse_pids(text: &str) -> Vec<(u32, u32, &'static str, u64)> {
     held
 }
 
+fn fold_kinds(apps: impl IntoIterator<Item = App>) -> HashMap<u32, bool> {
+    let mut computes_only = HashMap::new();
+    for app in apps {
+        computes_only
+            .entry(app.pid)
+            .and_modify(|only: &mut bool| *only &= app.computes_only)
+            .or_insert(app.computes_only);
+    }
+    computes_only
+}
+
 fn nvidia_smi(args: &[&str]) -> Result<String> {
-    let out = Command::new("nvidia-smi")
-        .args(args)
-        .output()
+    let out = feed::output_within("nvidia-smi", args, Duration::from_secs(10))
         .context("no NVIDIA graphics card tool (`nvidia-smi`) on this PC")?;
     ensure!(
         out.status.success(),
@@ -237,9 +246,10 @@ fn parse_apps(table: &str) -> Vec<App> {
         let mut fields = row.split_whitespace().skip(1);
         let pid = fields.next()?.parse().ok()?;
         let kind = fields.next()?;
+        let fb = fields.next()?;
         Some(App {
             pid,
-            mib: fields.next()?.parse().ok()?,
+            mib: fb.parse().unwrap_or(0),
             computes_only: kind == "C",
         })
     });
@@ -266,6 +276,23 @@ mod tests {
         assert_eq!((apps[0].pid, apps[0].mib, apps[0].computes_only), (5197, 1296, true));
         assert!(!apps[1].computes_only && !apps[2].computes_only);
         assert_eq!((apps[3].pid, apps[3].mib, apps[3].computes_only), (6892, 868, true));
+
+        // A process with `-` for fb memory is kept, and multi-GPU rows fold with AND.
+        let multi = "\
+# gpu         pid   type     fb   ccpm    command
+    0        7000     C      -      0    python
+    0        8000     G    100      0    tern
+    1        8000     C    200      0    tern
+    0        9000     C    100      0    llama-server
+    1        9000     G    200      0    llama-server
+";
+        let apps = parse_apps(multi);
+        assert_eq!(apps.len(), 5);
+        assert_eq!((apps[0].pid, apps[0].mib, apps[0].computes_only), (7000, 0, true));
+        let folded = fold_kinds(apps);
+        assert_eq!(folded.get(&7000), Some(&true));
+        assert_eq!(folded.get(&8000), Some(&false));
+        assert_eq!(folded.get(&9000), Some(&false));
     }
 
     #[test]
