@@ -18,7 +18,7 @@ use std::{
     future::Future,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     os::unix::{
-        fs::{DirBuilderExt, OpenOptionsExt},
+        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream as StdStream,
     },
     path::{Path, PathBuf},
@@ -201,7 +201,13 @@ fn make_dir(dir: &Path) -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(dir)
-        .with_context(|| format!("could not create {}", dir.display()))
+        .with_context(|| format!("could not create {}", dir.display()))?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("could not set permissions on {}", dir.display()))
+}
+
+fn is_dead_socket(err: &std::io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound)
 }
 
 fn file_of(dir: &Path, id: &str) -> PathBuf {
@@ -284,10 +290,18 @@ pub fn sweep(dir: &Path) {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(valid_socket);
-        if is_socket && StdStream::connect(&path).is_err() {
+        if is_socket
+            && let Err(err) = StdStream::connect(&path)
+            && is_dead_socket(&err)
+        {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+/// Async wrapper around [`sweep`] for callers on a Tokio runtime.
+pub async fn sweep_async(dir: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || sweep(&dir)).await;
 }
 
 /// When the folder `dir` last changed: a question came, went, or was asked again.
@@ -363,15 +377,22 @@ pub async fn listen(path: PathBuf, may_answer: fn(u32) -> bool, handler: Handler
     if let Some(dir) = path.parent() {
         make_dir(dir)?;
     }
-    if path.exists() {
-        ensure!(
-            UnixStream::connect(&path).await.is_err(),
-            "{} is already listened on",
-            path.display()
-        );
-        let _ = fs::remove_file(&path);
+    if fs::symlink_metadata(&path).is_ok() {
+        match UnixStream::connect(&path).await {
+            Ok(_) => bail!("{} is already listened on", path.display()),
+            Err(err) if is_dead_socket(&err) => {
+                let _ = fs::remove_file(&path);
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("{} is already in use", path.display()));
+            }
+        }
     }
     let listener = UnixListener::bind(&path).with_context(|| format!("could not listen on {}", path.display()))?;
+    if let Err(err) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(&path);
+        return Err(err).with_context(|| format!("could not set permissions on {}", path.display()));
+    }
     let task = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -529,12 +550,35 @@ pub struct Desk {
     _listening: Listening,
 }
 
+struct AskGuard<'a> {
+    dir: &'a Path,
+    waiting: &'a Mutex<Waiting>,
+    id: &'a str,
+    active: bool,
+}
+
+impl Drop for AskGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut waiting = lock(self.waiting);
+        waiting.open.remove(self.id);
+        waiting.done.insert(self.id.to_owned());
+        drop(waiting);
+        remove(self.dir, self.id);
+    }
+}
+
 impl Desk {
     /// Opens the socket `socket` in the place's folder, after clearing what dead askers left.
     pub async fn open(place: Place, socket: &str) -> Result<Self> {
         ensure!(valid_socket(socket), "{socket:?} is not a socket's name");
         make_dir(&place.dir)?;
-        sweep(&place.dir);
+        let dir = place.dir.clone();
+        tokio::task::spawn_blocking(move || sweep(&dir))
+            .await
+            .context("could not sweep stale questions")?;
         let waiting = Arc::new(Mutex::new(Waiting::default()));
         let handler: Handler = {
             let waiting = waiting.clone();
@@ -568,13 +612,16 @@ impl Desk {
         mut progress: impl FnMut(Duration),
     ) -> Result<Outcome> {
         let id = question.id.clone();
-        let (sender, answer) = oneshot::channel();
+        let (sender, mut answer) = oneshot::channel();
         let keys = question.choices.iter().map(|choice| choice.key.clone()).collect();
         lock(&self.waiting).open.insert(id.clone(), (keys, sender));
-        if let Err(error) = post(&self.place.dir, &question) {
-            lock(&self.waiting).open.remove(&id);
-            return Err(error);
-        }
+        let mut guard = AskGuard {
+            dir: &self.place.dir,
+            waiting: &self.waiting,
+            id: &id,
+            active: true,
+        };
+        post(&self.place.dir, &question)?;
         let asking = question.asking();
         if let Err(error) = audit::asked(&self.place.log, &asking) {
             eprintln!("{error:#}");
@@ -584,8 +631,8 @@ impl Desk {
         let started = tokio::time::Instant::now();
         let give_up = tokio::time::sleep(wait);
         let mut every = tokio::time::interval_at(started + PROGRESS_EVERY, PROGRESS_EVERY);
-        tokio::pin!(withdrawn, give_up, answer);
-        let outcome = loop {
+        tokio::pin!(withdrawn, give_up);
+        let mut outcome = loop {
             tokio::select! {
                 biased;
                 given = &mut answer => break given.map_or(Outcome::Withdrawn, Outcome::Answered),
@@ -594,12 +641,20 @@ impl Desk {
                 _ = every.tick() => progress(started.elapsed()),
             }
         };
-        {
+        let removed = {
             let mut waiting = lock(&self.waiting);
-            waiting.open.remove(&id);
+            let removed = waiting.open.remove(&id);
             waiting.done.insert(id.clone());
+            removed
+        };
+        if removed.is_none()
+            && !matches!(outcome, Outcome::Answered(_))
+            && let Ok(given) = answer.try_recv()
+        {
+            outcome = Outcome::Answered(given);
         }
         remove(&self.place.dir, &id);
+        guard.active = false;
         let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let note = match &outcome {
             Outcome::Answered(given) => given.note.as_deref(),
@@ -695,6 +750,18 @@ impl Drop for Notice {
     }
 }
 
+fn notify_send_args(question: &Question) -> [&str; 7] {
+    [
+        "--app-name=Heron",
+        "--icon=heron",
+        "--action=open=Open Heron",
+        "--wait",
+        "--",
+        &question.title,
+        &question.detail,
+    ]
+}
+
 /// Tells the desktop of `question` when no window is open: its title and detail, and
 /// "Open Heron", which opens the window on what it is about.
 pub fn tell_desktop(question: &Question) -> Option<Notice> {
@@ -704,14 +771,7 @@ pub fn tell_desktop(question: &Question) -> Option<Notice> {
         return None;
     }
     let mut child = Command::new("notify-send")
-        .args([
-            "--app-name=Heron",
-            "--icon=heron",
-            "--action=open=Open Heron",
-            "--wait",
-            &question.title,
-            &question.detail,
-        ])
+        .args(notify_send_args(question))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -746,13 +806,6 @@ fn open_window(thing: Option<&str>) {
     if let Ok(mut child) = command.spawn() {
         std::thread::spawn(move || child.wait());
     }
-}
-
-/// Whether `error` says nobody listens on a socket.
-pub fn nobody_listens(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|error| matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused))
 }
 
 #[cfg(test)]
@@ -1062,5 +1115,109 @@ mod tests {
         for bad in ["../x.sock", "x", ".sock", "a/b.sock", "X.sock"] {
             assert!(!valid_socket(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn notify_send_puts_double_dash_before_title() {
+        let mut q = question("server-ab12.sock");
+        q.title = "--help".into();
+        let args = notify_send_args(&q);
+        let sep = args.iter().position(|arg| *arg == "--").unwrap();
+        assert_eq!(args[sep + 1], "--help");
+        assert_eq!(args[sep + 2], q.detail);
+    }
+
+    #[tokio::test]
+    async fn make_dir_and_listen_enforce_private_permissions_and_replace_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = folder();
+        let asks = dir.join("asks");
+        fs::create_dir(&asks).unwrap();
+        fs::set_permissions(&asks, fs::Permissions::from_mode(0o755)).unwrap();
+        make_dir(&asks).unwrap();
+        assert_eq!(fs::metadata(&asks).unwrap().permissions().mode() & 0o777, 0o700);
+
+        let sock = asks.join("server-test.sock");
+        symlink(asks.join("missing-target"), &sock).unwrap();
+        let handler: Handler = Arc::new(|_| Box::pin(async { json!({"ok": true}) }));
+        let listening = listen(sock.clone(), |_| true, handler).await.unwrap();
+        assert_eq!(fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+        // Live socket is not swept away.
+        sweep_async(asks.clone()).await;
+        assert!(fs::symlink_metadata(&sock).is_ok());
+        drop(listening);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_ask_mid_flight_cleans_up_file_and_waiting_map() {
+        let dir = folder();
+        let place = place(&dir);
+        let desk = Desk::open(place.clone(), "server-drop.sock").await.unwrap();
+        let asked = question(desk.socket());
+        let id = asked.id.clone();
+        {
+            let mut fut = Box::pin(desk.ask(asked.clone(), Duration::from_secs(60), std::future::pending(), |_| {}));
+            tokio::select! {
+                biased;
+                _ = &mut fut => panic!("should stay pending"),
+                _ = posted(&place.dir) => {}
+            }
+            assert!(file_of(&place.dir, &id).exists());
+            assert!(lock(&desk.waiting).open.contains_key(&id));
+        }
+        assert!(!file_of(&place.dir, &id).exists(), "question file cleaned up on drop");
+        assert!(
+            !lock(&desk.waiting).open.contains_key(&id),
+            "waiting.open cleaned up on drop"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn answer_versus_timeout_race_never_drops_an_accepted_answer() {
+        let dir = folder();
+        let place = place(&dir);
+        let desk = Arc::new(Desk::open(place.clone(), "server-race.sock").await.unwrap());
+        for _ in 0..40 {
+            let asked = question(desk.socket());
+            let id = asked.id.clone();
+            let waiting = desk.waiting.clone();
+            let answerer = tokio::spawn(async move {
+                // Wait briefly so ask has posted into waiting.open, then race the 2ms timeout.
+                for _ in 0..100 {
+                    if lock(&waiting).open.contains_key(&id) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                take_answer(
+                    &waiting,
+                    Request::Answer {
+                        id,
+                        choice: "allow".into(),
+                        note: None,
+                    },
+                )
+            });
+            let outcome = desk
+                .ask(asked, Duration::from_millis(2), std::future::pending(), |_| {})
+                .await
+                .unwrap();
+            let reply = answerer.await.unwrap();
+            if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+                assert_eq!(
+                    outcome,
+                    Outcome::Answered(Given {
+                        choice: "allow".into(),
+                        note: None
+                    })
+                );
+            } else {
+                assert_eq!(outcome, Outcome::TimedOut);
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -311,14 +311,30 @@ fn failure(out: Output, what: &str) -> anyhow::Error {
     anyhow::anyhow!("{what}: {}", message.trim().trim_start_matches("Error: "))
 }
 
-/// Run a management command; its stdout on success, Incus's own error message otherwise.
-async fn admin<S: AsRef<OsStr>>(args: &[S], stdin: Option<&[u8]>, deadline: Duration, what: &str) -> Result<String> {
-    let out = run(args, stdin, deadline, ADMIN).await?;
+/// Run a management command in `scope`; its stdout on success, Incus's own error message otherwise.
+async fn admin_in<S: AsRef<OsStr>>(
+    scope: &[&str],
+    args: &[S],
+    stdin: Option<&[u8]>,
+    deadline: Duration,
+    what: &str,
+) -> Result<String> {
+    let out = run_in(scope, args, stdin, deadline, ADMIN).await?;
     if out.code != Some(0) || out.deadline_hit {
         return Err(failure(out, what));
     }
     Ok(out.stdout.into_text())
 }
+
+/// Run a management command; its stdout on success, Incus's own error message otherwise.
+async fn admin<S: AsRef<OsStr>>(args: &[S], stdin: Option<&[u8]>, deadline: Duration, what: &str) -> Result<String> {
+    admin_in(&["--project", PROJECT], args, stdin, deadline, what).await
+}
+
+const DEFAULT_SCOPE: [&str; 2] = ["--project", "default"];
+const NETWORK_LIST_ARGS: [&str; 4] = ["network", "list", "--format", "json"];
+const NETWORK_GET_IPV4_ARGS: [&str; 4] = ["network", "get", SITES_BRIDGE, "ipv4.address"];
+const NETWORK_LEASES_ARGS: [&str; 5] = ["network", "list-leases", SITES_BRIDGE, "--format", "json"];
 
 #[derive(Deserialize)]
 struct Named {
@@ -344,7 +360,9 @@ pub async fn project_exists() -> Result<bool> {
 
 /// Whether the bridge of "sites" sandboxes exists: `setup-incus.sh` makes it, with sudo.
 pub async fn sites_bridge_exists() -> Result<bool> {
-    Ok(names("network").await?.iter().any(|name| name == SITES_BRIDGE))
+    let json = admin_in(&DEFAULT_SCOPE, &NETWORK_LIST_ARGS, None, SHORT, "could not reach Incus").await?;
+    let items: Vec<Named> = serde_json::from_str(&json).context("unexpected `incus network list` output")?;
+    Ok(items.iter().any(|item| item.name == SITES_BRIDGE))
 }
 
 /// The address of the bridge of "sites" sandboxes, `10.43.84.1`; `None` while it does not exist.
@@ -352,13 +370,68 @@ pub async fn sites_bridge_address() -> Result<Option<std::net::IpAddr>> {
     if !sites_bridge_exists().await? {
         return Ok(None);
     }
-    let get = ["network", "get", SITES_BRIDGE, "ipv4.address"];
-    let cidr = admin(&get, None, SHORT, "could not read the bridge's address").await?;
+    let cidr = admin_in(
+        &DEFAULT_SCOPE,
+        &NETWORK_GET_IPV4_ARGS,
+        None,
+        SHORT,
+        "could not read the bridge's address",
+    )
+    .await?;
     let address = cidr.trim().split('/').next().unwrap_or("");
     let address = address
         .parse()
         .with_context(|| format!("the bridge {SITES_BRIDGE} has no IPv4 address ({:?})", cidr.trim()))?;
     Ok(Some(address))
+}
+
+/// A DHCP lease held by the `sites` bridge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub hostname: String,
+    pub address: std::net::IpAddr,
+    pub hwaddr: String,
+}
+
+fn parse_leases(json: &str) -> Result<Vec<Lease>> {
+    #[derive(Deserialize)]
+    struct RawLease {
+        #[serde(default)]
+        hostname: String,
+        #[serde(default)]
+        hwaddr: String,
+        address: String,
+        #[serde(rename = "type", default)]
+        kind: String,
+    }
+    let raw: Vec<RawLease> = serde_json::from_str(json).context("unexpected `incus network list-leases` output")?;
+    raw.into_iter()
+        .filter(|entry| entry.kind != "gateway")
+        .map(|entry| {
+            let address = entry
+                .address
+                .parse()
+                .with_context(|| format!("unexpected lease address {:?}", entry.address))?;
+            Ok(Lease {
+                hostname: entry.hostname,
+                address,
+                hwaddr: entry.hwaddr,
+            })
+        })
+        .collect()
+}
+
+/// Leases on the `sites` bridge, skipping gateway entries.
+pub async fn sites_leases() -> Result<Vec<Lease>> {
+    let json = admin_in(
+        &DEFAULT_SCOPE,
+        &NETWORK_LEASES_ARGS,
+        None,
+        SHORT,
+        "could not read network leases",
+    )
+    .await?;
+    parse_leases(&json)
 }
 
 /// Create the project and its profiles if missing, and reset the project's limits and the
@@ -486,7 +559,16 @@ struct Counter {
 #[derive(Deserialize)]
 struct Nic {
     #[serde(default)]
+    hwaddr: Option<String>,
+    #[serde(default)]
     addresses: Vec<Address>,
+}
+
+fn global_ipv4(nic: &Nic) -> Option<&str> {
+    nic.addresses
+        .iter()
+        .find(|address| address.family == "inet" && address.scope == "global")
+        .map(|address| address.address.as_str())
 }
 
 #[derive(Deserialize)]
@@ -594,15 +676,27 @@ impl Instance {
         self.state.as_ref()?.memory.as_ref()?.usage.try_into().ok()
     }
 
+    /// The MAC address Incus gave the primary `eth0` card, if any.
+    pub fn eth0_hwaddr(&self) -> Option<&str> {
+        self.config.get("volatile.eth0.hwaddr").map(String::as_str)
+    }
+
     /// Its IPv4 address on a network of its own, not its loopback: where this PC reaches it.
     pub fn address(&self) -> Option<&str> {
-        let nics = self.state.as_ref().and_then(|state| state.network.as_ref());
-        nics.into_iter()
-            .flatten()
-            .filter(|(name, _)| *name != "lo")
-            .flat_map(|(_, nic)| &nic.addresses)
-            .find(|address| address.family == "inet" && address.scope == "global")
-            .map(|address| address.address.as_str())
+        let nics = self.state.as_ref()?.network.as_ref()?;
+        let by_hwaddr = self.eth0_hwaddr().filter(|mac| !mac.is_empty()).and_then(|mac| {
+            nics.iter()
+                .filter(|(name, _)| *name != "lo")
+                .filter(|(_, nic)| nic.hwaddr.as_deref().is_some_and(|hw| hw.eq_ignore_ascii_case(mac)))
+                .find_map(|(_, nic)| global_ipv4(nic))
+        });
+        by_hwaddr
+            .or_else(|| nics.get("eth0").and_then(global_ipv4))
+            .or_else(|| {
+                nics.iter()
+                    .filter(|(name, _)| *name != "lo")
+                    .find_map(|(_, nic)| global_ipv4(nic))
+            })
     }
 
     pub fn is_vm(&self) -> bool {
@@ -686,7 +780,7 @@ fn set_line(id: &str, settings: &[(&str, String)]) -> Vec<String> {
 
 /// The whole `incus` command lines that make `change` to the sandbox `id`, in the order they
 /// run: its settings at once, then its root disk. Each is confined to the sandboxes' project.
-pub fn change_lines(id: &str, change: &Change) -> Vec<Vec<String>> {
+fn change_lines(id: &str, change: &Change) -> Vec<Vec<String>> {
     let settings = settings(change);
     let mut lines = Vec::new();
     if !settings.is_empty() {
@@ -700,19 +794,19 @@ pub fn change_lines(id: &str, change: &Change) -> Vec<Vec<String>> {
 }
 
 /// The whole `incus` command line that deletes the sandbox `id`, snapshots and all.
-pub fn delete_line(id: &str) -> Vec<String> {
+fn delete_line(id: &str) -> Vec<String> {
     scoped(["delete", "--force", id].map(String::from))
 }
 
 /// The whole `incus` command line that deletes the snapshot `name` of the sandbox `id`.
-pub fn snapshot_delete_line(id: &str, name: &str) -> Vec<String> {
+fn snapshot_delete_line(id: &str, name: &str) -> Vec<String> {
     scoped(["snapshot", "delete", id, name].map(String::from))
 }
 
 /// The whole `incus` command lines that stop the sandbox `id` for `rest`, in the order they
 /// run: why is kept on it first, so that no call finds it stopped without a reason; then it is
 /// asked to shut down, with `STOP_SECS` to do so; and only when it has not, it is made to.
-pub fn stop_lines(id: &str, rest: Rest) -> [Vec<String>; 3] {
+fn stop_lines(id: &str, rest: Rest) -> [Vec<String>; 3] {
     [
         set_line(id, &[(KEY_REST, rest.value())]),
         scoped(["stop", id, "--timeout", &STOP_SECS.to_string()].map(String::from)),
@@ -1227,32 +1321,43 @@ pub async fn snapshot_restore(id: &str, name: &str) -> Result<()> {
     check_snapshot_name(name)?;
     let before = instance(id).await?;
     let run = async |line: &[String], what: &str| admin_line(line, what).await;
-    restore_with(id, name, &before, run).await
+    restore_with(id, name, &before, now(), run).await
 }
 
 /// Restores the snapshot `name` of the sandbox `id` with `run` (see `change_with`), then puts
-/// back the time limit and the sites it has in `before`, the sandbox as it was before.
+/// back the current settings (`expires_at`, `sites`, `used_at`, `rest`, `limits.*`) from `before`.
 async fn restore_with(
     id: &str,
     name: &str,
     before: &Instance,
+    now: u64,
     mut run: impl AsyncFnMut(&[String], &str) -> Result<()>,
 ) -> Result<()> {
     let restore = scoped(["snapshot", "restore", id, name].map(String::from));
     run(&restore, "could not restore the snapshot").await?;
+    let used_at = if before.is_running() {
+        Some(now.to_string())
+    } else {
+        before.config.get(KEY_USED_AT).cloned()
+    };
+    let rest = before.config.get(KEY_REST).cloned().unwrap_or_default();
     let keep: Vec<(&str, String)> = [
         before.expires_at().map(|at| (KEY_EXPIRES_AT, at.to_string())),
         before.config.get(KEY_SITES).map(|sites| (KEY_SITES, sites.clone())),
+        used_at.map(|at| (KEY_USED_AT, at)),
+        Some((KEY_REST, rest)),
+        before.config.get("limits.cpu").map(|cpu| ("limits.cpu", cpu.clone())),
+        before
+            .config
+            .get("limits.memory")
+            .map(|mem| ("limits.memory", mem.clone())),
     ]
     .into_iter()
     .flatten()
     .collect();
-    if keep.is_empty() {
-        return Ok(());
-    }
     run(&set_line(id, &keep), "Incus did not make the change")
         .await
-        .context("restored, but could not put its time limit and its sites back")
+        .context("restored, but could not put its settings back")
 }
 
 /// Gives the "sites" sandbox `id` the sites `sites`, list names and sites, in place of those it
@@ -1282,9 +1387,12 @@ pub async fn snapshot_delete(id: &str, name: &str) -> Result<()> {
 /// resumed first: Incus cannot shut down a frozen container, and leaves it frozen while it says
 /// it runs. One that has not shut down by itself in `STOP_SECS` is made to.
 pub async fn stop(id: &str, rest: Rest) -> Result<()> {
-    let paused = instance(id).await?.is_paused();
+    let before = instance(id).await?;
+    let paused = before.is_paused();
+    let before_rest = before.config.get(KEY_REST).cloned();
     let run = async |line: &[String], what: &str| admin_line(line, what).await;
-    stop_with(id, rest, paused, run).await
+    let is_stopped = async || Ok(!instance(id).await?.is_running());
+    stop_with(id, rest, paused, before_rest.as_deref(), run, is_stopped).await
 }
 
 /// Stops the sandbox `id`, `paused` or not, for `rest`, with `run` (see `change_with`).
@@ -1292,7 +1400,9 @@ async fn stop_with(
     id: &str,
     rest: Rest,
     paused: bool,
+    before_rest: Option<&str>,
     mut run: impl AsyncFnMut(&[String], &str) -> Result<()>,
+    mut is_stopped: impl AsyncFnMut() -> Result<bool>,
 ) -> Result<()> {
     if paused {
         let resume = scoped(["resume", id].map(String::from));
@@ -1300,8 +1410,18 @@ async fn stop_with(
     }
     let [reason, stop, force] = stop_lines(id, rest);
     run(&reason, "could not note why it is stopped").await?;
-    if run(&stop, "it did not shut down").await.is_err() {
-        run(&force, "could not stop the sandbox").await?;
+    if run(&stop, "it did not shut down").await.is_err()
+        && let Err(err) = run(&force, "could not stop the sandbox").await
+    {
+        if is_stopped().await.is_ok_and(|stopped| stopped) {
+            return Ok(());
+        }
+        let _ = run(
+            &set_line(id, &[(KEY_REST, before_rest.unwrap_or_default().to_owned())]),
+            "could not put rest reason back",
+        )
+        .await;
+        return Err(err);
     }
     Ok(())
 }
@@ -1526,37 +1646,73 @@ mod tests {
 
     #[test]
     fn a_restored_snapshot_keeps_the_time_limit_and_the_sites_the_sandbox_has_now() {
-        let restored = |config: serde_json::Value, refused: &[&str]| {
-            let before = sandbox(config);
+        let restored = |status: &str, config: serde_json::Value, refused: &[&str]| {
+            let instance = serde_json::json!({"name": "debian-13-ab12cd", "status": status, "config": config});
+            let before: Instance = serde_json::from_value(instance).unwrap();
             let mut ran = Vec::new();
             let run = async |line: &[String], what: &str| fake_incus(&mut ran, refused, line, what).await;
-            let outcome = at_once(restore_with("debian-13-ab12cd", "before-upgrade", &before, run));
+            let outcome = at_once(restore_with(
+                "debian-13-ab12cd",
+                "before-upgrade",
+                &before,
+                1_795_400_500,
+                run,
+            ));
             (outcome.map_err(|error| format!("{error:#}")), ran)
         };
         let timed = serde_json::json!({"user.heron.expires_at": "1795400000"});
         let restore = "--project ai-sandbox snapshot restore debian-13-ab12cd before-upgrade";
-        let keep = "--project ai-sandbox config set debian-13-ab12cd user.heron.expires_at=1795400000";
+        let keep = "--project ai-sandbox config set debian-13-ab12cd user.heron.expires_at=1795400000 \
+                    user.heron.used_at=1795400500 user.heron.rest=";
         assert_eq!(
-            restored(timed.clone(), &[]),
+            restored("Running", timed.clone(), &[]),
             (Ok(()), vec![restore.to_owned(), keep.to_owned()])
         );
-        let (outcome, ran) = restored(timed, &["user.heron"]);
+        let (outcome, ran) = restored("Running", timed, &["user.heron"]);
         assert_eq!(ran, [restore, keep]);
         assert!(
             outcome
                 .unwrap_err()
-                .starts_with("restored, but could not put its time limit and its sites back")
+                .starts_with("restored, but could not put its settings back")
         );
-        // A site the user allowed after the snapshot stays allowed.
+        // A site the user allowed after the snapshot, and edited limits, stay; a running sandbox refreshes used_at and clears rest.
         let granted = serde_json::json!({
             "user.heron.expires_at": "1795400000",
             "user.heron.network": "sites",
-            "user.heron.sites": "python,example.org"
+            "user.heron.sites": "python,example.org",
+            "user.heron.used_at": "1795399000",
+            "limits.cpu": "4",
+            "limits.memory": "4096MiB",
         });
-        let keep_both = format!("{keep} user.heron.sites=python,example.org");
-        assert_eq!(restored(granted, &[]), (Ok(()), vec![restore.to_owned(), keep_both]));
-        // One made by hand has neither: nothing is put back.
-        assert_eq!(restored(serde_json::json!({}), &[]), (Ok(()), vec![restore.to_owned()]));
+        let keep_all = "--project ai-sandbox config set debian-13-ab12cd user.heron.expires_at=1795400000 \
+                        user.heron.sites=python,example.org user.heron.used_at=1795400500 user.heron.rest= \
+                        limits.cpu=4 limits.memory=4096MiB";
+        assert_eq!(
+            restored("Running", granted, &[]),
+            (Ok(()), vec![restore.to_owned(), keep_all.to_owned()])
+        );
+        // A stopped sandbox keeps its own used_at and rest.
+        let stopped = serde_json::json!({
+            "user.heron.used_at": "1795399000",
+            "user.heron.rest": "idle:30",
+        });
+        let keep_stopped = "--project ai-sandbox config set debian-13-ab12cd \
+                            user.heron.used_at=1795399000 user.heron.rest=idle:30";
+        assert_eq!(
+            restored("Stopped", stopped, &[]),
+            (Ok(()), vec![restore.to_owned(), keep_stopped.to_owned()])
+        );
+        // Even a stopped sandbox with no rest clears any stale snapshot user.heron.rest.
+        assert_eq!(
+            restored("Stopped", serde_json::json!({}), &[]),
+            (
+                Ok(()),
+                vec![
+                    restore.to_owned(),
+                    "--project ai-sandbox config set debian-13-ab12cd user.heron.rest=".to_owned()
+                ]
+            )
+        );
     }
 
     /// A profile that names a missing network makes Incus refuse every spawn, so the `sites`
@@ -1680,10 +1836,18 @@ mod tests {
     /// cannot shut down a frozen container), and makes it stop only when it did not by itself.
     #[test]
     fn a_stop_says_why_first_resumes_a_paused_sandbox_and_forces_only_when_asked_in_vain() {
-        let stopped = |rest: Rest, paused: bool, refused: &[&str]| {
+        let stopped = |rest: Rest, paused: bool, before_rest: Option<&str>, refused: &[&str], now_stopped: bool| {
             let mut ran = Vec::new();
             let run = async |line: &[String], what: &str| fake_incus(&mut ran, refused, line, what).await;
-            let outcome = at_once(stop_with("debian-13-ab12cd", rest, paused, run));
+            let is_stopped = async || Ok(now_stopped);
+            let outcome = at_once(stop_with(
+                "debian-13-ab12cd",
+                rest,
+                paused,
+                before_rest,
+                run,
+                is_stopped,
+            ));
             (outcome.map_err(|error| format!("{error:#}")), ran)
         };
         let why = |value: &str| format!("--project ai-sandbox config set debian-13-ab12cd user.heron.rest={value}");
@@ -1692,28 +1856,48 @@ mod tests {
         let resume = "--project ai-sandbox resume debian-13-ab12cd".to_owned();
 
         assert_eq!(
-            stopped(Rest::ByYou, false, &[]),
+            stopped(Rest::ByYou, false, None, &[], false),
             (Ok(()), vec![why("you"), stop.clone()])
         );
         assert_eq!(
-            stopped(Rest::Idle(30), true, &[]),
+            stopped(Rest::Idle(30), true, None, &[], false),
             (Ok(()), vec![resume.clone(), why("idle:30"), stop.clone()])
         );
         // It did not shut down in time: it is made to.
         assert_eq!(
-            stopped(Rest::ByYou, false, &["--timeout"]),
+            stopped(Rest::ByYou, false, None, &["--timeout"], false),
+            (Ok(()), vec![why("you"), stop.clone(), force.clone()])
+        );
+        // Both stop and stop --force fail while still running: roll back rest to before_rest.
+        assert_eq!(
+            stopped(Rest::Idle(30), false, Some("you"), &["stop"], false),
+            (
+                Err("could not stop the sandbox: refused debian-13-ab12cd".to_owned()),
+                vec![why("idle:30"), stop.clone(), force.clone(), why("you")]
+            )
+        );
+        assert_eq!(
+            stopped(Rest::ByYou, false, None, &["stop"], false),
+            (
+                Err("could not stop the sandbox: refused debian-13-ab12cd".to_owned()),
+                vec![why("you"), stop.clone(), force.clone(), why("")]
+            )
+        );
+        // Both fail because it already stopped concurrently: keep rest and succeed.
+        assert_eq!(
+            stopped(Rest::ByYou, false, None, &["stop"], true),
             (Ok(()), vec![why("you"), stop.clone(), force.clone()])
         );
         // Without its reason kept, it is not stopped at all.
         assert_eq!(
-            stopped(Rest::ByYou, false, &["user.heron.rest"]),
+            stopped(Rest::ByYou, false, None, &["user.heron.rest"], false),
             (
                 Err("could not note why it is stopped: refused user.heron.rest=you".to_owned()),
                 vec![why("you")]
             )
         );
         assert_eq!(
-            stopped(Rest::Idle(30), true, &["resume"]),
+            stopped(Rest::Idle(30), true, None, &["resume"], false),
             (
                 Err("could not resume it, which it must be to stop: refused debian-13-ab12cd".to_owned()),
                 vec![resume]
@@ -1828,5 +2012,106 @@ mod tests {
             commands_in(json).unwrap(),
             HashSet::from(["debian-13-ab12cd".to_owned()])
         );
+    }
+
+    #[test]
+    fn network_queries_run_in_the_default_project() {
+        assert_eq!(
+            [&DEFAULT_SCOPE[..], &NETWORK_LIST_ARGS[..]].concat(),
+            ["--project", "default", "network", "list", "--format", "json"]
+        );
+        assert_eq!(
+            [&DEFAULT_SCOPE[..], &NETWORK_GET_IPV4_ARGS[..]].concat(),
+            ["--project", "default", "network", "get", SITES_BRIDGE, "ipv4.address"]
+        );
+        assert_eq!(
+            [&DEFAULT_SCOPE[..], &NETWORK_LEASES_ARGS[..]].concat(),
+            [
+                "--project",
+                "default",
+                "network",
+                "list-leases",
+                SITES_BRIDGE,
+                "--format",
+                "json"
+            ]
+        );
+    }
+
+    #[test]
+    fn instance_address_prefers_eth0_hwaddr_then_eth0_over_docker0() {
+        let with_nics = |config: serde_json::Value, network: serde_json::Value| -> Instance {
+            serde_json::from_value(serde_json::json!({
+                "name": "debian-13-vm-ab12cd",
+                "status": "Running",
+                "config": config,
+                "state": { "network": network }
+            }))
+            .unwrap()
+        };
+        // docker0 sorts before eth0 alphabetically, so eth0 must win over docker0.
+        let container = with_nics(
+            serde_json::json!({}),
+            serde_json::json!({
+                "docker0": {
+                    "hwaddr": "02:42:ac:11:00:01",
+                    "addresses": [{"family": "inet", "scope": "global", "address": "172.17.0.1"}]
+                },
+                "eth0": {
+                    "hwaddr": "00:16:3e:11:22:33",
+                    "addresses": [{"family": "inet", "scope": "global", "address": "10.43.84.12"}]
+                },
+                "lo": {
+                    "addresses": [{"family": "inet", "scope": "local", "address": "127.0.0.1"}]
+                }
+            }),
+        );
+        assert_eq!(container.eth0_hwaddr(), None);
+        assert_eq!(container.address(), Some("10.43.84.12"));
+
+        // A VM NIC named enp5s0 matches volatile.eth0.hwaddr case-insensitively and beats docker0.
+        let vm = with_nics(
+            serde_json::json!({"volatile.eth0.hwaddr": "00:16:3e:aa:bb:cc"}),
+            serde_json::json!({
+                "docker0": {
+                    "hwaddr": "02:42:ac:11:00:01",
+                    "addresses": [{"family": "inet", "scope": "global", "address": "172.17.0.1"}]
+                },
+                "enp5s0": {
+                    "hwaddr": "00:16:3E:AA:BB:CC",
+                    "addresses": [{"family": "inet", "scope": "global", "address": "10.43.84.20"}]
+                }
+            }),
+        );
+        assert_eq!(vm.eth0_hwaddr(), Some("00:16:3e:aa:bb:cc"));
+        assert_eq!(vm.address(), Some("10.43.84.20"));
+
+        // Falls back to first non-lo global IPv4 if neither hwaddr nor eth0 matches.
+        let fallback = with_nics(
+            serde_json::json!({"volatile.eth0.hwaddr": "00:16:3e:ff:ff:ff"}),
+            serde_json::json!({
+                "lo": {"addresses": [{"family": "inet", "scope": "local", "address": "127.0.0.1"}]},
+                "wlan0": {"addresses": [{"family": "inet", "scope": "global", "address": "10.43.84.99"}]}
+            }),
+        );
+        assert_eq!(fallback.address(), Some("10.43.84.99"));
+    }
+
+    #[test]
+    fn leases_skip_gateways_and_parse_addresses() {
+        let json = r#"[
+            {"hostname": "", "hwaddr": "00:16:3e:00:00:01", "address": "10.43.84.1", "type": "gateway", "location": "none"},
+            {"hostname": "debian-13-vm-ab12cd", "hwaddr": "00:16:3e:aa:bb:cc", "address": "10.43.84.20", "type": "dynamic", "location": "none"}
+        ]"#;
+        assert_eq!(
+            parse_leases(json).unwrap(),
+            vec![Lease {
+                hostname: "debian-13-vm-ab12cd".to_owned(),
+                address: "10.43.84.20".parse().unwrap(),
+                hwaddr: "00:16:3e:aa:bb:cc".to_owned(),
+            }]
+        );
+        let bad = r#"[{"hostname": "x", "hwaddr": "aa", "address": "not-an-ip", "type": "dynamic"}]"#;
+        assert!(parse_leases(bad).is_err());
     }
 }

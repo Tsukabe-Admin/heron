@@ -17,7 +17,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -241,16 +241,6 @@ impl Rules {
         }
     }
 
-    /// Every site `entries` stand for, or the first entry that is neither a list nor a site.
-    pub fn expand<S: AsRef<str>>(&self, entries: &[S]) -> Result<Vec<Site>, String> {
-        let mut sites = Vec::new();
-        for entry in entries {
-            let entry = entry.as_ref();
-            sites.extend(self.sites_of(entry).ok_or_else(|| entry.to_owned())?);
-        }
-        Ok(sites)
-    }
-
     /// The list names an agent may give a "sites" sandbox without asking, with those every
     /// sandbox gets first: "debian (every sandbox), python, rust".
     pub fn lists_offered(&self) -> String {
@@ -470,8 +460,37 @@ pub fn load(path: &Path) -> Result<Rules, Mistake> {
     }
 }
 
-/// When a file was last changed and how long it was: `None` while it does not exist.
-type Stamp = Option<(SystemTime, u64)>;
+/// How a rules file looked when last checked.
+#[derive(PartialEq, Eq, Clone, Debug)]
+enum Stamp {
+    Missing,
+    Present {
+        dev: u64,
+        ino: u64,
+        mtime: SystemTime,
+        ctime: i64,
+        ctime_nsec: i64,
+        len: u64,
+    },
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        match fs::metadata(path) {
+            Ok(m) => Some(Self::Present {
+                dev: m.dev(),
+                ino: m.ino(),
+                mtime: m.modified().ok()?,
+                ctime: m.ctime(),
+                ctime_nsec: m.ctime_nsec(),
+                len: m.len(),
+            }),
+            Err(e) if e.kind() == ErrorKind::NotFound => Some(Self::Missing),
+            Err(_) => None,
+        }
+    }
+}
 
 /// The rules file, read again whenever it changes: one `stat` a look.
 pub struct Watched {
@@ -496,16 +515,14 @@ impl Watched {
 
     /// The rules as the file says them now.
     pub fn current(&mut self) -> Result<Rules, Mistake> {
-        let stamp = fs::metadata(&self.path)
-            .ok()
-            .and_then(|about| Some((about.modified().ok()?, about.len())));
-        if let Some((seen, rules)) = &self.read
-            && *seen == stamp
+        let stamp = Stamp::of(&self.path);
+        if let (Some(stamp), Some((seen, rules))) = (&stamp, &self.read)
+            && seen == stamp
         {
             return rules.clone();
         }
         let rules = load(&self.path);
-        self.read = Some((stamp, rules.clone()));
+        self.read = stamp.map(|stamp| (stamp, rules.clone()));
         rules
     }
 }
@@ -515,7 +532,9 @@ impl Watched {
 /// A rules file that is a link to one kept elsewhere stays a link: the file it points at changes,
 /// and keeps who may read it.
 pub fn allow_everywhere(path: &Path, host: &str) -> Result<()> {
-    ensure!(Site::parse(host).is_some(), "{host:?} is not a site");
+    let canonical = Site::parse(host)
+        .with_context(|| format!("{host:?} is not a site"))?
+        .to_string();
     let file = real_file(path);
     let folder = file.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(folder).with_context(|| format!("could not create {}", folder.display()))?;
@@ -531,13 +550,18 @@ pub fn allow_everywhere(path: &Path, host: &str) -> Result<()> {
         let mut document: toml_edit::DocumentMut = text
             .parse()
             .with_context(|| format!("{} has a mistake, so it was not changed", shown(path)))?;
-        let sites = document["sites"].or_insert(toml_edit::table());
-        let every = sites["every_sandbox"].or_insert(toml_edit::value(toml_edit::Array::new()));
+        let sites = document["sites"]
+            .or_insert(toml_edit::table())
+            .as_table_like_mut()
+            .context("[sites] in the rules file is not a table")?;
+        let every = sites
+            .entry("every_sandbox")
+            .or_insert(toml_edit::value(toml_edit::Array::new()));
         let list = every
             .as_array_mut()
             .context("[sites] every_sandbox in the rules file is not a list")?;
-        if !list.iter().any(|entry| entry.as_str() == Some(host)) {
-            list.push(host);
+        if !list.iter().any(|entry| entry.as_str() == Some(canonical.as_str())) {
+            list.push(&canonical);
         }
         if write_whole(&file, &document.to_string(), read.as_ref())? {
             return Ok(());
@@ -567,16 +591,26 @@ fn lock_folder(folder: &Path) -> Result<fs::File> {
     Ok(held)
 }
 
+struct TempCleanup<'a>(Option<&'a Path>);
+
+impl Drop for TempCleanup<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Writes `text` beside `file`, then puts it in its place, with the permissions of the file it
 /// replaces: a reader never sees half of it. `false`, and nothing changed, when `file` is no
 /// longer as it was when it was read (`read`).
 fn write_whole(file: &Path, text: &str, read: Option<&fs::Metadata>) -> Result<bool> {
     let fresh = file.with_extension(format!("toml.{}.new", std::process::id()));
+    let mut cleanup = TempCleanup(Some(&fresh));
     fs::write(&fresh, text).with_context(|| format!("could not write {}", fresh.display()))?;
     let now = fs::metadata(file).ok();
     let stamp = |about: Option<&fs::Metadata>| about.map(|about| (about.modified().ok(), about.len()));
     if stamp(now.as_ref()) != stamp(read) {
-        let _ = fs::remove_file(&fresh);
         return Ok(false);
     }
     if let Some(read) = read {
@@ -584,6 +618,7 @@ fn write_whole(file: &Path, text: &str, read: Option<&fs::Metadata>) -> Result<b
             .with_context(|| format!("could not set who may read {}", fresh.display()))?;
     }
     fs::rename(&fresh, file).with_context(|| format!("could not replace {}", shown(file)))?;
+    cleanup.0 = None;
     Ok(true)
 }
 
@@ -833,6 +868,61 @@ mod tests {
         drop(other);
         writer.join().unwrap().unwrap();
         assert_eq!(load(&path).unwrap().sites.every_sandbox, ["debian", "example.org"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn watched_fails_closed_on_stat_errors_like_eloop_and_recovers_after_removal() {
+        use std::os::unix::fs::symlink;
+        let dir = folder();
+        let path = dir.join("rules.toml");
+        let mut watched = Watched::at(path.clone());
+        // Missing file caches Stamp::Missing and returns defaults.
+        assert_eq!(watched.current().unwrap(), Rules::defaults());
+        // Replace missing path with a symlink loop (ELOOP).
+        let other = dir.join("other.toml");
+        symlink(&other, &path).unwrap();
+        symlink(&path, &other).unwrap();
+        // Must NOT match cached Stamp::Missing and must fail closed.
+        assert!(watched.current().is_err(), "ELOOP fails closed");
+        // Removing the symlink loop recovers defaults without keeping a stale None cache.
+        fs::remove_file(&path).unwrap();
+        assert_eq!(watched.current().unwrap(), Rules::defaults());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn allow_everywhere_handles_non_table_sites_canonicalizes_hosts_and_cleans_up_temp_files() {
+        let dir = folder();
+        let path = dir.join("rules.toml");
+        // Valid TOML where [sites] is a string or array instead of a table must not panic.
+        for bad in ["sites = \"foo\"\n", "sites = []\n"] {
+            fs::write(&path, bad).unwrap();
+            let err = allow_everywhere(&path, "example.org").unwrap_err();
+            assert!(
+                err.to_string().contains("[sites] in the rules file is not a table"),
+                "{err}"
+            );
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temp file leaked");
+        }
+        // Canonicalizes case and trailing dot, and deduplicates against canonical form.
+        fs::remove_file(&path).unwrap();
+        allow_everywhere(&path, "Example.ORG.").unwrap();
+        allow_everywhere(&path, "example.org").unwrap();
+        let rules = load(&path).unwrap();
+        assert_eq!(rules.sites.every_sandbox, ["debian", "example.org"]);
+
+        // Error during rename cleans up the .new temp file.
+        let as_dir = dir.join("dir.toml");
+        fs::create_dir(&as_dir).unwrap();
+        let meta = fs::metadata(&as_dir).unwrap();
+        assert!(write_whole(&as_dir, "x", Some(&meta)).is_err());
+        assert!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .all(|entry| !entry.unwrap().file_name().to_string_lossy().ends_with(".new")),
+            "temp file cleaned up on rename failure"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }
