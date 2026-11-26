@@ -51,6 +51,8 @@ PALETTE = {
     "green": (0x23, 0x60, 0x3F),
     "well": (0x1A, 0x2D, 0x58),  # what a field in a view lies in
     "plain": (0x2E, 0x47, 0x83),  # a button in a view that is not the one thing to do next
+    "deep": (0x13, 0x22, 0x47),  # a removed line in a diff
+    "rise": (0x3D, 0x55, 0x90),  # changed words on an added line in a diff
     "dial lit": (0x28, 0x40, 0x7A),  # a dial of the panel under the pointer
     # Light grey: the wall, and the card of what is not running (and the button beside the main one).
     "light grey": (0xE4, 0xE6, 0xE2),
@@ -77,6 +79,8 @@ MOST_INKS = {
     "white hollow": 2,
     "dark card hollow": 2,
     "well": 2,
+    "deep": 2,
+    "rise": 1,
     "dial lit": 2,
 }
 MOST_INKS_ELSEWHERE = 1
@@ -149,7 +153,7 @@ def contrast(a, b):
 
 
 def name(colour):
-    return "#%02x%02x%02x" % tuple(int(c) for c in colour)
+    return f"#{int(colour[0]):02x}{int(colour[1]):02x}{int(colour[2]):02x}"
 
 
 def known(colour):
@@ -169,7 +173,7 @@ def fills_a_block(mask):
 
 def groups_of(mask):
     """Touching groups of true pixels, as (top, bottom, left, right) boxes and a label map."""
-    height, width = mask.shape
+    height, _width = mask.shape
     labels = np.zeros(mask.shape, dtype=np.int32)
     parent = [0]
 
@@ -251,7 +255,7 @@ def measure(path, screen):
     ]
     grounds = [(colour, share) for colour, share in flat if not screen or known(colour)]
     is_ground = np.zeros(packed.shape, dtype=bool)
-    ground_of = np.full(packed.shape, -1, dtype=np.int8)
+    ground_of = np.full(packed.shape, -1, dtype=np.int32)
     for index, (ground, _) in enumerate(grounds):
         here = np.all(np.abs(picture - ground) <= 2, axis=-1)
         is_ground |= here

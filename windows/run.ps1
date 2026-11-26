@@ -17,28 +17,43 @@ $everyProcessor = [IntPtr]((1L -shl [Environment]::ProcessorCount) - 1)
 [Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity = $everyProcessor
 
 $text = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Command))
-# First line: no progress bars, and text comes out as UTF-8, which is what the server reads.
+# First line: no progress bars, UTF-8 output, and reset native exit code / error stack.
 # It stays one line so that the line numbers in error messages are off by exactly one.
-# Last line: the exit code is that of the last program run. PowerShell alone would turn
-# every failure into 1.
+# Last line: preserve the exit code of the last command. In PowerShell 5.1, redirecting
+# native stderr with `2>&1` sets `$? = $false` and pushes a `NativeCommandError` /
+# `NativeCommandErrorMessage` `RemoteException` into `$Error` even when the native process
+# exited 0. Checking `$LASTEXITCODE` (nonzero) and distinguishing native stderr records
+# from real cmdlet failures keeps `native-cmd 2>&1` working without masking failed cmdlets.
 $script = @"
-`$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = `$OutputEncoding = New-Object Text.UTF8Encoding `$false
+`$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = `$OutputEncoding = New-Object Text.UTF8Encoding `$false; `$global:LASTEXITCODE = `$null; `$Error.Clear()
 $text
-if (`$?) { exit 0 } elseif (`$LASTEXITCODE) { exit `$LASTEXITCODE } else { exit 1 }
+if (`$?) { exit 0 } elseif (`$null -ne `$global:LASTEXITCODE -and `$global:LASTEXITCODE -ne 0) { exit `$global:LASTEXITCODE } elseif (`$Error.Count -gt 0 -and `$Error[0].Exception -is [Management.Automation.RemoteException] -and `$Error[0].FullyQualifiedErrorId -match '^NativeCommandError') { exit 0 } else { exit 1 }
 "@
 # The command is run from a file. Handed over on the command line instead, PowerShell would
 # write its error messages as XML.
+$ErrorActionPreference = 'Stop'
 $file = Join-Path ([IO.Path]::GetTempPath()) "heron-command-$PID.ps1"
 [IO.File]::WriteAllText($file, $script, (New-Object Text.UTF8Encoding $true))
 
-$arguments = '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $file
-$child = Start-Process -FilePath powershell.exe -ArgumentList $arguments -NoNewWindow -PassThru
-$null = $child.Handle  # keeps the exit code readable after the process has ended
-if ($child.WaitForExit($Seconds * 1000)) {
-    $code = $child.ExitCode
-} else {
-    taskkill.exe /T /F /PID $child.Id | Out-Null
-    $code = 124
+$psi = New-Object Diagnostics.ProcessStartInfo
+$psi.FileName = 'powershell.exe'
+$psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$file`""
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+
+$child = $null
+try {
+    $child = [Diagnostics.Process]::Start($psi)
+    if ($child.WaitForExit($Seconds * 1000)) {
+        $code = $child.ExitCode
+    } else {
+        $ErrorActionPreference = 'Continue'
+        taskkill.exe /T /F /PID $($child.Id) 2>&1 | Out-Null
+        $null = $child.WaitForExit(5000)
+        $code = 124
+    }
+} finally {
+    if ($child) { $child.Dispose() }
+    Remove-Item -Path $file -Force -ErrorAction SilentlyContinue
 }
-Remove-Item -Path $file -ErrorAction SilentlyContinue
 exit $code

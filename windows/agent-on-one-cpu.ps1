@@ -17,15 +17,31 @@
 # lines in run.ps1.
 param([switch]$Install)
 
-$socket = Get-PnpDevice -PresentOnly | Where-Object InstanceId -Like 'PCI\VEN_1AF4&DEV_1053*'
-$key = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($socket.InstanceId)\Device Parameters\Interrupt Management\Affinity Policy"
-# Windows keeps this setting per slot the device sits in, so it is also missing when a
-# sandbox has the device somewhere else than the machine the image was built on.
-$missing = (Get-ItemProperty -Path $key -ErrorAction SilentlyContinue).DevicePolicy -ne 4
-if ($missing) {
-    New-Item -Force -Path $key | Out-Null
-    Set-ItemProperty -Path $key -Name DevicePolicy -Type DWord -Value 4  # 4: only the processors named next
-    Set-ItemProperty -Path $key -Name AssignmentSetOverride -Type Binary -Value ([byte[]](1))  # bit 0: processor 0
+$socket = @()
+foreach ($attempt in 1..10) {
+    $socket = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object InstanceId -Like 'PCI\VEN_1AF4&DEV_1053*')
+    if ($socket.Count -gt 0) { break }
+    Start-Sleep -Seconds 1
+}
+
+$needsReboot = $false
+if ($socket.Count -eq 0) {
+    Write-Warning "Virtio socket device (PCI\VEN_1AF4&DEV_1053*) not found; skipping interrupt affinity policy."
+} else {
+    foreach ($dev in @($socket)) {
+        $key = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($dev.InstanceId)\Device Parameters\Interrupt Management\Affinity Policy"
+        # Windows keeps this setting per slot the device sits in, so it is also missing when a
+        # sandbox has the device somewhere else than the machine the image was built on.
+        $missing = (Get-ItemProperty -Path $key -ErrorAction SilentlyContinue).DevicePolicy -ne 4
+        if ($missing) {
+            New-Item -Force -Path $key | Out-Null
+            Set-ItemProperty -Path $key -Name DevicePolicy -Type DWord -Value 4  # 4: only the processors named next
+            Set-ItemProperty -Path $key -Name AssignmentSetOverride -Type Binary -Value ([byte[]](1))  # bit 0: processor 0
+            if ((Get-ItemProperty -Path $key -ErrorAction SilentlyContinue).DevicePolicy -eq 4) {
+                $needsReboot = $true
+            }
+        }
+    }
 }
 
 if ($Install) {
@@ -37,7 +53,10 @@ if ($Install) {
 }
 
 # Windows reads the setting when the device starts.
-if ($missing -and (Get-ItemProperty -Path $key).DevicePolicy -eq 4) { Restart-Computer -Force }
+if ($needsReboot) {
+    Restart-Computer -Force
+    exit 0
+}
 
 # Incus starts the agent anew at every boot. Catch it at once, then keep an eye on it.
 $booted = Get-Date

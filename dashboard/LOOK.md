@@ -322,8 +322,9 @@ uses": the views of rule 12 and the Markdown of rule 20.
 - **Colours:** those of rule 2 and rule 16, and the tones made from them: `#434b46` and
   `#b1b8b3`, the softer ink on the light grey and on the dark wall; `#b9c3dc`, the softer one
   in a view and on the panel; `#1a2d58`, what a field lies in and the empty part of a dial;
-  `#2e4783`, a button that lies flat in a view, and the chip under `inline code`; `#364c7c`,
-  the faint lines across the waves and under a table's head;
+  `#2e4783`, a button that lies flat in a view, and the chip under `inline code`; `#132247`
+  (`DEEP`), a removed line in a diff; `#3d5590` (`RISE`), changed words on an added line in
+  a diff; `#364c7c`, the faint lines across the waves and under a table's head;
   `#d3d6d1` and `#2f3532`, where the switch lies under the pointer; `#101512` and black,
   what shadows are made of, and the scrim of rule 19. A card's hollow is its colour mixed
   with 11 % black, the shade under its upper lip with 38 % black (two pixels), its lower lip

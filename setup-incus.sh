@@ -1,11 +1,22 @@
 #!/usr/bin/env bash
 # One-time Incus setup for the AI sandbox shell.
-# Run from your normal account:  sudo bash ~/chat/setup-incus.sh
+# Run from your normal account:  sudo bash ./setup-incus.sh
 set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo "Run with sudo."; exit 1; }
 USER_NAME=${SUDO_USER:?Run via sudo from your normal account}
 HERE=$(cd "$(dirname "$0")" && pwd)
 step() { printf '\n==> %s\n' "$*"; }
+
+cleanup_smoke() {
+  rm -f /etc/docker/daemon.json.new
+  if command -v incus >/dev/null 2>&1; then
+    for ct in smoke-ct smoke-vm smoke-sites; do
+      incus delete -f "$ct" >/dev/null 2>&1 || true
+    done
+    incus delete -f --project ai-sandbox smoke-web >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_smoke EXIT
 
 step "0. Running kernel must have its modules on disk"
 if [[ ! -d /usr/lib/modules/$(uname -r) ]]; then
@@ -22,7 +33,7 @@ mkdir -p /var/lib/incus/disks
 chattr +C /var/lib/incus/disks   # no copy-on-write for the storage loop file
 
 step "2. Install Incus"
-pacman -S --needed incus
+pacman -S --needed incus jq
 
 step "3. Sub-UID/GID range for root (needed for unprivileged containers)"
 grep -q '^root:' /etc/subuid || usermod -v 1000000-1000999999 root
@@ -32,13 +43,24 @@ step "4. Let $USER_NAME control Incus (root-equivalent, same as the docker group
 usermod -aG incus-admin "$USER_NAME"
 
 step "5. Stop Docker from dropping traffic for other bridges"
-[[ -e /etc/docker/daemon.json.bak-pre-incus ]] || cp /etc/docker/daemon.json /etc/docker/daemon.json.bak-pre-incus
-jq '. + {"ip-forward-no-drop": true}' /etc/docker/daemon.json > /etc/docker/daemon.json.new
-if cmp -s /etc/docker/daemon.json /etc/docker/daemon.json.new; then
-  rm /etc/docker/daemon.json.new   # already set: leave Docker and its containers running
+if command -v docker >/dev/null 2>&1 || [[ -d /etc/docker ]] || systemctl cat docker >/dev/null 2>&1; then
+  mkdir -p /etc/docker
+  if [[ -e /etc/docker/daemon.json ]]; then
+    [[ -e /etc/docker/daemon.json.bak-pre-incus ]] || cp /etc/docker/daemon.json /etc/docker/daemon.json.bak-pre-incus
+    jq '. + {"ip-forward-no-drop": true}' /etc/docker/daemon.json > /etc/docker/daemon.json.new
+  else
+    printf '{}\n' | jq '. + {"ip-forward-no-drop": true}' > /etc/docker/daemon.json.new
+  fi
+  if [[ -e /etc/docker/daemon.json ]] && cmp -s /etc/docker/daemon.json /etc/docker/daemon.json.new; then
+    rm -f /etc/docker/daemon.json.new   # already set: leave Docker and its containers running
+  else
+    mv /etc/docker/daemon.json.new /etc/docker/daemon.json
+    if systemctl is-active --quiet docker; then
+      systemctl restart docker
+    fi
+  fi
 else
-  mv /etc/docker/daemon.json.new /etc/docker/daemon.json
-  systemctl restart docker
+  echo "Docker is not installed, skipping."
 fi
 
 step "6. Start Incus now and at boot"
@@ -76,8 +98,11 @@ else
 fi
 
 step "8. UFW: guests may reach host only for DHCP + DNS; outbound internet is routed"
+GW4=$(incus network get incusbr0 ipv4.address | cut -d/ -f1)
+[[ -n $GW4 ]] || { echo "FAILED: incusbr0 has no ipv4.address"; exit 1; }
 ufw allow in on incusbr0 to any port 67 proto udp
-ufw allow in on incusbr0 to any port 53
+ufw delete allow in on incusbr0 to any port 53 >/dev/null 2>&1 || true
+ufw allow in on incusbr0 to "$GW4" port 53
 CIDR4=$(incus network get incusbr0 ipv4.address | sed 's|\.[0-9]\+/|.0/|')
 ufw route allow in on incusbr0 from "$CIDR4"
 
@@ -100,6 +125,9 @@ egress:
 - action: reject
   destination: 169.254.0.0/16
   state: enabled
+- action: reject
+  destination: 198.18.0.0/15
+  state: enabled
 EOF
 incus network set incusbr0 security.acls=no-private \
   security.acls.default.egress.action=allow security.acls.default.ingress.action=allow
@@ -111,7 +139,7 @@ step "8c. Sites-only sandboxes: a second bridge whose only way out is Heron's si
 incus network show heronbr1 >/dev/null 2>&1 ||
   incus network create heronbr1 ipv4.address=10.43.84.1/24 ipv4.nat=false ipv4.routing=false ipv6.address=none
 # Every name answers with the bridge itself; nothing is asked upstream, so no DNS leaks out.
-incus network set heronbr1 raw.dnsmasq="$(printf 'no-resolv\naddress=/#/10.43.84.1\nlocal=/#/\n')"
+incus network set heronbr1 raw.dnsmasq="$(printf 'no-resolv\nno-hosts\ndhcp-ignore-names\naddress=/#/10.43.84.1\nlocal=/#/\n')"
 # Out of the bridge only to the site filter's two ports on the bridge's own address.
 incus network acl show heron-sites >/dev/null 2>&1 || incus network acl create heron-sites
 incus network acl edit heron-sites <<'EOF'
@@ -189,6 +217,22 @@ incus launch images:debian/13 smoke-sites --network heronbr1
 # Every name is the bridge, and nothing else can be reached: not the internet, and not
 # incusbr0's resolver, which would answer any name from the internet.
 wait_exec smoke-sites 60 bash -c 'getent hosts example.org | grep -q "^10\.43\.84\.1 " && echo DNS-OK'
+host_full=$(hostname)
+host_short=$(hostname -s)
+check_names=("$host_full")
+[[ $host_short == "$host_full" ]] || check_names+=("$host_short")
+for host_label in "${check_names[@]}"; do
+  [[ -n $host_label ]] || continue
+  resolved=$(incus exec smoke-sites -- getent hosts "$host_label") || {
+    echo "FAILED: smoke-sites could not resolve host name '$host_label'"
+    exit 1
+  }
+  if ! grep -q '^10\.43\.84\.1 ' <<<"$resolved" || grep -qv '^10\.43\.84\.1 ' <<<"$resolved"; then
+    echo "FAILED: smoke-sites resolved host name '$host_label' to '$resolved' instead of 10.43.84.1"
+    exit 1
+  fi
+done
+echo "DNS-HOST-OK: ${check_names[*]} -> 10.43.84.1"
 other_resolver=$(incus network get incusbr0 ipv4.address | cut -d/ -f1)
 for way_out in 1.1.1.1/443 "$other_resolver/53"; do
   if incus exec smoke-sites -- timeout 5 bash -c "exec 3<>/dev/tcp/$way_out" 2>/dev/null; then
@@ -207,7 +251,12 @@ elif ! incus project show ai-sandbox >/dev/null 2>&1; then
   echo "NOT CHECKED: Heron has not made its Incus project yet. Start one sandbox through Heron, then run this script again."
 else
   incus delete -f --project ai-sandbox smoke-web 2>/dev/null || true
-  if ! incus launch images:debian/13 smoke-web --project ai-sandbox --network heronbr1 \
+  if incus profile show --project ai-sandbox sites >/dev/null 2>&1; then
+    net_args=(--profile default --profile sites)
+  else
+    net_args=(--network heronbr1)
+  fi
+  if ! incus launch images:debian/13 smoke-web --project ai-sandbox "${net_args[@]}" \
     -c limits.cpu=1 -c limits.memory=512MiB -d root,size=4GiB \
     -c user.heron.network=sites -c user.heron.sites=deb.debian.org; then
     echo "FAILED: could not start smoke-web in Heron's project (its budget may be full: delete a sandbox, then run this again)"

@@ -54,16 +54,27 @@ call("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "client
 send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 result = call("tools/call", {"name": tool, "arguments": arguments})["result"]
 print("\n".join(part.get("text", "") for part in result["content"]))
+p.stdin.close()
+p.stdout.close()
+p.wait()
 sys.exit(1 if result.get("isError") else 0)
 EOF
 }
 
 remove_everything() {
-  for sandbox in "${sandboxes[@]}"; do mcp destroy "{\"env_id\": \"$sandbox\"}" >/dev/null; done
-  docker rm --force "$container" >/dev/null 2>&1
-  rm -rf "$state"
+  for sandbox in "${sandboxes[@]}"; do
+    [[ -n $sandbox ]] || continue
+    mcp destroy "{\"env_id\": \"$sandbox\"}" >/dev/null 2>&1 || true
+  done
+  sandboxes=()
+  docker rm --force "$container" >/dev/null 2>&1 || true
+  if [[ -n ${state:-} ]]; then
+    rm -rf "$state"
+    state=
+  fi
 }
 state=$(mktemp -d)
+trap remove_everything EXIT
 before_incus=$(incus list --all-projects --format csv --columns n | wc -l)
 before_docker=$(docker ps --all --quiet | wc -l)
 
@@ -99,7 +110,7 @@ same "Docker containers that run" "$(items '.items[] | select(.source == "docker
   "$(docker ps --format '{{.Names}}' | sort)"
 same "models Ollama has loaded" "$(items '.items[] | select(.detail.runtime == "ollama") | .detail.loaded[].name')" \
   "$(ollama ps 2>/dev/null | awk 'NR > 1 { sub(/:latest$/, "", $1); print $1 }' | sort)"
-same "agents, by process" "$(items '.items[] | select(.kind == "agent") | .detail.pid')" \
+same "agents, by process" "$(items '.items[] | select(.kind == "agent" and .detail.worker == null) | .detail.pid')" \
   "$(ps -eo pid=,tty=,comm= | awk '$2 != "?" && ($3 == "omp" || $3 == "claude" || $3 == "codex" || $3 == "opencode") { print $1 }' | sort)"
 tern_titles=$(tern ls --json)
 same "agents' names, by Tern pane" \
@@ -132,7 +143,7 @@ same "nothing of the check is left on the wall" \
   "$(jq -r --arg a "${sandboxes[0]}" --arg b "${sandboxes[1]}" --arg c "$container" '[.items[] | select(.name == $a or .name == $b or .name == $c)] | length' <<<"$sight")" 0
 same "Incus instances, as before" "$(incus list --all-projects --format csv --columns n | wc -l)" "$before_incus"
 same "Docker containers, as before" "$(docker ps --all --quiet | wc -l)" "$before_docker"
-same "processes of the check left over" "$(pgrep -fc "$server|sleep 600")" 0
+same "processes of the check left over" "$(pgrep -fc "^$server")" 0
 
 say "$failures failed"
 exit "$((failures > 0))"
