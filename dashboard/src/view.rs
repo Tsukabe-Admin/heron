@@ -10,10 +10,10 @@ use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -42,6 +42,10 @@ const SYSTEM_PORTS: [u16; 13] = [22, 53, 67, 68, 111, 123, 137, 138, 139, 445, 6
 /// How often, in seconds, what an agent changed is read again when its `changes.jsonl` says
 /// nothing new: each read stages the whole project in a temporary index.
 const CHANGES_EVERY: u64 = 10;
+/// Maximum time a view-refresh subprocess (`incus`, `docker`) may run before being killed.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Slice duration when sleeping between `watch()` polls so closed views exit promptly.
+const WATCH_SLICE: Duration = Duration::from_millis(200);
 /// Raised to have what agents changed read again at once.
 static POKED: AtomicU64 = AtomicU64::new(0);
 
@@ -397,12 +401,22 @@ pub fn watch(want: &Want) -> mpsc::UnboundedReceiver<(Want, Seen)> {
                     }
                 }
             }
-            // A view that was closed meanwhile is noticed at the next look: by then at most
-            // one look was made for nothing.
-            thread::sleep(want.period());
+            // A view that was closed meanwhile is noticed within WATCH_SLICE instead of sleeping
+            // for the whole poll period.
+            sleep_while_open(&sender, want.period());
         }
     });
     receiver
+}
+
+/// Sleeps up to `duration` in short slices, returning early once `sender` is closed.
+fn sleep_while_open<T>(sender: &mpsc::UnboundedSender<T>, duration: Duration) {
+    let mut left = duration;
+    while !left.is_zero() && !sender.is_closed() {
+        let step = left.min(WATCH_SLICE);
+        thread::sleep(step);
+        left -= step;
+    }
 }
 
 /// The body of a GET on Incus's own local address. HTTP/1.0, so the answer ends when Incus
@@ -532,28 +546,134 @@ fn entries(printed: &[u8]) -> Vec<Entry> {
     entries
 }
 
+/// Kills and reaps a spawned child if dropped before explicit completion.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn child_mut(&mut self) -> Option<&mut Child> {
+        self.0.as_mut()
+    }
+
+    fn take(&mut self) -> Option<Child> {
+        self.0.take()
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+/// Runs `cmd` with null stdin, draining stdout/stderr on background threads, killing and reaping
+/// the child if it does not finish within `timeout`.
+fn run_bounded(mut cmd: Command, program: &str, timeout: Duration) -> Result<Output> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut guard = ChildGuard::new(cmd.spawn().with_context(|| format!("could not run `{program}`"))?);
+    let child = guard.child_mut().expect("child present");
+    let mut stdout_pipe = child.stdout.take().context("no stdout pipe")?;
+    let mut stderr_pipe = child.stderr.take().context("no stderr pipe")?;
+    let out_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = stdout_pipe.read_to_end(&mut buf);
+        (buf, res)
+    });
+    let err_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = stderr_pipe.read_to_end(&mut buf);
+        (buf, res)
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = guard.child_mut().expect("child present").try_wait()? {
+            guard.take();
+            break status;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            guard.kill_and_wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            bail!("`{program}` timed out after {}s", timeout.as_secs());
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(20)));
+    };
+    let (stdout, out_res) = out_reader.join().unwrap_or_else(|_| (Vec::new(), Ok(0)));
+    let (stderr, err_res) = err_reader.join().unwrap_or_else(|_| (Vec::new(), Ok(0)));
+    out_res?;
+    err_res?;
+    Ok(Output { status, stdout, stderr })
+}
+
 /// The first `FILE_START` bytes of the file `path` of the sandbox `name`, as text when it is.
 fn file_start(name: &str, path: &str) -> Result<Seen> {
-    let mut pull = Command::new("incus")
-        .args(incus::pull_line(name, path, "-")?)
+    let mut cmd = Command::new("incus");
+    cmd.args(incus::pull_line(name, path, "-")?)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("could not run `incus`")?;
-    let mut start = Vec::new();
-    let read = pull.stdout.take().context("no output to read")?;
-    read.take(FILE_START as u64 + 1).read_to_end(&mut start)?;
+        .stderr(Stdio::piped());
+    let mut guard = ChildGuard::new(cmd.spawn().context("could not run `incus`")?);
+    let child = guard.child_mut().expect("child present");
+    let read = child.stdout.take().context("no output to read")?;
+    let mut err_pipe = child.stderr.take();
+    let out_reader = thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut start = Vec::new();
+        read.take(FILE_START as u64 + 1).read_to_end(&mut start)?;
+        Ok(start)
+    });
+    let err_reader = thread::spawn(move || {
+        let mut said = String::new();
+        if let Some(errors) = err_pipe.as_mut() {
+            let _ = errors.read_to_string(&mut said);
+        }
+        said
+    });
+    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    while !out_reader.is_finished() {
+        let now = Instant::now();
+        if now >= deadline {
+            guard.kill_and_wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            bail!("`incus` timed out after {}s", COMMAND_TIMEOUT.as_secs());
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(20)));
+    }
+    let mut start = out_reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("stdout reader panicked"))??;
     let more = start.len() > FILE_START;
     if more {
         // The rest is not wanted; the pull's exit code then says nothing.
-        let _ = pull.kill();
+        if let Some(child) = guard.child_mut() {
+            let _ = child.kill();
+        }
     }
-    let mut said = String::new();
-    if let Some(mut errors) = pull.stderr.take() {
-        let _ = errors.read_to_string(&mut said);
-    }
-    let status = pull.wait()?;
+    let status = loop {
+        if let Some(status) = guard.child_mut().expect("child present").try_wait()? {
+            guard.take();
+            break status;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            guard.kill_and_wait();
+            let _ = err_reader.join();
+            bail!("`incus` timed out after {}s", COMMAND_TIMEOUT.as_secs());
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(20)));
+    };
+    let said = err_reader.join().unwrap_or_default();
     if !more && !status.success() {
         bail!("{}", said.trim().trim_start_matches("Error: "));
     }
@@ -566,11 +686,9 @@ fn file_start(name: &str, path: &str) -> Result<Seen> {
 /// Runs `incus` with `line`, made by `heron_core::incus`: what it printed, or Incus's own words
 /// when it printed nothing and failed. A listing can fail for one entry and still list the rest.
 fn incus_out(line: &[String]) -> Result<Vec<u8>> {
-    let out = Command::new("incus")
-        .args(line)
-        .stdin(Stdio::null())
-        .output()
-        .context("could not run `incus`")?;
+    let mut cmd = Command::new("incus");
+    cmd.args(line);
+    let out = run_bounded(cmd, "incus", COMMAND_TIMEOUT)?;
     if !out.status.success() && out.stdout.is_empty() {
         let said = String::from_utf8_lossy(&out.stderr);
         bail!("{}", said.trim().trim_start_matches("Error: "));
@@ -580,10 +698,9 @@ fn incus_out(line: &[String]) -> Result<Vec<u8>> {
 
 /// The last lines a command prints, on either of its outputs, as plain text.
 fn printed(program: &str, args: &[&str]) -> Result<Vec<String>> {
-    let out = Command::new(program)
-        .args(args)
-        .output()
-        .with_context(|| format!("could not run `{program}`"))?;
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let out = run_bounded(cmd, program, COMMAND_TIMEOUT)?;
     let text = [out.stdout, out.stderr].concat();
     let text = plain(&String::from_utf8_lossy(&text));
     ensure!(out.status.success(), "{}", text.trim().to_owned());
@@ -835,5 +952,30 @@ f\t12\t1795480000\tNotes with\ttab.txt\0d\t4096\t1795480285\tBuild\0f\tx\ty\tbro
         assert_eq!(changed.copy, Some(made));
         let problem = changed.problem.unwrap_or_default();
         assert!(problem.starts_with("What it changed could not be read"), "{problem}");
+    }
+
+    #[test]
+    fn run_bounded_kills_hanging_process_and_captures_output() {
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args(["-c", "printf 'hello\\n'"]);
+        let out = run_bounded(ok_cmd, "sh", Duration::from_secs(2)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"hello\n");
+
+        let mut hang_cmd = Command::new("sh");
+        hang_cmd.args(["-c", "sleep 30"]);
+        let begun = Instant::now();
+        let err = run_bounded(hang_cmd, "sh", Duration::from_millis(100)).unwrap_err();
+        assert!(begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+    }
+
+    #[test]
+    fn sleep_while_open_stops_promptly_when_receiver_closes() {
+        let (sender, receiver) = mpsc::unbounded::<()>();
+        drop(receiver);
+        let begun = Instant::now();
+        sleep_while_open(&sender, Duration::from_secs(15));
+        assert!(begun.elapsed() < Duration::from_millis(500), "{:?}", begun.elapsed());
     }
 }

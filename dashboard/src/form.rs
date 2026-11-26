@@ -30,6 +30,12 @@ const INDENT: f32 = look::S12;
 const CELL_GAP: f32 = look::S12;
 /// The height of a field that takes several lines.
 const AREA_HEIGHT: f32 = 96.0;
+/// Maximum DOM recursion depth while reading HTML forms, so deeply nested tags cannot exhaust stack.
+const MAX_DOM_DEPTH: usize = 64;
+/// Maximum raw `pattern` attribute length (bytes) before JS-to-Rust regex translation.
+const MAX_PATTERN_BYTES: usize = 2048;
+/// Maximum compiled regex size (bytes) accepted for a field `pattern`.
+const MAX_REGEX_SIZE: usize = 256 * 1024;
 
 /// Elements that show nothing.
 const UNSEEN: &[&str] = &[
@@ -182,7 +188,7 @@ impl Form {
             .find(|element| element.value().name() == "form")
             .unwrap_or(top);
         let mut reader = Reader::new(root);
-        reader.walk(root, false);
+        reader.walk(root, false, 0);
         reader.finish()
     }
 
@@ -309,16 +315,19 @@ impl<'a> Reader<'a> {
         self.form
     }
 
-    fn walk(&mut self, parent: ElementRef<'a>, code: bool) {
-        self.walk_except(parent, None, code);
+    fn walk(&mut self, parent: ElementRef<'a>, code: bool, depth: usize) {
+        self.walk_except(parent, None, code, depth);
     }
 
     /// Reads what is inside `parent`, but for `skip`.
-    fn walk_except(&mut self, parent: ElementRef<'a>, skip: Option<ElementRef<'a>>, code: bool) {
+    fn walk_except(&mut self, parent: ElementRef<'a>, skip: Option<ElementRef<'a>>, code: bool, depth: usize) {
+        if depth >= MAX_DOM_DEPTH {
+            return;
+        }
         for child in parent.children() {
             match ElementRef::wrap(child) {
                 Some(element) if Some(element) == skip => {}
-                Some(element) => self.element(element, code),
+                Some(element) => self.element(element, code, depth + 1),
                 None => {
                     if let Node::Text(text) = child.value() {
                         self.push_text(text, code);
@@ -328,18 +337,21 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn element(&mut self, element: ElementRef<'a>, code: bool) {
+    fn element(&mut self, element: ElementRef<'a>, code: bool, depth: usize) {
+        if depth >= MAX_DOM_DEPTH {
+            return;
+        }
         let tag = element.value().name();
         match tag {
             "br" => self.run.push('\n'),
             "hr" => self.flush(),
             "input" | "select" | "textarea" => self.field(element, String::new()),
-            "label" => self.label(element, code),
-            "fieldset" => self.fieldset(element),
-            "legend" => self.heading(element, true),
-            "ul" | "ol" => self.list(element),
+            "label" => self.label(element, code, depth),
+            "fieldset" => self.fieldset(element, depth),
+            "legend" => self.heading(element, true, depth),
+            "ul" | "ol" => self.list(element, depth),
             "pre" => self.pre(element),
-            "table" => self.table(element),
+            "table" => self.table(element, depth),
             "img" => self.picture(element.attr("alt").unwrap_or_default()),
             "svg" => {
                 let title = element
@@ -350,13 +362,13 @@ impl<'a> Reader<'a> {
                 self.picture(label.or(title.as_deref()).unwrap_or_default());
             }
             _ if UNSEEN.contains(&tag) => {}
-            _ if HEADINGS.contains(&tag) => self.heading(element, false),
+            _ if HEADINGS.contains(&tag) => self.heading(element, false, depth),
             _ if BLOCKS.contains(&tag) => {
                 self.flush();
-                self.walk(element, code);
+                self.walk(element, code, depth);
                 self.flush();
             }
-            _ => self.walk(element, code || CODE.contains(&tag)),
+            _ => self.walk(element, code || CODE.contains(&tag), depth),
         }
     }
 
@@ -384,9 +396,12 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn heading(&mut self, element: ElementRef<'a>, legend: bool) {
+    fn heading(&mut self, element: ElementRef<'a>, legend: bool, depth: usize) {
+        if depth >= MAX_DOM_DEPTH {
+            return;
+        }
         self.flush();
-        self.walk(element, false);
+        self.walk(element, false, depth);
         let text = self.take();
         if !text.is_empty() {
             self.form.blocks.push(Block::Heading { text, legend });
@@ -411,10 +426,13 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn list(&mut self, list: ElementRef<'a>) {
+    fn list(&mut self, list: ElementRef<'a>, depth: usize) {
+        if depth >= MAX_DOM_DEPTH {
+            return;
+        }
         self.flush();
         if has_control(list) {
-            self.walk(list, false);
+            self.walk(list, false, depth);
             self.flush();
             return;
         }
@@ -429,17 +447,23 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn fieldset(&mut self, fieldset: ElementRef<'a>) {
+    fn fieldset(&mut self, fieldset: ElementRef<'a>, depth: usize) {
+        if depth >= MAX_DOM_DEPTH {
+            return;
+        }
         self.flush();
         let legend = fieldset.child_elements().find(|child| child.value().name() == "legend");
         if let Some(legend) = legend {
-            self.heading(legend, true);
+            self.heading(legend, true, depth + 1);
         }
-        self.walk_except(fieldset, legend, false);
+        self.walk_except(fieldset, legend, false, depth);
         self.flush();
     }
 
-    fn label(&mut self, label: ElementRef<'a>, code: bool) {
+    fn label(&mut self, label: ElementRef<'a>, code: bool, depth: usize) {
+        if depth >= MAX_DOM_DEPTH {
+            return;
+        }
         // A label that names a control by its id is read with that control. OMP passes over it
         // whole, controls inside included; so does this reader, or the agent would be sent an
         // answer to a field it does not know.
@@ -450,7 +474,7 @@ impl<'a> Reader<'a> {
         }
         let controls: Vec<ElementRef<'a>> = label.descendent_elements().filter(is_control).collect();
         if controls.is_empty() {
-            self.walk(label, code);
+            self.walk(label, code, depth);
             return;
         }
         self.flush();
@@ -462,7 +486,10 @@ impl<'a> Reader<'a> {
 
     /// A table without controls is a table. In one with controls, each row is a line of the
     /// cells' words, followed by the row's controls, each labelled by its cell or its column.
-    fn table(&mut self, table: ElementRef<'a>) {
+    fn table(&mut self, table: ElementRef<'a>, depth: usize) {
+        if depth >= MAX_DOM_DEPTH {
+            return;
+        }
         self.flush();
         let rows: Vec<ElementRef<'a>> = table
             .descendent_elements()
@@ -646,9 +673,14 @@ impl<'a> Reader<'a> {
                         // agent leaves out one it cannot read.
                         pattern: control
                             .attr("pattern")
-                            .filter(|pattern| !pattern.is_empty())
+                            .filter(|pattern| !pattern.is_empty() && pattern.len() <= MAX_PATTERN_BYTES)
                             .and_then(js_pattern)
-                            .and_then(|pattern| Regex::new(&format!("^(?:{pattern})$")).ok()),
+                            .and_then(|pattern| {
+                                regex::RegexBuilder::new(&format!("^(?:{pattern})$"))
+                                    .size_limit(MAX_REGEX_SIZE)
+                                    .build()
+                                    .ok()
+                            }),
                         hint: control.attr("title").map(one_line).filter(|hint| !hint.is_empty()),
                     },
                 }
@@ -1348,11 +1380,14 @@ fn closest<'a>(element: ElementRef<'a>, tag: &str) -> Option<ElementRef<'a>> {
 /// The words of `element` without the controls in it, as a label reads.
 fn words(element: ElementRef<'_>) -> String {
     let mut text = String::new();
-    gather(element, &mut text);
+    gather(element, &mut text, 0);
     tidy(&text)
 }
 
-fn gather(element: ElementRef<'_>, into: &mut String) {
+fn gather(element: ElementRef<'_>, into: &mut String, depth: usize) {
+    if depth >= MAX_DOM_DEPTH {
+        return;
+    }
     for child in element.children() {
         let Some(inner) = ElementRef::wrap(child) else {
             if let Node::Text(text) = child.value() {
@@ -1368,7 +1403,7 @@ fn gather(element: ElementRef<'_>, into: &mut String) {
                 if BLOCKS.contains(&tag) || HEADINGS.contains(&tag) {
                     into.push(' ');
                 }
-                gather(inner, into);
+                gather(inner, into, depth + 1);
             }
         }
     }
@@ -1718,7 +1753,7 @@ fn omp_entity(name: &str) -> Option<char> {
 /// JavaScript's `\s` takes its own spaces, and `[\b]` is a backspace. Nothing when the agent
 /// cannot compile the pattern: it then checks no answer against it.
 fn js_pattern(pattern: &str) -> Option<String> {
-    if !javascript_reads(pattern) {
+    if pattern.len() > MAX_PATTERN_BYTES || !javascript_reads(pattern) {
         return None;
     }
     let mut written = String::with_capacity(pattern.len());
@@ -2440,5 +2475,36 @@ mod tests {
                 (1, "Blue".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn deeply_nested_dom_does_not_overflow_the_stack() {
+        let html = format!("{}<p>deep</p>{}", "<div>".repeat(25_000), "</div>".repeat(25_000));
+        let parsed = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || Form::parse(&html))
+            .expect("a thread")
+            .join();
+        assert!(parsed.is_ok(), "25,000 nested <div>s overflowed");
+    }
+
+    #[test]
+    fn oversized_or_bloated_patterns_are_safely_rejected() {
+        // `\s{5000}` expands JS_SPACES 5000x; size_limit rejects it cleanly instead of allocating megabytes.
+        let form = Form::parse(r#"<input name="x" pattern="\s{5000}">"#);
+        let Some(Field {
+            kind: Kind::Text { pattern, .. },
+            ..
+        }) = form.fields.first()
+        else {
+            panic!("expected text field");
+        };
+        assert!(pattern.is_none());
+        assert!(passes(r"\s{5000}", "not-spaces"));
+
+        // Raw patterns longer than MAX_PATTERN_BYTES are also rejected before compiling.
+        let long = "a".repeat(MAX_PATTERN_BYTES + 1);
+        assert!(js_pattern(&long).is_none());
+        assert!(passes(&long, "anything"));
     }
 }

@@ -24,6 +24,27 @@ const BETWEEN: f32 = look::S12;
 /// end to it a line of a few thousand `>` would use up its stack and end it.
 const DEEPEST: usize = 16;
 
+/// Whether `url` is an `http://` or `https://` web address with a non-empty host and no
+/// whitespace or control characters.
+pub fn is_safe_web_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = url
+        .get(..8)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+        .or_else(|| {
+            url.get(..7)
+                .filter(|scheme| scheme.eq_ignore_ascii_case("http://"))
+                .map(|_| &url[7..])
+        })
+    else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with(['/', '?', '#'])
+}
+
 /// `markdown` drawn in the view, in its full ink; `on_link` is what a click on a link sends.
 pub fn view<'a, Message: 'a>(markdown: &str, on_link: fn(String) -> Message) -> Element<'a, Message> {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
@@ -171,7 +192,9 @@ impl<'a, Message: 'a> Drawing<'a, Message> {
             Tag::Emphasis => self.emphasis += 1,
             Tag::Strong => self.strong += 1,
             Tag::Strikethrough => self.struck += 1,
-            Tag::Link { dest_url, .. } => self.link = Some(dest_url.into_string()),
+            Tag::Link { dest_url, .. } => {
+                self.link = is_safe_web_url(&dest_url).then(|| dest_url.into_string());
+            }
             _ => {}
         }
     }
@@ -187,15 +210,7 @@ impl<'a, Message: 'a> Drawing<'a, Message> {
                     _ => (look::SMALL, look::SMALL_LINE),
                 };
                 if !spans.is_empty() {
-                    self.push(
-                        rich_text(spans)
-                            .size(size)
-                            .line_height(LineHeight::Absolute(line.into()))
-                            .color(ON_VIEW)
-                            .wrapping(Wrapping::WordOrGlyph)
-                            .width(Fill)
-                            .into(),
-                    );
+                    self.push(rich_block(spans, size, line, self.on_link));
                 }
             }
             TagEnd::BlockQuote(_) => {
@@ -332,9 +347,19 @@ impl<'a, Message: 'a> Drawing<'a, Message> {
 
 /// A paragraph: its words wrapped to the room there is.
 fn paragraph<'a, Message: 'a>(spans: Vec<Span<'a, String>>, on_link: fn(String) -> Message) -> Element<'a, Message> {
+    rich_block(spans, look::SMALL, look::SMALL_LINE, on_link)
+}
+
+/// A heading or paragraph block of styled spans with clickable safe links.
+fn rich_block<'a, Message: 'a>(
+    spans: Vec<Span<'a, String>>,
+    size: f32,
+    line: f32,
+    on_link: fn(String) -> Message,
+) -> Element<'a, Message> {
     rich_text(spans)
-        .size(look::SMALL)
-        .line_height(LineHeight::Absolute(look::SMALL_LINE.into()))
+        .size(size)
+        .line_height(LineHeight::Absolute(line.into()))
         .color(ON_VIEW)
         .wrapping(Wrapping::WordOrGlyph)
         .on_link_click(on_link)
@@ -449,5 +474,70 @@ mod tests {
             .unwrap();
         // The whole text; a row and a column for each quote or item; then the words.
         assert_eq!(depths, [2 * DEEPEST + 2; 2]);
+    }
+
+    #[test]
+    fn only_safe_web_urls_are_accepted() {
+        for safe in [
+            "http://example.com",
+            "https://example.com/path?a=1#frag",
+            "HTTP://localhost:8080/status",
+            "Https://sub.domain.test",
+        ] {
+            assert!(is_safe_web_url(safe), "{safe} should be safe");
+        }
+        for rejected in [
+            "",
+            "file:///etc/passwd",
+            "ssh://host",
+            "javascript:alert(1)",
+            "-flag",
+            "--option",
+            "http://",
+            "https://",
+            "http:///path",
+            "https://?query",
+            "https://#frag",
+            "http:// example.com",
+            "https://example.com/with space",
+            "https://example.com/\nline",
+            "https://example.com/\x00nul",
+        ] {
+            assert!(!is_safe_web_url(rejected), "{rejected:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn heading_links_and_unsafe_links_preserve_expected_span_state() {
+        let mut drawing = Drawing::new(|url| url);
+        let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+        // Stop right before TagEnd::Heading to inspect the heading spans built by Drawing.
+        for event in Parser::new_ext("# [Docs](https://example.com/docs)", options) {
+            if matches!(event, Event::End(TagEnd::Heading(_))) {
+                assert_eq!(drawing.spans.len(), 1);
+                let span = &drawing.spans[0];
+                assert_eq!(span.text.as_ref(), "Docs");
+                assert_eq!(span.link.as_deref(), Some("https://example.com/docs"));
+                assert_eq!(span.color, Some(look::YELLOW));
+                assert!(span.underline);
+            }
+            drawing.take(event);
+        }
+        assert_eq!(drawing.levels[0].blocks.len(), 1);
+        assert_eq!(drawn("# [Docs](https://example.com/docs)").children.len(), 1);
+
+        // Unsafe URLs must render as plain text (no yellow, no underline, no link target).
+        let mut unsafe_drawing = Drawing::new(|url| url);
+        for event in Parser::new_ext("[Secret](file:///etc/passwd) [-x](-flag)", options) {
+            if matches!(event, Event::End(TagEnd::Paragraph)) {
+                assert_eq!(unsafe_drawing.spans.len(), 3);
+                for span in &unsafe_drawing.spans {
+                    assert_eq!(span.link, None);
+                    assert_eq!(span.color, Some(ON_VIEW));
+                    assert!(!span.underline);
+                }
+            }
+            unsafe_drawing.take(event);
+        }
     }
 }

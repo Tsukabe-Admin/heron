@@ -22,6 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    os::fd::AsRawFd,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
@@ -139,6 +140,7 @@ const RECOUNTS: usize = 4;
 /// The index, open.
 pub struct Index {
     db: Connection,
+    lock: PathBuf,
 }
 
 /// How far a refresh is, for a progress line on the first one.
@@ -248,11 +250,51 @@ impl Index {
         Some(cache.join("heron/history.db"))
     }
 
-    /// The index at `path`, made when there is none and made again when it has another shape.
+    /// The index at `path`, made when there is none and made again when it has another shape
+    /// or is corrupted.
     pub fn open(path: &Path) -> Result<Index> {
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder).with_context(|| format!("could not make {}", folder.display()))?;
         }
+        match Self::open_inner(path) {
+            Ok(index) => Ok(index),
+            Err(err) if is_corrupt_chain(&err) => {
+                let _ = fs::remove_file(path);
+                let _ = fs::remove_file(sidecar(path, "-wal"));
+                let _ = fs::remove_file(sidecar(path, "-shm"));
+                Self::open_inner(path)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Opens an existing index read-only without taking a write lock. Falls back to `Index::open`
+    /// if the file does not exist yet, has a different schema version, or is corrupted.
+    #[allow(dead_code)]
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Self::open(path);
+        }
+        let Ok(db) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+            return Self::open(path);
+        };
+        if db.busy_timeout(Duration::from_secs(10)).is_err() {
+            drop(db);
+            return Self::open(path);
+        }
+        match db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)) {
+            Ok(version) if version == SCHEMA => Ok(Index {
+                db,
+                lock: lock_path(path),
+            }),
+            _ => {
+                drop(db);
+                Self::open(path)
+            }
+        }
+    }
+
+    fn open_inner(path: &Path) -> Result<Index> {
         // Only the user may read it. SQLite gives its -wal and -shm files the same mode.
         fs::OpenOptions::new()
             .create(true)
@@ -283,12 +325,16 @@ impl Index {
             tx.pragma_update(None, "user_version", SCHEMA)?;
         }
         tx.commit()?;
-        Ok(Index { db })
+        Ok(Index {
+            db,
+            lock: lock_path(path),
+        })
     }
 
     /// Reads what is new in the session files at `places`. `progress` hears of each file read.
     /// The first refresh reads everything and takes seconds; later ones take milliseconds.
     pub fn refresh(&mut self, places: &Places, progress: &mut dyn FnMut(Progress)) -> Result<Changed> {
+        let _lock = acquire_refresh_lock(&self.lock)?;
         let begun = Instant::now();
         let mut changed = Changed::default();
         let mut files = Vec::new();
@@ -513,7 +559,7 @@ impl Index {
              WHERE sp.hour >= ?1 AND sp.hour < ?2 GROUP BY {by}, sp.priced"
         );
         let columns = by.split(',').count();
-        let hours = (hour_of(from), hour_of(to + Duration::from_secs(3599)));
+        let hours = (hour_of(from), hour_of(to) + 1);
         let parents = if group == Group::Session {
             self.parents()?
         } else {
@@ -764,7 +810,7 @@ impl Index {
             tx.commit()?;
             return Ok(FileRead::default());
         }
-        let appending = old.is_some_and(|old| {
+        let can_append = old.is_some_and(|old| {
             old.session.is_some()
                 && old.inode == inode
                 && old.head_hash == head_hash
@@ -772,19 +818,24 @@ impl Index {
                 && size >= old.offset
                 && ends_a_line(&mut file, old.offset)
         });
-        let (mut facts, key, start, new, kin) = match (appending, old) {
-            (true, Some(old)) => {
-                let state: String =
-                    tx.query_row("SELECT state FROM source WHERE path = ?1", [text], |row| row.get(0))?;
-                let facts: Facts = serde_json::from_str(&state).unwrap_or_else(|_| Facts::new(harness, path));
-                (
-                    facts,
-                    old.session.context("a read file without its session")?,
-                    old.offset as u64,
-                    false,
-                    Vec::new(),
-                )
-            }
+        let saved_facts = if can_append {
+            let state: Option<String> = tx
+                .query_row("SELECT state FROM source WHERE path = ?1", [text], |row| row.get(0))
+                .optional()?
+                .flatten();
+            state.and_then(|raw| serde_json::from_str::<Facts>(&raw).ok())
+        } else {
+            None
+        };
+        let appending = saved_facts.is_some();
+        let (mut facts, key, start, new, kin) = match (saved_facts, old) {
+            (Some(facts), Some(old)) => (
+                facts,
+                old.session.context("a read file without its session")?,
+                old.offset as u64,
+                false,
+                Vec::new(),
+            ),
             _ => {
                 let facts = Facts::new(harness, path);
                 let existing: Option<i64> = tx
@@ -1652,6 +1703,51 @@ fn walk_claude(root: &Path, files: &mut Vec<(PathBuf, Harness)>) -> std::io::Res
     Ok(())
 }
 
+fn lock_path(db_path: &Path) -> PathBuf {
+    db_path.with_file_name("history.lock")
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn is_corrupt_chain(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<rusqlite::Error>().is_some_and(|sqlite| {
+            matches!(
+                sqlite.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+            )
+        })
+    })
+}
+
+fn acquire_refresh_lock(lock: &Path) -> Result<File> {
+    if let Some(folder) = lock.parent() {
+        fs::create_dir_all(folder).with_context(|| format!("could not make {}", folder.display()))?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock)
+        .with_context(|| format!("could not open {}", lock.display()))?;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err).with_context(|| format!("could not lock {}", lock.display()));
+        }
+    }
+}
+
 /// One of OMP's stores, opened to read, waiting a while when OMP holds it. A reader of a store
 /// in WAL mode needs its `-wal` and `-shm` files: when OMP has closed the store, SQLite makes
 /// them and leaves them there. Only `immutable` would do without them, which is wrong while
@@ -1762,7 +1858,7 @@ fn fts_query(text: &str) -> Option<String> {
                 Some(word) => (word, "*"),
                 None => (word, ""),
             };
-            let word = word.replace('"', "");
+            let word = word.replace(['"', '\0'], "");
             (!word.is_empty()).then(|| format!("\"{word}\"{start}"))
         })
         .collect();
@@ -1773,7 +1869,7 @@ fn fts_query(text: &str) -> Option<String> {
 pub(super) fn terms(query: &str) -> Vec<String> {
     query
         .split_whitespace()
-        .map(|word| word.trim_end_matches('*').replace('"', ""))
+        .map(|word| word.trim_end_matches('*').replace(['"', '\0'], ""))
         .filter(|word| !word.is_empty())
         .collect()
 }
@@ -2380,5 +2476,102 @@ mod tests {
         assert_eq!(changed.sessions.len(), 4);
         let session = index.session_at(&fixture.omp_main).unwrap().unwrap();
         assert_eq!((session.recap, session.started_by), (None, StartedBy::Heron));
+    }
+
+    #[test]
+    fn corrupt_history_db_is_deleted_and_recreated_on_open() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.index.parent().unwrap()).unwrap();
+        fs::write(&fixture.index, b"not a sqlite database at all").unwrap();
+        fs::write(sidecar(&fixture.index, "-wal"), b"garbage wal").unwrap();
+        fs::write(sidecar(&fixture.index, "-shm"), b"garbage shm").unwrap();
+        let mut index = Index::open(&fixture.index).unwrap();
+        let changed = index.refresh(&fixture.places, &mut |_| {}).unwrap();
+        assert_eq!(changed.sessions.len(), 4);
+        assert_eq!(index.sessions(&Filter::default()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn open_read_only_reads_existing_schema_and_falls_back_when_missing_or_mismatched() {
+        let fixture = Fixture::new();
+        // Missing DB falls back to Index::open and initializes it.
+        let mut ro = Index::open_read_only(&fixture.index).unwrap();
+        ro.refresh(&fixture.places, &mut |_| {}).unwrap();
+        drop(ro);
+
+        // Existing DB with matching schema opens read-only without taking a write lock.
+        let ro = Index::open_read_only(&fixture.index).unwrap();
+        assert!(ro.db.execute("DELETE FROM source", []).is_err());
+        assert_eq!(ro.sessions(&Filter::default()).unwrap().len(), 2);
+        drop(ro);
+
+        // Schema mismatch falls back to Index::open and rebuilds.
+        let rw = Index::open(&fixture.index).unwrap();
+        rw.db.pragma_update(None, "user_version", 99).unwrap();
+        drop(rw);
+        let ro = Index::open_read_only(&fixture.index).unwrap();
+        let version: i64 = ro
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA);
+    }
+
+    #[test]
+    fn concurrent_refreshes_are_serialized_by_flock() {
+        let fixture = Fixture::new();
+        drop(Index::open(&fixture.index).unwrap());
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let path = fixture.index.clone();
+                let places = fixture.places.clone();
+                std::thread::spawn(move || {
+                    let mut index = Index::open(&path).unwrap();
+                    index.refresh(&places, &mut |_| {}).unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let ro = Index::open_read_only(&fixture.index).unwrap();
+        assert_eq!(ro.sessions(&Filter::default()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn corrupt_source_state_falls_back_to_full_reread_without_errors_or_wiped_metadata() {
+        let fixture = Fixture::new();
+        let (mut index, _) = refreshed(&fixture);
+        let before = index.session_at(&fixture.omp_main).unwrap().unwrap();
+        let path = fixture.omp_main.to_str().unwrap().to_owned();
+        index
+            .db
+            .execute("UPDATE source SET state = '{corrupt json' WHERE path = ?1", [&path])
+            .unwrap();
+        fixtures::append(&fixture.omp_main, &format!("{}\n", fixtures::omp_main_more()[0]));
+        index.refresh(&fixture.places, &mut |_| {}).unwrap();
+        let after = index.session_at(&fixture.omp_main).unwrap().unwrap();
+        assert_eq!(after.key, before.key);
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.asked, before.asked);
+        assert_eq!(after.steps, 6);
+        assert!(close(after.usage.cost, 1.0), "{:?}", after.usage);
+    }
+
+    #[test]
+    fn usage_includes_the_hour_of_to_even_right_on_the_hour_and_search_strips_nul() {
+        let fixture = Fixture::new();
+        let (index, _) = refreshed(&fixture);
+        // `omp_main` spend is in hour 2026-11-23T07:00Z; `to` at 07:00:00.500Z must still include hour 7.
+        let from = time_of(iso_ms_of("2026-11-23T07:00:00.000Z"));
+        let to = time_of(iso_ms_of("2026-11-23T07:00:00.500Z"));
+        let rows = index.usage(Group::Session, from, to).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(close(rows[0].usage.cost, 0.76), "{rows:?}");
+
+        assert_eq!(fts_query("gpu\0 dial\0").as_deref(), Some(r#""gpu" "dial""#));
+        assert_eq!(fts_query("\0"), None);
+        assert!(!index.search("dial\0", &Filter::default()).unwrap().is_empty());
+        assert!(index.search("\0", &Filter::default()).unwrap().is_empty());
     }
 }

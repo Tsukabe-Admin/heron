@@ -54,7 +54,7 @@ pub fn price(model: &str) -> Option<Price> {
 /// What `tokens` of `model` cost, in US dollars. Thinking is part of the output.
 pub(super) fn cost(model: &str, tokens: &Tokens) -> Option<f64> {
     let price = price(model)?;
-    let write_5m = tokens.cache_write - tokens.write_1h;
+    let write_5m = tokens.cache_write.saturating_sub(tokens.write_1h).max(0);
     let dollars = tokens.input as f64 * price.input
         + tokens.output as f64 * price.output
         + tokens.cache_read as f64 * price.cache_read
@@ -67,7 +67,18 @@ pub(super) fn cost(model: &str, tokens: &Tokens) -> Option<f64> {
 pub(super) fn is_local(provider: &str) -> bool {
     matches!(
         provider.to_ascii_lowercase().as_str(),
-        "ollama" | "llama.cpp" | "llama-cpp" | "llamacpp" | "lmstudio" | "lm-studio" | "local"
+        "ollama"
+            | "llama.cpp"
+            | "llama-cpp"
+            | "llamacpp"
+            | "lmstudio"
+            | "lm-studio"
+            | "local"
+            | "vllm"
+            | "llama-swap"
+            | "llama_swap"
+            | "llama-server"
+            | "llama_server"
     )
 }
 
@@ -100,7 +111,29 @@ mod tests {
 
     #[test]
     fn models_on_this_pc_cost_nothing() {
-        assert!(is_local("ollama"));
+        for local in [
+            "ollama",
+            "vllm",
+            "vLLM",
+            "llama-swap",
+            "llama_swap",
+            "llama-server",
+            "llama_server",
+        ] {
+            assert!(is_local(local), "{local} should be local");
+        }
         assert!(!is_local("anthropic"));
+    }
+
+    #[test]
+    fn write_5m_clamps_to_zero_when_write_1h_exceeds_cache_write() {
+        let tokens = Tokens {
+            cache_write: 500_000,
+            write_1h: 1_000_000,
+            ..Tokens::default()
+        };
+        // Only 1M * 8.0 / 1M = $8.0, never subtracted for negative write_5m.
+        let dollars = cost("claude-opus-5-5", &tokens).unwrap();
+        assert!((dollars - 8.0).abs() < 1e-9, "{dollars}");
     }
 }

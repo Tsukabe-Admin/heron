@@ -11,6 +11,7 @@ use std::{
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
 };
 
@@ -48,17 +49,33 @@ impl Plans {
 
     /// The plans in `file`. A missing file is written first, with the user's answer.
     pub fn load(file: &Path) -> Result<Plans> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         if !file.exists() {
             if let Some(folder) = file.parent() {
                 fs::create_dir_all(folder).with_context(|| format!("could not make {}", folder.display()))?;
             }
-            let mut new = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(file)
-                .with_context(|| format!("could not write {}", file.display()))?;
-            new.write_all(FIRST.as_bytes())?;
+            let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("plans");
+            let tmp = file.with_file_name(format!(
+                ".{name}.tmp.{}.{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let write_result = (|| -> std::io::Result<()> {
+                let mut new = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                new.write_all(FIRST.as_bytes())?;
+                drop(new);
+                match fs::hard_link(&tmp, file) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                    Err(err) => Err(err),
+                }
+            })();
+            let _ = fs::remove_file(&tmp);
+            write_result.with_context(|| format!("could not write {}", file.display()))?;
         }
         let text = fs::read_to_string(file).with_context(|| format!("could not read {}", file.display()))?;
         Ok(Plans::parse(&text))
@@ -76,7 +93,10 @@ impl Plans {
             let plan = match words.next()? {
                 "per-use" => Plan::PerUse,
                 "plan" => {
-                    let dollars = words.next()?.trim_start_matches('$').parse().ok()?;
+                    let dollars: f64 = words.next()?.trim_start_matches('$').parse().ok()?;
+                    if !dollars.is_finite() || dollars < 0.0 {
+                        return None;
+                    }
                     let name = words.collect::<Vec<_>>().join(" ");
                     Plan::Monthly { name, dollars }
                 }
@@ -223,6 +243,48 @@ mod tests {
             (dials[2].provider.as_str(), dials[2].limit.as_str(), dials[2].used),
             ("muse-code", "300m", Some(0.25))
         );
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn negative_or_non_finite_plan_prices_are_rejected() {
+        let plans = Plans::parse(
+            "anthropic plan NaN Bad\n\
+             openai plan inf Bad\n\
+             google plan -inf Bad\n\
+             deepseek plan -10 Bad\n\
+             xai plan $-5 Bad\n\
+             free plan 0 Free Tier\n",
+        );
+        assert_eq!(plans.0.len(), 1);
+        assert_eq!(
+            plans.of("free"),
+            Some(&Plan::Monthly {
+                name: "Free Tier".into(),
+                dollars: 0.0,
+            })
+        );
+    }
+
+    #[test]
+    fn concurrent_first_load_writes_atomically_without_leaving_temp_files() {
+        let folder = std::env::temp_dir().join(format!("heron-plans-race-{}", heron_core::random_hex(12).unwrap()));
+        let file = folder.join("plans");
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let file = file.clone();
+                std::thread::spawn(move || Plans::load(&file).unwrap())
+            })
+            .collect();
+        for handle in handles {
+            let loaded = handle.join().unwrap();
+            assert!(loaded.of("anthropic").is_some());
+        }
+        let entries: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["plans"]);
         fs::remove_dir_all(&folder).unwrap();
     }
 }
