@@ -40,13 +40,31 @@ pub fn run_env(dir: &Path, args: &[&str], env: &[(&str, &str)], stdin: Option<&[
         command.stdin(Stdio::null());
     }
     let mut child = command.spawn().context("could not run `git`")?;
-    if let Some(bytes) = stdin {
-        use std::io::Write;
-        if let Some(mut pipe) = child.stdin.take() {
-            let _ = pipe.write_all(bytes);
-        }
-    }
-    let out = child.wait_with_output().context("could not wait for `git`")?;
+    let (out, write_err) = if let Some(bytes) = stdin {
+        let pipe = child.stdin.take();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || -> std::io::Result<()> {
+                use std::io::{ErrorKind, Write};
+                if let Some(mut pipe) = pipe
+                    && let Err(err) = pipe.write_all(bytes)
+                    && err.kind() != ErrorKind::BrokenPipe
+                {
+                    return Err(err);
+                }
+                Ok(())
+            });
+            let out = child.wait_with_output();
+            let write_res = match writer.join() {
+                Ok(res) => res,
+                Err(_) => Err(std::io::Error::other("git stdin writer panicked")),
+            };
+            (out, write_res)
+        })
+    } else {
+        (child.wait_with_output(), Ok(()))
+    };
+    write_err.context("could not write to `git` stdin")?;
+    let out = out.context("could not wait for `git`")?;
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
         let said = said.trim();
@@ -156,6 +174,19 @@ mod tests {
         drop(idx);
         let after = text(&repo, &["status", "--porcelain"]).unwrap();
         assert_eq!(before, after, "real git status changed");
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn run_env_pipes_large_stdin_without_deadlock() {
+        let repo = init_repo("large-stdin");
+        let payload = "hello world\n".repeat(30_000); // > 350 KiB
+        assert!(payload.len() > 256 * 1024);
+        let out = run_env(&repo, &["stripspace"], &[], Some(payload.as_bytes())).unwrap();
+        assert_eq!(out, payload.as_bytes());
+        // BrokenPipe when git exits early without reading stdin still surfaces git's error.
+        let err = run_env(&repo, &["--not-a-git-flag"], &[], Some(payload.as_bytes())).unwrap_err();
+        assert!(!err.to_string().is_empty());
         let _ = fs::remove_dir_all(&repo);
     }
 }

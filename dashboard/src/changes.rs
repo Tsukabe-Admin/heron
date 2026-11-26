@@ -5,7 +5,7 @@
 
 use std::{
     collections::HashSet,
-    fs,
+    fs, io,
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -344,6 +344,8 @@ pub fn summary(since: &Since, session_file: Option<&str>, main_repo: Option<&Pat
                 &[
                     "show",
                     "--format=",
+                    "-m",
+                    "--first-parent",
                     "-z",
                     "--numstat",
                     "--no-ext-diff",
@@ -357,6 +359,8 @@ pub fn summary(since: &Since, session_file: Option<&str>, main_repo: Option<&Pat
                 &[
                     "show",
                     "--format=",
+                    "-m",
+                    "--first-parent",
                     "-z",
                     "--name-status",
                     "--no-ext-diff",
@@ -429,6 +433,8 @@ pub fn diff(since: &Since, path: &str, old_path: Option<&str>, max_lines: usize)
             let mut args = vec![
                 "show",
                 "--format=",
+                "-m",
+                "--first-parent",
                 "--no-color",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -446,6 +452,16 @@ pub fn diff(since: &Since, path: &str, old_path: Option<&str>, max_lines: usize)
     Ok(parse_unified(&String::from_utf8_lossy(slice), path, max_lines))
 }
 
+fn remove_if_present(path: &Path, label: &str) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok()
+        && let Err(err) = fs::remove_file(path)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        return Err(err).with_context(|| format!("could not delete {label}"));
+    }
+    Ok(())
+}
+
 /// Undoes one file back to `since`'s base commit (or deletes it when it was newly created).
 pub fn undo(since: &Since, file: &FileSum) -> Result<String> {
     let (folder, base) = match since {
@@ -456,10 +472,7 @@ pub fn undo(since: &Since, file: &FileSum) -> Result<String> {
     let repo_top = PathBuf::from(git::text(folder, &["rev-parse", "--show-toplevel"])?);
     match file.status {
         Status::Added => {
-            let target = repo_top.join(&file.path);
-            if target.exists() {
-                fs::remove_file(&target).with_context(|| format!("could not delete {}", file.path))?;
-            }
+            remove_if_present(&repo_top.join(&file.path), &file.path)?;
             let _ = git::run(
                 &repo_top,
                 &["rm", "-q", "--cached", "--ignore-unmatch", "--", &file.path],
@@ -479,9 +492,8 @@ pub fn undo(since: &Since, file: &FileSum) -> Result<String> {
                 &["restore", &format!("--source={base}"), "--worktree", "--", old],
             )
             .with_context(|| format!("could not put back {old}"))?;
-            let new_target = repo_top.join(&file.path);
-            if new_target.exists() && file.path != old {
-                let _ = fs::remove_file(&new_target);
+            if file.path != old {
+                remove_if_present(&repo_top.join(&file.path), &file.path)?;
             }
             let _ = git::run(
                 &repo_top,
@@ -1098,5 +1110,73 @@ mod tests {
 
         let bin = parse_unified("Binary files a/x.png and b/x.png differ\n", "x.png", 10);
         assert!(bin.binary);
+    }
+
+    #[test]
+    fn undo_deletes_dangling_symlinks_for_added_and_renamed() {
+        use std::os::unix::fs::symlink;
+
+        let repo = init_repo("dangling-symlink");
+        // 1. Added dangling symlink
+        let added_link = repo.join("dangling.lnk");
+        symlink("nonexistent-target", &added_link).unwrap();
+        let since = Since::LastCommit { folder: repo.clone() };
+        let sum = summary(&since, None, None).unwrap();
+        let added = sum.files.iter().find(|f| f.path == "dangling.lnk").unwrap();
+        assert_eq!(added.status, Status::Added);
+        undo(&since, added).unwrap();
+        assert!(fs::symlink_metadata(&added_link).is_err());
+
+        // 2. Renamed to a dangling symlink
+        fs::remove_file(repo.join("a.txt")).unwrap();
+        let renamed_link = repo.join("moved.lnk");
+        symlink("nonexistent-target-2", &renamed_link).unwrap();
+        let renamed = FileSum {
+            path: "moved.lnk".to_owned(),
+            old_path: Some("a.txt".to_owned()),
+            status: Status::Renamed,
+            added: None,
+            removed: None,
+            its_own: true,
+        };
+        undo(&since, &renamed).unwrap();
+        assert!(fs::symlink_metadata(&renamed_link).is_err());
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn merge_commit_summary_and_diff_use_first_parent() {
+        let repo = init_repo("merge-commit");
+        git::run(&repo, &["checkout", "-q", "-b", "feature"]).unwrap();
+        fs::write(repo.join("feat.txt"), "feature line\n").unwrap();
+        git::run(&repo, &["add", "feat.txt"]).unwrap();
+        git::run(&repo, &["commit", "-q", "-m", "feature commit"]).unwrap();
+
+        git::run(&repo, &["checkout", "-q", "main"]).unwrap();
+        git::run(&repo, &["merge", "--no-ff", "-q", "-m", "merge feature", "feature"]).unwrap();
+        let merge_sha = git::text(&repo, &["rev-parse", "HEAD"]).unwrap();
+
+        let since = Since::Commit {
+            folder: repo.clone(),
+            sha: merge_sha,
+        };
+        let sum = summary(&since, None, None).unwrap();
+        assert_eq!(sum.files.len(), 1);
+        assert_eq!(sum.files[0].path, "feat.txt");
+        assert_eq!(sum.files[0].status, Status::Added);
+
+        let d = diff(&since, "feat.txt", None, DEFAULT_CAP).unwrap();
+        let added: Vec<&str> = d
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter(|l| l.kind == LineKind::Added)
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(added, ["feature line"]);
+
+        let _ = fs::remove_dir_all(&repo);
     }
 }

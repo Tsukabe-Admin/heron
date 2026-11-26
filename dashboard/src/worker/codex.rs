@@ -141,7 +141,14 @@ impl Codex {
             }
             // The turn ended before the words reached it: they begin the next.
             (Pending::Steer(text), Some(_)) => vec![self.turn_start(&text)],
-            (Pending::Turn | Pending::Other, Some(why)) => {
+            (Pending::Turn, Some(why)) => {
+                report.said = Some(format!("Codex refused it: {why}"));
+                if report.phase == Phase::Starting {
+                    report.enter(Phase::Waiting, now);
+                }
+                Vec::new()
+            }
+            (Pending::Other, Some(why)) => {
                 report.said = Some(format!("Codex refused it: {why}"));
                 Vec::new()
             }
@@ -720,5 +727,31 @@ mod tests {
         codex.hear(&empty, &mut report, 12);
         assert!(matches!(&report.asks[0].prompt, Prompt::Confirm { message, .. }
                 if message == "It names nothing more that it would be let do."));
+    }
+
+    #[test]
+    fn turn_start_refusal_while_starting_enters_waiting() {
+        let (mut codex, mut report) = (codex(), report());
+        codex.open("say hi", &mut report, 100);
+        codex.hear(&json!({"id": 1, "result": {}}), &mut report, 101);
+        codex.hear(
+            &json!({"id": 2, "result": {"account": null, "requiresOpenaiAuth": false}}),
+            &mut report,
+            102,
+        );
+        codex.hear(
+            &json!({"id": 3, "result": {"thread": {"id": "th_1"}}}),
+            &mut report,
+            103,
+        );
+        assert_eq!(report.phase, Phase::Starting);
+        let outs = codex.hear(
+            &json!({"id": 4, "error": {"code": -32000, "message": "model not found"}}),
+            &mut report,
+            104,
+        );
+        assert!(outs.is_empty());
+        assert_eq!((report.phase, report.since), (Phase::Waiting, 104));
+        assert_eq!(report.said.as_deref(), Some("Codex refused it: model not found"));
     }
 }

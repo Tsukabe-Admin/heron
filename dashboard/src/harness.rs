@@ -9,9 +9,13 @@ use std::{
     env,
     ffi::OsStr,
     fmt, fs,
+    io::Read,
     os::unix::fs::PermissionsExt,
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -158,21 +162,70 @@ impl Harness {
     pub fn models(self) -> Result<Vec<String>> {
         match self {
             Harness::Omp => {
-                let out = Command::new("omp")
-                    .args(["models", "--json"])
-                    .stdin(Stdio::null())
-                    .output()
-                    .context("could not run omp")?;
-                if !out.status.success() {
-                    bail!("omp models failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-                }
-                omp_models(&out.stdout)
+                let mut cmd = Command::new("omp");
+                cmd.args(["models", "--json"]);
+                omp_models_by(cmd, OMP_MODELS_TIMEOUT)
             }
             Harness::Claude => crate::worker::claude_models(),
             Harness::Codex => crate::sources::ollama::tool_models(),
             Harness::Opencode => crate::worker::opencode_models(),
         }
     }
+}
+
+const OMP_MODELS_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn omp_models_by(mut command: Command, patience: Duration) -> Result<Vec<String>> {
+    let mut guard = ChildGuard(Some(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("could not run omp")?,
+    ));
+    let child = guard.0.as_mut().expect("child present");
+    let mut stdout = child.stdout.take().context("omp has no stdout")?;
+    let mut stderr = child.stderr.take().context("omp has no stderr")?;
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = out_tx.send(buf);
+    });
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        let _ = err_tx.send(buf);
+    });
+    let deadline = Instant::now() + patience;
+    let status = loop {
+        if let Some(status) = child.try_wait().context("could not wait for omp")? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            bail!("omp models did not answer in time");
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    let stdout = out_rx.recv_timeout(Duration::from_millis(200)).unwrap_or_default();
+    let stderr = err_rx.recv_timeout(Duration::from_millis(200)).unwrap_or_default();
+    if !status.success() {
+        bail!("omp models failed: {}", String::from_utf8_lossy(&stderr).trim());
+    }
+    omp_models(&stdout)
 }
 
 impl fmt::Display for Harness {
@@ -296,5 +349,27 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(offered, [Harness::Claude, Harness::Opencode]);
         assert_eq!(Harness::installed_on(OsStr::new("")), []);
+    }
+
+    #[test]
+    fn omp_models_by_parses_output_reports_errors_and_times_out() {
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args([
+            "-c",
+            r#"printf '{"models":[{"kind":"chat","selector":"openai/gpt-5"}]}'"#,
+        ]);
+        assert_eq!(omp_models_by(ok_cmd, Duration::from_secs(2)).unwrap(), ["openai/gpt-5"]);
+
+        let mut err_cmd = Command::new("sh");
+        err_cmd.args(["-c", "echo 'bad flag' >&2; exit 2"]);
+        let err = omp_models_by(err_cmd, Duration::from_secs(2)).unwrap_err();
+        assert!(format!("{err:#}").contains("bad flag"), "{err:#}");
+
+        let mut hang_cmd = Command::new("sh");
+        hang_cmd.args(["-c", "exec sleep 30"]);
+        let start = Instant::now();
+        let err = omp_models_by(hang_cmd, Duration::from_millis(100)).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
+        assert!(format!("{err:#}").contains("did not answer in time"), "{err:#}");
     }
 }

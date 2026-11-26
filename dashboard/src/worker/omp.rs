@@ -88,6 +88,9 @@ impl Report {
                 }
                 if frame["success"] == false && frame["id"] != "state" {
                     self.said = Some(format!("OMP refused it: {}", text(&frame["error"])));
+                    if frame["id"] == "task" && self.phase == Phase::Starting {
+                        self.enter(Phase::Waiting, now);
+                    }
                 }
             }
             "extension_ui_request" => {
@@ -215,5 +218,17 @@ mod tests {
             }),
             [json!({"type": "extension_ui_response", "id": "f1", "data": {"colour": "blue"}})]
         );
+    }
+
+    #[test]
+    fn task_refusal_while_starting_enters_waiting() {
+        let mut report = report();
+        assert_eq!(report.phase, Phase::Starting);
+        assert!(report.absorb(
+            &json!({"type": "response", "id": "task", "command": "prompt", "success": false, "error": "no provider"}),
+            105
+        ));
+        assert_eq!((report.phase, report.since), (Phase::Waiting, 105));
+        assert_eq!(report.said.as_deref(), Some("OMP refused it: no provider"));
     }
 }

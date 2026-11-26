@@ -8,8 +8,9 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::{BufRead, BufReader},
-    sync::Mutex,
+    io::{self, BufRead, BufReader},
+    process::Child,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -298,6 +299,9 @@ fn asked(item: &Item, ask: &Ask) -> Notice {
 /// The notification shown last in each slot (`Notice::slot`): the next one in it takes its place,
 /// so that an agent, or one card's warning, has one notification at a time.
 static SHOWN: Mutex<BTreeMap<String, Shown>> = Mutex::new(BTreeMap::new());
+/// Per-slot serialization lock so two rapid notices in the same slot never race between killing
+/// the prior waiter, spawning `notify-send`, and recording the new `Shown` entry.
+static SLOTS: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
 
 /// A notification shown, and the `notify-send` still waiting on its click, if one is.
 #[derive(Clone, Copy)]
@@ -309,32 +313,54 @@ struct Shown {
 /// Shows `notice` and waits until it is clicked or closed, or another in the same slot takes its
 /// place. Says whether its "Open" was clicked.
 pub fn show(notice: &Notice) -> Result<bool> {
+    show_in(&SLOTS, &SHOWN, notice, |args| feed::start("notify-send", args))
+}
+
+fn show_in(
+    slots: &Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    shown_map: &Mutex<BTreeMap<String, Shown>>,
+    notice: &Notice,
+    start: impl FnOnce(&[&str]) -> io::Result<Child>,
+) -> Result<bool> {
+    // Serialize replacement per slot before killing/spawning so concurrent calls for the same slot
+    // never spawn out of order or leak a `notify-send` child.
+    let slot_lock = {
+        let mut slots = slots.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            slots
+                .entry(notice.slot.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    };
+    let slot_guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+
     // The desktop keeps a notification until it is cleared away, and `notify-send` waits as long:
     // the one waiting on the notification this one replaces stops, and this one takes its clicks.
-    // It is marked as replaced first, so that its own thread knows it did not fail.
-    let before = SHOWN.lock().ok().and_then(|mut shown| {
+    // Clear `waiting` and send `SIGTERM` while holding `shown_map` so the owning thread cannot reap
+    // `pid` with `child.wait()` before the signal is sent.
+    let before = shown_map.lock().ok().and_then(|mut shown| {
         shown.get_mut(&notice.slot).map(|shown| {
             let was = *shown;
-            shown.waiting = None;
+            if let Some(pid) = shown.waiting.take() {
+                // SAFETY: kill takes two numbers and touches no memory. `waiting` is cleared
+                // while holding `shown_map` before the owning thread can call `child.wait()`, so
+                // `pid` is guaranteed to be an unreaped child of this process.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+            }
             was
         })
     });
-    if let Some(pid) = before.and_then(|shown| shown.waiting) {
-        // SAFETY: kill takes two numbers and touches no memory. A waiting process's number is
-        // cleared as soon as it has been waited for, so it is still its own, short of a process
-        // that ended in the same instant and a number the system gave out again since.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    }
+
     let args = command(notice, before.map(|shown| shown.number));
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     // Ends with the window, like a feed, so that none is left waiting.
-    let mut child = feed::start("notify-send", &args).context("could not run notify-send")?;
+    let mut child = start(&args).context("could not run notify-send")?;
     let pid = child.id();
     let printed = child.stdout.take().context("notify-send printed nothing")?;
     // First the notification's number, then the action clicked, if one is.
     let mut lines = BufReader::new(printed).lines().map_while(Result::ok);
     let number = lines.next().and_then(|line| line.trim().parse().ok());
-    if let (Some(number), Ok(mut shown)) = (number, SHOWN.lock()) {
+    if let (Some(number), Ok(mut shown)) = (number, shown_map.lock()) {
         shown.insert(
             notice.slot.clone(),
             Shown {
@@ -343,11 +369,13 @@ pub fn show(notice: &Notice) -> Result<bool> {
             },
         );
     }
+    drop(slot_guard);
+
     let opened = lines.any(|line| matches!(line.trim(), "default" | "open"));
-    let status = child.wait()?;
-    // Stopped because another took its place: not a failure; clicked only if it was before.
+    // Clear `waiting` under `shown_map` BEFORE `child.wait()` reaps `pid` so a replacer never
+    // signals a recycled PID.
     let replaced = number.is_some()
-        && match SHOWN.lock() {
+        && match shown_map.lock() {
             Ok(mut shown) => match shown.get_mut(&notice.slot) {
                 Some(shown) if shown.waiting == Some(pid) => {
                     shown.waiting = None;
@@ -357,6 +385,7 @@ pub fn show(notice: &Notice) -> Result<bool> {
             },
             Err(_) => false,
         };
+    let status = child.wait()?;
     if replaced {
         return Ok(opened);
     }
@@ -811,5 +840,52 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[test]
+    fn rapid_same_slot_notices_serialize_and_clear_waiting_before_reap() {
+        let slots = Arc::new(Mutex::new(BTreeMap::new()));
+        let shown = Arc::new(Mutex::new(BTreeMap::new()));
+        let notice = Notice {
+            item: "a1".to_owned(),
+            slot: "a1".to_owned(),
+            title: "Hello".to_owned(),
+            body: "World".to_owned(),
+        };
+
+        // 1. A notice that exits cleanly on its own clears `waiting` before reaping so a follow-up
+        //    replaces its notification id without sending SIGTERM to an already-exited PID.
+        let opened = show_in(&slots, &shown, &notice, |_| {
+            feed::start("sh", &["-c", "echo 42; echo open"])
+        })
+        .unwrap();
+        assert!(opened);
+        let entry = *shown.lock().unwrap().get("a1").unwrap();
+        assert_eq!(entry.number, 42);
+        assert_eq!(entry.waiting, None);
+
+        // 2. Two rapid concurrent notices for the same slot serialize cleanly: the second waits for
+        //    the first to register id 101, sends `--replace-id=101`, and stops the first waiter.
+        let (first_started_tx, first_started_rx) = std::sync::mpsc::channel();
+        let slots1 = Arc::clone(&slots);
+        let shown1 = Arc::clone(&shown);
+        let notice1 = notice.clone();
+        let t1 = std::thread::spawn(move || {
+            show_in(&slots1, &shown1, &notice1, |_| {
+                let child = feed::start("sh", &["-c", "sleep 0.05; echo 101; exec sleep 30"]);
+                let _ = first_started_tx.send(());
+                child
+            })
+        });
+        first_started_rx.recv().unwrap();
+        let mut saw_replace_arg = false;
+        let t2 = show_in(&slots, &shown, &notice, |args| {
+            saw_replace_arg = args.contains(&"--replace-id=101");
+            feed::start("sh", &["-c", "echo 102; echo open"])
+        });
+        assert!(saw_replace_arg, "second call should wait for first and replace id 101");
+        assert!(t2.unwrap());
+        assert!(!t1.join().unwrap().unwrap());
+        assert_eq!(shown.lock().unwrap().get("a1").unwrap().number, 102);
     }
 }

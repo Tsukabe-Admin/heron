@@ -456,6 +456,23 @@ pub fn finish_in(
     result
 }
 
+/// Ensures the copy's worktree is still on its own `copy.branch` (not detached or switched).
+fn ensure_on_copy_branch(copy: &Copy) -> Result<()> {
+    match git::text(&copy.path, &["symbolic-ref", "--short", "-q", "HEAD"]) {
+        Ok(branch) if branch == copy.branch => Ok(()),
+        Ok(other) => bail!(
+            "The copy is on branch {other} instead of {}; switch it back to {} before finishing.",
+            copy.branch,
+            copy.branch
+        ),
+        Err(_) => bail!(
+            "The copy has a detached HEAD instead of being on branch {}; switch it back to {} before finishing.",
+            copy.branch,
+            copy.branch
+        ),
+    }
+}
+
 /// Commits any uncommitted work in `copy.path` using the task's first line.
 fn commit_leftovers(copy: &Copy, task: &str) -> Result<()> {
     let status = git::text(&copy.path, &["status", "--porcelain"])?;
@@ -478,6 +495,7 @@ fn commit_leftovers(copy: &Copy, task: &str) -> Result<()> {
 }
 
 fn bring_in(copy: &Copy, task: &str, rec_dir: &Path, end_agent: impl FnOnce() -> Result<()>) -> Result<Outcome> {
+    ensure_on_copy_branch(copy)?;
     commit_leftovers(copy, task)?;
     let target = git::text(&copy.repo, &["symbolic-ref", "--short", "-q", "HEAD"])
         .context("Your folder is not on a branch; switch to one first.")?;
@@ -520,22 +538,27 @@ fn bring_in(copy: &Copy, task: &str, rec_dir: &Path, end_agent: impl FnOnce() ->
             )
         })?;
     }
-    end_agent()?;
-    remove_worktree(&copy.repo, &copy.path)?;
-    let _ = git::run(&copy.repo, &["branch", "-d", &copy.branch]);
     let mut done = copy.clone();
     done.finished = Some(Finished::BroughtIn {
         into: target.clone(),
         commits,
     });
     save_in(rec_dir, &done)?;
-    Ok(Outcome::Done(format!(
+    end_agent()?;
+    let mut message = format!(
         "Brought in: {files} files, {commits} commits, into {target} in {}.",
         crate::look::short_path(&copy.repo.to_string_lossy())
-    )))
+    );
+    if let Err(error) = remove_worktree(&copy.repo, &copy.path) {
+        message.push_str(&format!(" Warning: {error:#}."));
+    } else {
+        let _ = git::run(&copy.repo, &["branch", "-d", &copy.branch]);
+    }
+    Ok(Outcome::Done(message))
 }
 
 fn keep_branch(copy: &Copy, task: &str, rec_dir: &Path, end_agent: impl FnOnce() -> Result<()>) -> Result<Outcome> {
+    ensure_on_copy_branch(copy)?;
     commit_leftovers(copy, task)?;
     end_agent()?;
     remove_worktree(&copy.repo, &copy.path)?;
@@ -814,6 +837,60 @@ mod tests {
         let outcome = finish_in(&copy, Finish::BringIn, "Greet", &rec, || Ok(()));
         let error = outcome.expect_err("a failed merge was taken for a conflict");
         assert!(format!("{error:#}").contains("Could not merge other"), "{error:#}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bring_in_and_keep_branch_refuse_detached_head_or_wrong_branch() {
+        let (base, repo, parent) = temp_dirs("branch-guard");
+        let (rec, wt) = (parent.join("records"), parent.join("copies"));
+        let copy = make_in("ab12cd34", &repo, "Guard", &rec, &wt).unwrap();
+        fs::write(copy.path.join("dirty.txt"), "unsaved\n").unwrap();
+
+        // 1. Detached HEAD in copy.path: both BringIn and KeepBranch bail before committing or removing.
+        git::run(&copy.path, &["checkout", "--detach", "-q", "HEAD"]).unwrap();
+        for how in [Finish::BringIn, Finish::KeepBranch] {
+            let err = finish_in(&copy, how, "Guard", &rec, || Ok(())).unwrap_err();
+            assert!(format!("{err:#}").contains("detached HEAD"), "{err:#}");
+            assert!(copy.path.exists());
+            assert!(!git::text(&copy.path, &["status", "--porcelain"]).unwrap().is_empty());
+        }
+
+        // 2. Switched branch in copy.path: both BringIn and KeepBranch bail before committing or removing.
+        git::run(&copy.path, &["switch", "-q", "-c", "other-branch"]).unwrap();
+        for how in [Finish::BringIn, Finish::KeepBranch] {
+            let err = finish_in(&copy, how, "Guard", &rec, || Ok(())).unwrap_err();
+            assert!(format!("{err:#}").contains("other-branch"), "{err:#}");
+            assert!(copy.path.exists());
+            assert!(!git::text(&copy.path, &["status", "--porcelain"]).unwrap().is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bring_in_saves_finished_record_even_if_worktree_removal_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (base, repo, parent) = temp_dirs("rm-warn");
+        let (rec, wt) = (parent.join("records"), parent.join("copies"));
+        let copy = make_in("ab12cd34", &repo, "Warn", &rec, &wt).unwrap();
+        fs::write(copy.path.join("greet.txt"), "hi!\n").unwrap();
+
+        // Make `wt` read-only so `git worktree remove` cannot unlink `copy.path`.
+        fs::set_permissions(&wt, fs::Permissions::from_mode(0o555)).unwrap();
+        let outcome = finish_in(&copy, Finish::BringIn, "Warn", &rec, || Ok(()));
+        fs::set_permissions(&wt, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let outcome = outcome.expect("bring_in should still succeed with a warning");
+        assert!(
+            matches!(&outcome, Outcome::Done(msg) if msg.contains("Brought in:") && msg.contains("Warning:")),
+            "{outcome:?}"
+        );
+        assert!(repo.join("greet.txt").is_file());
+        let saved = records_in(&rec).into_iter().find(|r| r.id == copy.id).unwrap();
+        assert!(matches!(saved.finished, Some(Finished::BroughtIn { commits: 1, .. })));
+
         let _ = fs::remove_dir_all(&base);
     }
 }

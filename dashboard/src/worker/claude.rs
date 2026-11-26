@@ -246,7 +246,9 @@ impl Speaker for Claude {
             "control_response" if frame["response"]["request_id"] == "init" => {
                 if frame["response"]["subtype"] == "error" {
                     let why = frame["response"]["error"].as_str().unwrap_or_default();
-                    report.said = Some(format!("Claude Code refused to start: {why}"));
+                    let message = format!("Claude Code refused to start: {why}");
+                    report.said = Some(message.clone());
+                    return vec![Out::Quit(message)];
                 }
                 report.enter(Phase::Working, now);
                 return vec![Self::user(&self.task)];
@@ -395,27 +397,48 @@ fn listed_models(answer: &Value) -> Result<Vec<String>> {
         .collect())
 }
 
+struct ChildGuard(Option<std::process::Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// Runs `command` with `input` on its standard input, closed after, and gives back the lines it
-/// printed by the time it ends, or `patience` is over and it is ended.
+/// printed up through the `control_response` line, or `patience` is over and it is ended.
 pub(crate) fn run(mut command: Command, input: &str, patience: Duration) -> Result<Vec<String>> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes())?;
+    let mut guard = ChildGuard(Some(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?,
+    ));
+    let child = guard.0.as_mut().expect("child present");
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(err) = stdin.write_all(input.as_bytes())
+        && err.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(err.into());
     }
     let output = child.stdout.take().context("it has no output")?;
     let (lines, read) = mpsc::channel();
     thread::spawn(move || {
-        let printed: Vec<String> = BufReader::new(output).lines().map_while(Result::ok).collect();
+        let mut printed = Vec::new();
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            let done = serde_json::from_str::<Value>(&line).is_ok_and(|frame| frame["type"] == "control_response");
+            printed.push(line);
+            if done {
+                break;
+            }
+        }
         let _ = lines.send(printed);
     });
-    let printed = read.recv_timeout(patience);
-    let _ = child.kill();
-    let _ = child.wait();
-    printed.context("it did not answer in time")
+    read.recv_timeout(patience).context("it did not answer in time")
 }
 
 #[cfg(test)]
@@ -744,5 +767,44 @@ mod tests {
         );
         assert_eq!((report.phase, report.since), (Phase::Waiting, 105));
         assert_eq!(report.said, Some(format!("It stopped on an error: {why}")));
+    }
+
+    #[test]
+    fn init_control_response_error_quits_without_sending_task() {
+        let (mut claude, mut report) = (claude(Path::new("/nowhere")), report());
+        claude.open("say hi", &mut report, 100);
+        let refused = json!({"type": "control_response", "response": {"subtype": "error", "request_id": "init",
+            "error": "not logged in"}});
+        let outs = claude.hear(&refused, &mut report, 101);
+        assert_eq!(
+            outs,
+            [Out::Quit("Claude Code refused to start: not logged in".to_owned())]
+        );
+        assert_eq!(report.phase, Phase::Starting);
+        assert_eq!(
+            report.said.as_deref(),
+            Some("Claude Code refused to start: not logged in")
+        );
+    }
+
+    #[test]
+    fn run_stops_at_control_response_and_reaps_child_even_on_epipe() {
+        // 1. Stops reading stdout as soon as `control_response` arrives, without waiting for EOF.
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"echo '{"type":"control_response","response":{"subtype":"success"}}'; sleep 30"#,
+        ]);
+        let start = std::time::Instant::now();
+        let printed = run(cmd, "hello\n", Duration::from_secs(5)).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
+        assert_eq!(printed.len(), 1);
+
+        // 2. BrokenPipe on stdin still kills/reaps cleanly and returns whatever was printed (or empty).
+        let mut closed_stdin = Command::new("sh");
+        closed_stdin.args(["-c", "exec <&-; exit 1"]);
+        let big_input = "x".repeat(512 * 1024);
+        let lines = run(closed_stdin, &big_input, Duration::from_secs(2)).unwrap();
+        assert!(lines.is_empty());
     }
 }

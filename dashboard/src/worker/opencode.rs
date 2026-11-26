@@ -32,7 +32,7 @@ const ASK_FIRST: [&str; 2] = ["shell", "edit"];
 const DECISIONS: [(&str, &str); 2] = [("Yes, this once", "once"), ("No", "reject")];
 /// How long a call may take to be taken, and to be answered.
 const CONNECTING: Duration = Duration::from_secs(2);
-const ANSWERING: Duration = Duration::from_secs(30);
+const ANSWERING: Duration = Duration::from_secs(4);
 /// The most bytes read from one answer.
 const MAX_BODY: u64 = 16 * 1024 * 1024;
 /// How long it may take to start and list its models.
@@ -276,6 +276,9 @@ impl Speaker for Opencode {
             },
             "prompt" if !fine => {
                 report.said = Some(format!("opencode refused it: {}", refusal(status, body)));
+                if report.phase == Phase::Starting {
+                    report.enter(Phase::Waiting, now);
+                }
                 Vec::new()
             }
             _ => Vec::new(),
@@ -887,5 +890,20 @@ mod tests {
             chat_models(&listed),
             ["google/gemini-3.5-flash", "opencode/flint-40b-free"]
         );
+    }
+
+    #[test]
+    fn prompt_refusal_while_starting_enters_waiting() {
+        let (mut opencode, mut report) = (opencode(), report());
+        opencode.open("say hi", &mut report, 100);
+        let made = answer_frame("session", 200, json!({"data": {"id": "ses_1"}}));
+        opencode.hear(&made, &mut report, 101);
+        assert_eq!(report.phase, Phase::Starting);
+
+        let refused = answer_frame("prompt", 400, json!({"message": "unknown model"}));
+        let outs = opencode.hear(&refused, &mut report, 102);
+        assert!(outs.is_empty());
+        assert_eq!((report.phase, report.since), (Phase::Waiting, 102));
+        assert_eq!(report.said.as_deref(), Some("opencode refused it: unknown model"));
     }
 }

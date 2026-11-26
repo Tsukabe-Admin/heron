@@ -4,7 +4,11 @@
 //! go of it as soon as nothing is in use, the switch at the foot of the wall is turned off, or
 //! the window closes. Only sleep is held off: the screen still goes dark and locks.
 
-use std::{io, process::Child};
+use std::{
+    io,
+    process::Child,
+    time::{Duration, Instant},
+};
 
 use crate::{look, sources::feed};
 
@@ -12,6 +16,8 @@ use crate::{look, sources::feed};
 const NAMED: usize = 3;
 /// How many characters of each name it keeps.
 const NAME: usize = 40;
+/// How long to wait before trying again after starting `systemd-inhibit` failed.
+const RETRY: Duration = Duration::from_secs(10);
 
 /// The lock, while it is held.
 #[derive(Default)]
@@ -20,6 +26,8 @@ pub struct Awake {
     names: Vec<String>,
     /// The program that holds the lock: while it runs, the PC does not sleep.
     lock: Option<Child>,
+    /// When starting `systemd-inhibit` last failed, so missing/broken tools are not spammed.
+    failed_at: Option<Instant>,
     /// Whether the lock is really taken. Off in tests, which only see what it would say.
     real: bool,
 }
@@ -30,8 +38,20 @@ impl Awake {
         Self {
             names: Vec::new(),
             lock: None,
+            failed_at: None,
             real: true,
         }
+    }
+
+    /// Checks whether a held lock process is still running, clearing it if it has exited.
+    pub fn alive(&mut self) -> bool {
+        if let Some(child) = self.lock.as_mut()
+            && !matches!(child.try_wait(), Ok(None))
+        {
+            self.lock = None;
+            self.names.clear();
+        }
+        self.is_held()
     }
 
     /// Whether the lock is held for these things in use, by name, already.
@@ -45,15 +65,39 @@ impl Awake {
     /// it was taken. Called on the window's own thread: the kernel ends the lock's program when
     /// the thread that started it ends, and that thread lives as long as the window.
     pub fn keep(&mut self, names: Vec<String>) -> io::Result<()> {
-        let held = self.is_held();
-        self.names = names;
-        match turn(held, !self.names.is_empty()) {
+        self.keep_with(names, |args| feed::start("systemd-inhibit", args))
+    }
+
+    fn keep_with(&mut self, names: Vec<String>, start: impl FnOnce(&[&str]) -> io::Result<Child>) -> io::Result<()> {
+        let held = self.alive();
+        match turn(held, !names.is_empty()) {
             Some(true) if self.real => {
-                let args = command(&why(&self.names));
-                self.lock = Some(feed::start("systemd-inhibit", &args.each_ref().map(String::as_str))?);
+                if self.failed_at.is_some_and(|at| at.elapsed() < RETRY) {
+                    return Ok(());
+                }
+                let args = command(&why(&names));
+                match start(&args.each_ref().map(String::as_str)) {
+                    Ok(child) => {
+                        self.failed_at = None;
+                        self.lock = Some(child);
+                        self.names = names;
+                    }
+                    Err(err) => {
+                        self.failed_at = Some(Instant::now());
+                        return Err(err);
+                    }
+                }
             }
-            Some(false) => self.release(),
-            _ => {}
+            Some(true) => self.names = names,
+            Some(false) => {
+                self.release();
+                self.failed_at = None;
+                self.names = names;
+            }
+            None if !names.is_empty() => {
+                self.names = names;
+            }
+            None => {}
         }
         Ok(())
     }
@@ -146,5 +190,65 @@ mod tests {
         assert!(!awake.is_for(["Tidy the notes", "debian-13-ab12cd"].into_iter()));
         awake.keep(Vec::new()).unwrap();
         assert!(!awake.is_held());
+    }
+
+    #[test]
+    fn exited_lock_is_cleared_by_alive_and_reacquired() {
+        let mut awake = Awake::real();
+        awake
+            .keep_with(vec!["agent 1".to_owned()], |_| feed::start("sh", &["-c", "exit 0"]))
+            .unwrap();
+        // Wait for the short-lived child to exit.
+        let mut exited = false;
+        for _ in 0..50 {
+            if !awake.alive() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(exited, "alive() should detect exited child and clear lock");
+        assert!(!awake.is_held());
+        assert!(awake.is_for(std::iter::empty()));
+
+        // Re-acquiring succeeds with a live child.
+        awake
+            .keep_with(vec!["agent 1".to_owned()], |_| feed::start("sleep", &["30"]))
+            .unwrap();
+        assert!(awake.alive());
+        assert!(awake.is_held());
+        assert!(awake.is_for(["agent 1"].into_iter()));
+    }
+
+    #[test]
+    fn failed_start_leaves_names_empty_and_backs_off() {
+        let mut awake = Awake::real();
+        let err = awake
+            .keep_with(vec!["agent 1".to_owned()], |_| {
+                Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!awake.is_held());
+        assert!(awake.is_for(std::iter::empty()));
+
+        // Within the 10s backoff window, keep_with does not invoke `start` again.
+        let mut called = false;
+        awake
+            .keep_with(vec!["agent 1".to_owned()], |_| {
+                called = true;
+                feed::start("sleep", &["30"])
+            })
+            .unwrap();
+        assert!(!called);
+        assert!(!awake.is_held());
+
+        // Once the backoff has elapsed, keep_with retries and succeeds.
+        awake.failed_at = Some(Instant::now() - RETRY - Duration::from_secs(1));
+        awake
+            .keep_with(vec!["agent 1".to_owned()], |_| feed::start("sleep", &["30"]))
+            .unwrap();
+        assert!(awake.alive());
+        assert!(awake.is_for(["agent 1"].into_iter()));
     }
 }

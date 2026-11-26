@@ -21,20 +21,21 @@ use std::{
     fs::{self, DirBuilder},
     io::{self, BufRead, BufReader, Read, Write},
     net::SocketAddr,
+    ops::ControlFlow,
     os::unix::{
         fs::{DirBuilderExt, PermissionsExt},
         net::{UnixListener, UnixStream},
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{ChildStdin, Stdio},
+    process::{Child, ChildStdin, ExitStatus, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -58,6 +59,8 @@ pub const ORDER_TIME: Duration = Duration::from_secs(5);
 const LAST_WORDS: usize = 2000;
 /// How long opencode may take to open the stream of what it does.
 const LISTENING: Duration = Duration::from_secs(10);
+/// How often the keeper checks `child.try_wait()` while reading stdout.
+const POLL: Duration = Duration::from_millis(50);
 
 /// What the keeper writes down for the window.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -256,8 +259,11 @@ pub fn keep(id: &str, folder: &str, harness: &str, model: &str) -> Result<()> {
         speaker: Mutex::new(launch.speaker),
         harness,
         input: Mutex::new(None),
+        pid: OnceLock::new(),
         server: OnceLock::new(),
         ending: AtomicBool::new(false),
+        escalating: AtomicBool::new(false),
+        reaped: (Mutex::new(false), Condvar::new()),
         quit: Mutex::new(None),
         report_file: report_file(&dir, id),
         socket_file: socket_file(&dir, id),
@@ -275,13 +281,19 @@ pub fn keep(id: &str, folder: &str, harness: &str, model: &str) -> Result<()> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // SAFETY: the closure runs in the new process before the harness starts, and makes one
-    // system call that touches no memory of this program. The harness ends with its keeper;
-    // the keeper is this thread, which lives until the harness has ended.
+    // SAFETY: the closure runs in the new process before the harness starts, and makes two
+    // async-signal-safe system calls that touch no memory of this program. The harness ends with
+    // its keeper and runs in its own process group so `Order::End` / `Out::Quit` can stop its
+    // whole tree.
     unsafe {
-        command.pre_exec(|| match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) {
-            -1 => Err(io::Error::last_os_error()),
-            _ => Ok(()),
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setpgid(0, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
         });
     }
     let mut child = match command.spawn() {
@@ -292,6 +304,7 @@ pub fn keep(id: &str, folder: &str, harness: &str, model: &str) -> Result<()> {
         }
     };
     let pid = child.id();
+    let _ = keeper.pid.set(pid);
     keeper.report.lock().expect("a thread holding the report panicked").pid = Some(pid);
     keeper.save();
     *keeper
@@ -317,30 +330,45 @@ pub fn keep(id: &str, folder: &str, harness: &str, model: &str) -> Result<()> {
         let keeper = Arc::clone(&keeper);
         thread::spawn(move || {
             for stream in listener.incoming().map_while(Result::ok) {
-                keeper.obey(stream, pid);
+                let keeper = Arc::clone(&keeper);
+                thread::spawn(move || keeper.obey(stream));
             }
         });
     }
 
-    let lines = child
-        .stdout
-        .take()
-        .map(BufReader::new)
-        .into_iter()
-        .flat_map(BufRead::lines)
-        .map_while(Result::ok);
-    match launch.password {
-        Some(password) => keeper.serve(lines, &password, pid),
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if stdout_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let exit_status = match launch.password {
+        Some(password) => keeper.serve(&stdout_rx, &mut child, &password, pid, LISTENING),
         None => {
             keeper.open();
-            for line in lines {
+            pump_lines(&stdout_rx, &mut child, &keeper.reaped, None, |line| {
                 if let Ok(frame) = serde_json::from_str::<Value>(&line) {
                     keeper.hear(&frame);
                 }
-            }
+                ControlFlow::Continue(())
+            })
         }
-    }
-    let status = child.wait();
+    };
+    let status = match exit_status {
+        Some(status) => status,
+        None => {
+            {
+                let mut guard = keeper.reaped.0.lock().expect("a thread holding reap state panicked");
+                *guard = true;
+                keeper.reaped.1.notify_all();
+            }
+            child.wait()
+        }
+    };
     if keeper.ending.load(Ordering::SeqCst) {
         keeper.clear_away();
         return Ok(());
@@ -381,10 +409,17 @@ struct Keeper {
     harness: Harness,
     /// The harness's standard input; `None` once it is closed, which tells it to finish.
     input: Mutex<Option<ChildStdin>>,
+    /// The harness's process (and process group) id once spawned.
+    pid: OnceLock<u32>,
     /// opencode's server, once it has said where it listens.
     server: OnceLock<Server>,
     /// The window asked for the end: no report is left behind.
     ending: AtomicBool,
+    /// Whether escalation to SIGTERM -> SIGKILL has already been scheduled.
+    escalating: AtomicBool,
+    /// Set to `true` atomically with reaping `child` (or right before `child.wait()`) so an
+    /// escalation thread never signals a recycled PID.
+    reaped: (Mutex<bool>, Condvar),
     /// Why the keeper itself closed the harness, when it could not go on.
     quit: Mutex<Option<String>>,
     report_file: PathBuf,
@@ -446,7 +481,7 @@ impl Keeper {
     }
 
     /// Hands the harness the task.
-    fn open(&self) {
+    fn open(self: &Arc<Self>) {
         let outs = self.with(|speaker, report, now| {
             let task = report.task.clone();
             Ok(speaker.open(&task, report, now))
@@ -457,7 +492,7 @@ impl Keeper {
     }
 
     /// Takes in one frame from the harness, and sends what it calls for.
-    fn hear(&self, frame: &Value) {
+    fn hear(self: &Arc<Self>, frame: &Value) {
         let outs = self.with(|speaker, report, now| Ok(speaker.hear(frame, report, now)));
         if let Err(error) = outs.and_then(|outs| self.deliver(outs)) {
             self.note(format!("{} could not be reached: {error:#}", self.harness));
@@ -465,7 +500,7 @@ impl Keeper {
     }
 
     /// Sends what a speaker said to send, in order.
-    fn deliver(&self, outs: Vec<Out>) -> Result<()> {
+    fn deliver(self: &Arc<Self>, outs: Vec<Out>) -> Result<()> {
         for out in outs {
             match out {
                 Out::Line(frame) => self.send(frame)?,
@@ -498,6 +533,7 @@ impl Keeper {
                         .lock()
                         .expect("a thread holding the harness's input panicked")
                         .take();
+                    self.escalate_end();
                 }
             }
         }
@@ -519,8 +555,26 @@ impl Keeper {
 
     /// opencode: reads where its server listens from the first line it prints, follows its
     /// events, hands it the task, and keeps reading what it prints until it ends.
-    fn serve(self: &Arc<Self>, mut lines: impl Iterator<Item = String>, password: &str, pid: u32) {
-        let address = lines.next().and_then(|line| {
+    fn serve(
+        self: &Arc<Self>,
+        stdout_rx: &mpsc::Receiver<String>,
+        child: &mut Child,
+        password: &str,
+        pid: u32,
+        listening_timeout: Duration,
+    ) -> Option<io::Result<ExitStatus>> {
+        let mut first_line = None;
+        let exit_status = pump_lines(
+            stdout_rx,
+            child,
+            &self.reaped,
+            Some(Instant::now() + listening_timeout),
+            |line| {
+                first_line = Some(line);
+                ControlFlow::Break(())
+            },
+        );
+        let address = first_line.and_then(|line| {
             let said: Value = serde_json::from_str(&line).ok()?;
             let url = said["url"].as_str()?;
             url.strip_prefix("http://")?
@@ -535,7 +589,7 @@ impl Keeper {
                 let (heard, listening) = mpsc::channel();
                 let keeper = Arc::clone(self);
                 thread::spawn(move || keeper.listen(heard, pid));
-                match listening.recv_timeout(LISTENING) {
+                match listening.recv_timeout(listening_timeout) {
                     Ok(()) => {
                         self.open();
                         None
@@ -548,12 +602,16 @@ impl Keeper {
         if let Some(why) = lost {
             let _ = self.deliver(vec![Out::Quit(why)]);
         }
-        // What it prints is read to its end, which is when it has ended: unread, it would wait.
-        for _ in lines {}
+        if exit_status.is_some() {
+            return exit_status;
+        }
+        // Drain stdout while waiting for the child process to exit (without blocking on any
+        // grandchild that holds stdout open).
+        pump_lines(stdout_rx, child, &self.reaped, None, |_| ControlFlow::Continue(()))
     }
 
     /// Follows opencode's events for as long as it runs, opening the stream again when it drops.
-    fn listen(&self, heard: mpsc::Sender<()>, pid: u32) {
+    fn listen(self: &Arc<Self>, heard: mpsc::Sender<()>, pid: u32) {
         let mut heard = Some(heard);
         let Some(server) = self.server.get() else { return };
         loop {
@@ -570,7 +628,7 @@ impl Keeper {
                 .lock()
                 .expect("a thread holding the harness's input panicked")
                 .is_none();
-            if closed || !Path::new(&format!("/proc/{pid}")).exists() {
+            if closed || !is_running(pid) {
                 return;
             }
             thread::sleep(Duration::from_millis(500));
@@ -578,14 +636,14 @@ impl Keeper {
     }
 
     /// Carries out the one order a connection brings, and answers it.
-    fn obey(&self, mut stream: UnixStream, pid: u32) {
+    fn obey(self: &Arc<Self>, mut stream: UnixStream) {
         let _ = stream.set_read_timeout(Some(ORDER_TIME));
         let mut line = String::new();
         let done = BufReader::new(&stream)
             .read_line(&mut line)
             .context("the order did not arrive")
             .and_then(|_| serde_json::from_str::<Order>(&line).context("the order was not understood"))
-            .and_then(|order| self.carry_out(order, pid));
+            .and_then(|order| self.carry_out(order));
         let answer = match done {
             Ok(()) => Answer { ok: true, error: None },
             Err(error) => Answer {
@@ -598,7 +656,7 @@ impl Keeper {
         }
     }
 
-    fn carry_out(&self, order: Order, pid: u32) -> Result<()> {
+    fn carry_out(self: &Arc<Self>, order: Order) -> Result<()> {
         if order == Order::End {
             self.ending.store(true, Ordering::SeqCst);
             // Closing its input tells the harness to finish what it has to write and end.
@@ -606,18 +664,7 @@ impl Keeper {
                 .lock()
                 .expect("a thread holding the harness's input panicked")
                 .take();
-            thread::spawn(move || {
-                let gone = || !Path::new(&format!("/proc/{pid}")).exists();
-                for (wait, signal) in [(CLOSING, libc::SIGTERM), (STOPPING, libc::SIGKILL)] {
-                    thread::sleep(wait);
-                    if gone() {
-                        return;
-                    }
-                    // SAFETY: kill takes two numbers and touches no memory. The harness is this
-                    // keeper's child and has not been waited for, so its number is still its own.
-                    unsafe { libc::kill(pid as libc::pid_t, signal) };
-                }
-            });
+            self.escalate_end();
             return Ok(());
         }
         let outs = self.with(|speaker, report, now| speaker.order(&order, report, now))?;
@@ -631,6 +678,103 @@ impl Keeper {
             self.save();
         }
         Ok(())
+    }
+
+    fn escalate_end(self: &Arc<Self>) {
+        self.escalate_end_with(CLOSING, STOPPING);
+    }
+
+    fn escalate_end_with(self: &Arc<Self>, closing: Duration, stopping: Duration) {
+        let Some(&pid) = self.pid.get() else { return };
+        if self.escalating.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let keeper = Arc::clone(self);
+        thread::spawn(move || {
+            let mut guard = keeper.reaped.0.lock().expect("a thread holding reap state panicked");
+            for (wait, signal) in [(closing, libc::SIGTERM), (stopping, libc::SIGKILL)] {
+                let (next_guard, _) = keeper
+                    .reaped
+                    .1
+                    .wait_timeout_while(guard, wait, |reaped| !*reaped)
+                    .expect("a thread holding reap state panicked");
+                guard = next_guard;
+                if *guard || !is_running(pid) {
+                    return;
+                }
+                // SAFETY: kill takes two numbers and touches no memory. The harness is this
+                // keeper's child in its own process group (`pid`) and `*guard == false` ensures
+                // it has not been reaped yet, so its pgid is still its own.
+                unsafe { libc::kill(-(pid as libc::pid_t), signal) };
+            }
+        });
+    }
+}
+
+fn proc_state(stat: &str) -> Option<char> {
+    let close = stat.rfind(')')?;
+    stat[close + 1..].trim_start().chars().next()
+}
+
+fn is_running(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !matches!(proc_state(&stat), None | Some('Z' | 'X')),
+        Err(_) => false,
+    }
+}
+
+fn check_child_exit(child: &mut Child, reaped: &(Mutex<bool>, Condvar)) -> Option<io::Result<ExitStatus>> {
+    let mut guard = reaped.0.lock().expect("a thread holding reap state panicked");
+    match child.try_wait() {
+        Ok(Some(status)) => {
+            *guard = true;
+            reaped.1.notify_all();
+            Some(Ok(status))
+        }
+        Ok(None) => None,
+        Err(err) => {
+            *guard = true;
+            reaped.1.notify_all();
+            Some(Err(err))
+        }
+    }
+}
+
+fn pump_lines(
+    rx: &mpsc::Receiver<String>,
+    child: &mut Child,
+    reaped: &(Mutex<bool>, Condvar),
+    deadline: Option<Instant>,
+    mut on_line: impl FnMut(String) -> ControlFlow<()>,
+) -> Option<io::Result<ExitStatus>> {
+    loop {
+        while let Ok(line) = rx.try_recv() {
+            if on_line(line).is_break() {
+                return None;
+            }
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return None;
+        }
+        let wait = deadline.map_or(POLL, |d| POLL.min(d.saturating_duration_since(Instant::now())));
+        match rx.recv_timeout(wait) {
+            Ok(line) => {
+                if on_line(line).is_break() {
+                    return None;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(status) = check_child_exit(child, reaped) {
+                    while let Ok(line) = rx.recv_timeout(Duration::from_millis(10)) {
+                        if on_line(line).is_break() {
+                            break;
+                        }
+                    }
+                    return Some(status);
+                }
+            }
+        }
     }
 }
 
@@ -735,8 +879,11 @@ pub(crate) mod tests {
             speaker: Mutex::new(Box::new(omp::Omp::default())),
             harness: Harness::Omp,
             input: Mutex::new(None),
+            pid: OnceLock::new(),
             server: OnceLock::new(),
             ending: AtomicBool::new(true),
+            escalating: AtomicBool::new(false),
+            reaped: (Mutex::new(false), Condvar::new()),
             quit: Mutex::new(None),
             report_file: report_file.clone(),
             socket_file: socket_file.clone(),
@@ -744,6 +891,208 @@ pub(crate) mod tests {
         keeper.clear_away();
         assert!(!report_file.exists() && !socket_file.exists());
         assert!(crate::changes::has_snapshot(&dir, "ab12").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proc_state_treats_zombie_dead_and_missing_as_not_running() {
+        assert_eq!(proc_state("123 (sh) S 1 2"), Some('S'));
+        assert_eq!(proc_state("123 (a ) b) Z 1 2"), Some('Z'));
+        assert_eq!(proc_state("123 (x) X 1 2"), Some('X'));
+        assert!(!is_running(u32::MAX));
+    }
+
+    #[test]
+    fn pump_lines_exits_promptly_when_grandchild_holds_stdout_open() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "(sleep 30) & echo '{\"type\":\"ready\"}'; exit 0"])
+            .stdout(Stdio::piped());
+        // Put in its own process group so we can clean up the background sleep.
+        unsafe {
+            cmd.pre_exec(|| match libc::setpgid(0, 0) {
+                -1 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+        let (tx, rx) = mpsc::channel();
+        let stdout = child.stdout.take().unwrap();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let reaped = (Mutex::new(false), Condvar::new());
+        let mut seen = Vec::new();
+        let start = Instant::now();
+        let status = pump_lines(&rx, &mut child, &reaped, None, |line| {
+            seen.push(line);
+            ControlFlow::Continue(())
+        });
+        unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "hung for {:?}",
+            start.elapsed()
+        );
+        assert_eq!(seen, [r#"{"type":"ready"}"#]);
+        assert!(matches!(status, Some(Ok(s)) if s.success()));
+    }
+
+    #[test]
+    fn serve_times_out_listening_when_stdout_hangs_and_escalates_quit() {
+        let dir = std::env::temp_dir().join(format!("heron-worker-serve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        unsafe {
+            cmd.pre_exec(|| match libc::setpgid(0, 0) {
+                -1 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+        let (tx, rx) = mpsc::channel();
+        let stdout = child.stdout.take().unwrap();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let keeper = Arc::new(Keeper {
+            report: Mutex::new(report()),
+            speaker: Mutex::new(Box::new(opencode::Opencode::new("/tmp", None, None))),
+            harness: Harness::Opencode,
+            input: Mutex::new(child.stdin.take()),
+            pid: OnceLock::new(),
+            server: OnceLock::new(),
+            ending: AtomicBool::new(false),
+            escalating: AtomicBool::new(false),
+            reaped: (Mutex::new(false), Condvar::new()),
+            quit: Mutex::new(None),
+            report_file: report_file(&dir, "ab12"),
+            socket_file: socket_file(&dir, "ab12"),
+        });
+        let _ = keeper.pid.set(pid);
+        // First verify `serve` times out reading the first stdout line instead of blocking.
+        let mut first_line = None;
+        let start = Instant::now();
+        let early = pump_lines(
+            &rx,
+            &mut child,
+            &keeper.reaped,
+            Some(Instant::now() + Duration::from_millis(80)),
+            |line| {
+                first_line = Some(line);
+                ControlFlow::Break(())
+            },
+        );
+        assert!(early.is_none() && first_line.is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // Now verify `escalate_end_with` kills the process group `-pid`.
+        keeper.escalate_end_with(Duration::from_millis(40), Duration::from_millis(40));
+        let mut exited = false;
+        for _ in 0..40 {
+            if check_child_exit(&mut child, &keeper.reaped).is_some() {
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        if !exited {
+            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+            let _ = child.wait();
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(exited, "escalation should kill process group");
+    }
+
+    #[test]
+    fn order_end_is_not_blocked_by_slow_in_flight_order() {
+        let dir = std::env::temp_dir().join(format!("heron-worker-end-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock_path = socket_file(&dir, "ab12");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        // Slow HTTP server that accepts and holds the connection for 1.5s.
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = http.local_addr().unwrap();
+        let http_thread = thread::spawn(move || {
+            if let Ok((stream, _)) = http.accept() {
+                thread::sleep(Duration::from_millis(1500));
+                drop(stream);
+            }
+        });
+
+        let mut oc = opencode::Opencode::new("/tmp", None, None);
+        let mut rep = report();
+        oc.open("task", &mut rep, 0);
+        oc.hear(
+            &json!({"heron": "answer", "tag": "session", "status": 200, "body": {"data": {"id": "s1"}}}),
+            &mut rep,
+            1,
+        );
+        let keeper = Arc::new(Keeper {
+            report: Mutex::new(rep),
+            speaker: Mutex::new(Box::new(oc)),
+            harness: Harness::Opencode,
+            input: Mutex::new(None),
+            pid: OnceLock::new(),
+            server: OnceLock::new(),
+            ending: AtomicBool::new(false),
+            escalating: AtomicBool::new(false),
+            reaped: (Mutex::new(false), Condvar::new()),
+            quit: Mutex::new(None),
+            report_file: report_file(&dir, "ab12"),
+            socket_file: sock_path.clone(),
+        });
+        let _ = keeper.server.set(Server::new(addr, "pw"));
+
+        let accept_keeper = Arc::clone(&keeper);
+        thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let k = Arc::clone(&accept_keeper);
+                thread::spawn(move || k.obey(stream));
+            }
+        });
+
+        // Send a slow `Order::Stop` (makes HTTP POST) on one client connection.
+        let sock_stop = sock_path.clone();
+        let stop_client = thread::spawn(move || {
+            let mut s = UnixStream::connect(&sock_stop).unwrap();
+            writeln!(s, "{}", json!({"do": "stop"})).unwrap();
+            let mut resp = String::new();
+            let _ = BufReader::new(&s).read_line(&mut resp);
+        });
+        thread::sleep(Duration::from_millis(40));
+
+        // Send `Order::End` on a second connection; it must complete immediately.
+        let start = Instant::now();
+        let mut s = UnixStream::connect(&sock_path).unwrap();
+        writeln!(s, "{}", json!({"do": "end"})).unwrap();
+        let mut resp = String::new();
+        BufReader::new(&s).read_line(&mut resp).unwrap();
+        let answer: Answer = serde_json::from_str(&resp).unwrap();
+        assert!(answer.ok);
+        assert!(keeper.ending.load(Ordering::SeqCst));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "Order::End took {:?}",
+            start.elapsed()
+        );
+
+        let _ = stop_client.join();
+        let _ = http_thread.join();
         let _ = fs::remove_dir_all(&dir);
     }
 }
