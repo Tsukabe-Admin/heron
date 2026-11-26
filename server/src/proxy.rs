@@ -1618,6 +1618,22 @@ fn near_v6(list: &str) -> Vec<Prefix> {
         .collect()
 }
 
+/// Resolves a `"sites"` sandbox's address from `heronbr1` DHCP leases rather than guest-reported
+/// `state.network`. Matches `eth0_hwaddr()` ASCII case-insensitively, falling back to
+/// `hostname == instance.name` only when `eth0_hwaddr()` is missing/empty.
+fn guest_address_from_leases(instance: &incus::Instance, leases: &[incus::Lease]) -> Option<IpAddr> {
+    if let Some(mac) = instance.eth0_hwaddr().filter(|mac| !mac.is_empty()) {
+        return leases
+            .iter()
+            .find(|lease| lease.hwaddr.eq_ignore_ascii_case(mac))
+            .map(|lease| lease.address);
+    }
+    leases
+        .iter()
+        .find(|lease| lease.hostname == instance.name)
+        .map(|lease| lease.address)
+}
+
 /// The PC itself: the sandboxes Incus knows, the host's resolver, and the addresses near it.
 struct ThisPc {
     near: Mutex<Vec<Prefix>>,
@@ -1628,11 +1644,20 @@ impl World for ThisPc {
     async fn guests(&self) -> Result<Vec<Guest>> {
         *lock(&self.near) = nearby();
         let instances = incus::list().await?;
-        let sites = instances.iter().filter(|instance| instance.network() == Network::Sites);
+        let sites: Vec<&incus::Instance> = instances
+            .iter()
+            .filter(|instance| instance.network() == Network::Sites)
+            .collect();
+        let leases = if sites.is_empty() {
+            Vec::new()
+        } else {
+            incus::sites_leases().await?
+        };
         Ok(sites
+            .into_iter()
             .map(|instance| Guest {
                 name: instance.name.clone(),
-                address: instance.address().and_then(|address| address.parse().ok()),
+                address: guest_address_from_leases(instance, &leases),
                 sites: instance.sites().into_iter().map(str::to_owned).collect(),
             })
             .collect())
@@ -1736,8 +1761,7 @@ async fn bind(address: IpAddr, port: u16) -> TcpListener {
 /// `heron-server proxy`: the site filter, for as long as it runs.
 pub async fn run() -> Result<()> {
     let place = Place::of_user()?;
-    let sweep_dir = place.dir.clone();
-    let _ = tokio::task::spawn_blocking(move || asks::sweep(&sweep_dir)).await;
+    asks::sweep_async(place.dir.clone()).await;
     let world = ThisPc {
         near: Mutex::new(nearby()),
         resolving: tokio::sync::Semaphore::new(MAX_RESOLVE_CONCURRENCY),
@@ -2685,5 +2709,63 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         }
 
         std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[test]
+    fn guest_address_matches_eth0_hwaddr_from_leases_and_ignores_guest_nics() {
+        let vm: incus::Instance = serde_json::from_value(json!({
+            "name": "debian-13-vm01",
+            "status": "Running",
+            "config": {
+                "volatile.eth0.hwaddr": "00:16:3E:AA:BB:CC",
+                "user.heron.network": "sites"
+            },
+            "state": {
+                "network": {
+                    "a0": { "addresses": [{ "family": "inet", "address": "10.99.0.2", "scope": "global" }] },
+                    "docker0": { "addresses": [{ "family": "inet", "address": "172.17.0.1", "scope": "global" }] },
+                    "eth0": { "addresses": [{ "family": "inet", "address": "10.99.0.3", "scope": "global" }] }
+                }
+            }
+        }))
+        .unwrap();
+        let leases = vec![
+            incus::Lease {
+                hostname: "spoofed-other".to_owned(),
+                address: "10.88.0.42".parse().unwrap(),
+                hwaddr: "00:16:3e:aa:bb:cc".to_owned(),
+            },
+            incus::Lease {
+                hostname: "debian-13-vm01".to_owned(),
+                address: "10.88.0.99".parse().unwrap(),
+                hwaddr: "00:16:3e:11:22:33".to_owned(),
+            },
+        ];
+        // Case-insensitive MAC match wins; guest-reported docker0 / dummy NIC a0 / spoofed hostname are ignored.
+        assert_eq!(
+            guest_address_from_leases(&vm, &leases),
+            Some("10.88.0.42".parse().unwrap())
+        );
+
+        // When eth0_hwaddr is present but not in leases, does NOT fall back to spoofed hostname.
+        let unmatched_vm: incus::Instance = serde_json::from_value(json!({
+            "name": "debian-13-vm01",
+            "status": "Running",
+            "config": { "volatile.eth0.hwaddr": "00:16:3e:ff:ff:ff" }
+        }))
+        .unwrap();
+        assert_eq!(guest_address_from_leases(&unmatched_vm, &leases), None);
+
+        // When eth0_hwaddr is missing/empty, falls back to hostname == instance.name.
+        let no_mac: incus::Instance = serde_json::from_value(json!({
+            "name": "debian-13-vm01",
+            "status": "Running",
+            "config": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            guest_address_from_leases(&no_mac, &leases),
+            Some("10.88.0.99".parse().unwrap())
+        );
     }
 }
