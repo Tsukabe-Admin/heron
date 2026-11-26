@@ -3,7 +3,7 @@
 //! pink left edge for taken-away lines, named by a legend), inline comments per line sent back
 //! to the agent (or copied for a Tern agent), and Undo per file (asked first).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use iced::{
     Center, Element, Fill, Length, Padding, Task, clipboard,
@@ -23,6 +23,14 @@ use crate::{
     worker::Order,
 };
 
+/// Comments, general note, and undone files currently in flight to an agent.
+#[derive(Clone, Debug)]
+pub struct Sending {
+    pub comments: Vec<Comment>,
+    pub general: String,
+    pub undone: Vec<PutBack>,
+}
+
 /// State of the Changes page of one agent. It stays while the page is closed, so that what was
 /// typed and put back is still there when it is opened again; it goes when another agent's
 /// page is opened.
@@ -35,6 +43,8 @@ pub struct Page {
     pub open_file: Option<String>,
     /// Selected commit SHA when browsing one of the agent's commits (`Since::Commit`).
     pub open_commit: Option<String>,
+    /// Per-commit `Summary` loaded asynchronously when a commit is picked, keyed by SHA.
+    pub commit_summaries: HashMap<String, Result<Summary, String>>,
     /// Lock / generated files folded closed until clicked.
     pub unfolded_generated: HashSet<String>,
     /// Whether "Other changes in this folder since the last commit" (Tern agents) is open.
@@ -49,6 +59,8 @@ pub struct Page {
     pub general: String,
     /// Files undone in this review session (added as notes when sending comments).
     pub undone: Vec<PutBack>,
+    /// Comments currently being sent in the background.
+    pub sending: Option<Sending>,
     /// Pending Undo confirmation: file waiting for "Yes, undo it" / "No".
     pub undoing: Option<FileSum>,
     /// Outcome words shown at the top (e.g. "Sent.", "Copied.", undo result, error).
@@ -92,6 +104,8 @@ impl Page {
 pub enum Act {
     PickFile(String),
     PickCommit(Option<String>),
+    /// Summary of a picked commit `(item, sha, result)` loaded in the background.
+    CommitSummary(String, String, Result<Summary, String>),
     BackToList,
     ToggleOthers,
     ToggleGenerated(String),
@@ -112,8 +126,8 @@ pub enum Act {
     CommentsSent(String, Result<String, String>),
     CopyComments,
     ShowInTern(u64),
-    /// Whether Tern showed the agent's tab: only words, nothing typed is touched.
-    Shown(Result<String, String>),
+    /// Whether Tern showed the agent's tab for `item`: only words, nothing typed is touched.
+    Shown(String, Result<String, String>),
     AskUndo(FileSum),
     ConfirmUndo,
     CancelUndo,
@@ -152,15 +166,20 @@ impl App {
         };
         let mut wants = vec![changed_want.clone()];
         if let Some(Seen::Changed(changed)) = self.seen.get(&changed_want) {
-            let since = &changed.since;
-            let active_since = match &self.changes_page.open_commit {
-                Some(sha) => Since::Commit {
-                    folder: since.folder().to_path_buf(),
-                    sha: sha.clone(),
-                },
-                None => since.clone(),
+            let (active_since, active_summary) = match &self.changes_page.open_commit {
+                Some(sha) => (
+                    Since::Commit {
+                        folder: changed.since.folder().to_path_buf(),
+                        sha: sha.clone(),
+                    },
+                    self.changes_page
+                        .commit_summaries
+                        .get(sha)
+                        .and_then(|res| res.as_ref().ok()),
+                ),
+                None => (changed.since.clone(), Some(&changed.summary)),
             };
-            if let Some(file) = self.changes_page.shown(&changed.summary) {
+            if let Some(file) = active_summary.and_then(|summary| self.changes_page.shown(summary)) {
                 let cap = self.changes_page.line_cap.max(DEFAULT_CAP);
                 wants.push(Want::Diff {
                     since: active_since,
@@ -205,7 +224,15 @@ impl App {
         let shown = self
             .find(item_id)
             .and_then(|item| self.changed_of(item))
-            .and_then(|changed| self.changes_page.shown(&changed.summary))
+            .and_then(|changed| match &self.changes_page.open_commit {
+                Some(sha) => self
+                    .changes_page
+                    .commit_summaries
+                    .get(sha)
+                    .and_then(|res| res.as_ref().ok()),
+                None => Some(&changed.summary),
+            })
+            .and_then(|summary| self.changes_page.shown(summary))
             .map(|file| file.path.clone());
         if shown.is_some() {
             self.changes_page.open_file = shown;
@@ -223,9 +250,42 @@ impl App {
                 Task::none()
             }
             Act::PickCommit(sha) => {
-                self.changes_page.open_commit = sha;
+                self.changes_page.open_commit = sha.clone();
+                self.changes_page.open_file = None;
                 self.changes_page.line_cap = DEFAULT_CAP;
                 self.changes_page.undoing = None;
+                self.changes_page.writing = None;
+                let Some(sha) = sha else {
+                    return Task::none();
+                };
+                if matches!(self.changes_page.commit_summaries.get(&sha), Some(Ok(_))) {
+                    return Task::none();
+                }
+                let Some(Open::Changes(item_id)) = &self.open else {
+                    return Task::none();
+                };
+                let Some(folder) = self.find(item_id).and_then(|item| {
+                    self.changed_of(item)
+                        .map(|changed| changed.since.folder().to_path_buf())
+                        .or_else(|| match &item.detail {
+                            Detail::Agent { folder: Some(f), .. } => Some(std::path::PathBuf::from(f)),
+                            _ => None,
+                        })
+                }) else {
+                    return Task::none();
+                };
+                let (item, sha_req) = (item_id.clone(), sha.clone());
+                Task::perform(
+                    background(move || {
+                        changes::summary(&Since::Commit { folder, sha: sha_req }, None, None)
+                            .map_err(|error| format!("{error:#}"))
+                    }),
+                    move |result| Message::Changes(Act::CommitSummary(item, sha, result)),
+                )
+            }
+            Act::CommitSummary(item, _, _) if self.changes_page.item.as_ref() != Some(&item) => Task::none(),
+            Act::CommitSummary(_, sha, result) => {
+                self.changes_page.commit_summaries.insert(sha, result);
                 Task::none()
             }
             Act::BackToList => {
@@ -292,6 +352,9 @@ impl App {
                 Task::none()
             }
             Act::SendComments => {
+                if self.changes_page.sending.is_some() {
+                    return Task::none();
+                }
                 let text = changes::comments_text(
                     &self.changes_page.comments,
                     &self.changes_page.general,
@@ -310,6 +373,11 @@ impl App {
                 let Some(worker_id) = worker_id else {
                     return Task::none();
                 };
+                self.changes_page.sending = Some(Sending {
+                    comments: std::mem::take(&mut self.changes_page.comments),
+                    general: std::mem::take(&mut self.changes_page.general),
+                    undone: std::mem::take(&mut self.changes_page.undone),
+                });
                 let (item, keeper) = (item_id.clone(), self.keeper);
                 self.changes_page.note = Some("Sending comments…".to_owned());
                 Task::perform(
@@ -324,15 +392,34 @@ impl App {
             // Only on the page that sent them: another agent's page holds its own.
             Act::CommentsSent(item, _) if self.changes_page.item.as_ref() != Some(&item) => Task::none(),
             Act::CommentsSent(_, result) => {
+                let in_flight = self.changes_page.sending.take();
                 match result {
                     Ok(words) => {
-                        self.changes_page.comments.clear();
-                        self.changes_page.general.clear();
-                        self.changes_page.undone.clear();
+                        // Preserve any new comments, general edits, or undos made while sending.
                         self.changes_page.note = Some(words);
                     }
                     Err(problem) => {
-                        // Keep comments so nothing typed is lost on failure.
+                        // Restore/merge the failed snapshot back without overwriting new edits.
+                        if let Some(prev) = in_flight {
+                            let mut merged = prev.comments;
+                            merged.append(&mut self.changes_page.comments);
+                            self.changes_page.comments = merged;
+                            if !prev.general.trim().is_empty() {
+                                if self.changes_page.general.trim().is_empty() {
+                                    self.changes_page.general = prev.general;
+                                } else {
+                                    self.changes_page.general =
+                                        format!("{}\n{}", prev.general, self.changes_page.general);
+                                }
+                            }
+                            let mut merged_undone = prev.undone;
+                            for put in std::mem::take(&mut self.changes_page.undone) {
+                                if !merged_undone.iter().any(|u| u.path == put.path) {
+                                    merged_undone.push(put);
+                                }
+                            }
+                            self.changes_page.undone = merged_undone;
+                        }
                         self.changes_page.note = Some(problem);
                     }
                 }
@@ -350,10 +437,16 @@ impl App {
                 self.changes_page.note = Some("Copied the comments to the clipboard.".to_owned());
                 clipboard::write(text)
             }
-            Act::ShowInTern(pane) => Task::perform(background(move || show_in_tern(pane)), |result| {
-                Message::Changes(Act::Shown(result))
-            }),
-            Act::Shown(result) => {
+            Act::ShowInTern(pane) => {
+                let Some(item) = self.changes_page.item.clone() else {
+                    return Task::none();
+                };
+                Task::perform(background(move || show_in_tern(pane)), move |result| {
+                    Message::Changes(Act::Shown(item, result))
+                })
+            }
+            Act::Shown(item, _) if self.changes_page.item.as_ref() != Some(&item) => Task::none(),
+            Act::Shown(_, result) => {
                 self.changes_page.note = Some(result.map_or_else(|problem| problem, |_| "Shown in Tern.".to_owned()));
                 Task::none()
             }
@@ -419,11 +512,13 @@ impl App {
         let mut header_actions = Row::new().spacing(look::S8).align_y(Center);
         if pending > 0 {
             if worker.is_some() {
-                let label = match pending {
-                    1 => "Send 1 comment".to_owned(),
-                    n => format!("Send {n} comments"),
-                };
-                header_actions = header_actions.push(press(label, Press::Go, Message::Changes(Act::SendComments)));
+                if self.changes_page.sending.is_none() {
+                    let label = match pending {
+                        1 => "Send 1 comment".to_owned(),
+                        n => format!("Send {n} comments"),
+                    };
+                    header_actions = header_actions.push(press(label, Press::Go, Message::Changes(Act::SendComments)));
+                }
             } else {
                 header_actions = header_actions.push(press(
                     "Copy the comments",
@@ -445,8 +540,24 @@ impl App {
             Message::Open(Open::Thing(item_id.to_owned())),
         ));
 
-        let subtitle = match changed {
-            Some(changed) => {
+        let commit_state = self
+            .changes_page
+            .open_commit
+            .as_deref()
+            .map(|sha| (sha, self.changes_page.commit_summaries.get(sha)));
+        let subtitle = match (changed, commit_state) {
+            (Some(_), Some((sha, Some(Ok(cs))))) => {
+                let (add, rem) = cs.totals();
+                let short = &sha[..sha.len().min(7)];
+                format!("Commit {short}. {} files, +{add} −{rem}.", cs.files.len())
+            }
+            (Some(_), Some((sha, Some(Err(_))))) => {
+                format!("Commit {}.", &sha[..sha.len().min(7)])
+            }
+            (Some(_), Some((sha, None))) => {
+                format!("Commit {}. Reading…", &sha[..sha.len().min(7)])
+            }
+            (Some(changed), None) => {
                 let (add, rem) = changed.summary.totals();
                 let origin = match (&changed.copy, &changed.since, changed.back()) {
                     (Some(copy), _, Back::Merged) => {
@@ -462,7 +573,7 @@ impl App {
                 };
                 format!("{origin} {} files, +{add} −{rem}.", changed.summary.files.len())
             }
-            None => "Reading what changed…".to_owned(),
+            (None, _) => "Reading what changed…".to_owned(),
         };
 
         // Legend for Look B: mint = added, pink = taken away.
@@ -532,7 +643,7 @@ impl App {
                 .into();
         }
 
-        if summary.files.is_empty() {
+        if summary.files.is_empty() && summary.commits.is_empty() {
             if changed.problem.is_none() {
                 page = page.push(fact("No files changed yet.", ON_VIEW_SOFT));
             }
@@ -543,10 +654,22 @@ impl App {
                 .into();
         }
 
-        let selected = self.changes_page.shown(summary);
+        let (active_files, active_summary, commit_status): (&[FileSum], Option<&Summary>, Option<Result<&str, &str>>) =
+            match commit_state {
+                Some((_, Some(Ok(cs)))) => (&cs.files[..], Some(cs), None),
+                Some((_, Some(Err(err)))) => (&[], None, Some(Err(err.as_str()))),
+                Some((_, None)) => (&[], None, Some(Ok("Reading the commit…"))),
+                None => (&summary.files[..], Some(summary), None),
+            };
+
+        let selected = active_summary.and_then(|s| self.changes_page.shown(s));
         let wide = width >= WIDE;
-        let files_pane = self.changes_files_pane(summary, selected.map(|f| f.path.as_str()));
-        let diff_pane = self.changes_diff_pane(changed, selected, !wide);
+        let files_pane = self.changes_files_pane(active_files, &summary.commits, selected.map(|f| f.path.as_str()));
+        let diff_pane = match commit_status {
+            Some(Ok(msg)) => container(fact(msg, ON_VIEW_SOFT)).into(),
+            Some(Err(err)) => container(warned(err.to_owned())).into(),
+            None => self.changes_diff_pane(changed, selected, !wide),
+        };
 
         let body: Element<'a, Message> = if wide {
             row![
@@ -570,9 +693,14 @@ impl App {
             .into()
     }
 
-    fn changes_files_pane<'a>(&'a self, summary: &'a Summary, selected: Option<&str>) -> Element<'a, Message> {
+    fn changes_files_pane<'a>(
+        &'a self,
+        files: &'a [FileSum],
+        commits: &'a [crate::changes::AgentCommit],
+        selected: Option<&str>,
+    ) -> Element<'a, Message> {
         let mut list = Column::new().spacing(look::S4);
-        let (own, other): (Vec<&FileSum>, Vec<&FileSum>) = summary.files.iter().partition(|f| f.its_own);
+        let (own, other): (Vec<&FileSum>, Vec<&FileSum>) = files.iter().partition(|f| f.its_own);
         for file in own {
             list = list.push(self.file_row(file, selected == Some(file.path.as_str())));
         }
@@ -591,12 +719,12 @@ impl App {
                 }
             }
         }
-        if !summary.commits.is_empty() {
+        if !commits.is_empty() {
             list = list.push(heading("Its commits"));
             if self.changes_page.open_commit.is_some() {
                 list = list.push(link("All changes together", Message::Changes(Act::PickCommit(None))));
             }
-            for commit in &summary.commits {
+            for commit in commits {
                 let short = &commit.sha[..commit.sha.len().min(7)];
                 let label = format!("{short}  {} file(s)", commit.files);
                 list = list.push(link(label, Message::Changes(Act::PickCommit(Some(commit.sha.clone())))));
@@ -920,5 +1048,330 @@ impl App {
         .width(Fill)
         .style(look::diff_line(line.kind))
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+        sync::Mutex,
+    };
+
+    use super::*;
+    use crate::{
+        app::tests::{clicks, feed, outputs, shows},
+        changes::AgentCommit,
+        look::Mode,
+        lookout::Update,
+        model::{Isolation, Item, Kind, Sight, Source, Uses, Worker},
+    };
+
+    struct TempRepo(PathBuf);
+
+    impl TempRepo {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("heron-cv-{}", heron_core::random_hex(12).unwrap()));
+            fs::create_dir_all(&dir).unwrap();
+            let run = |args: &[&str]| {
+                let out = Command::new("git").args(args).current_dir(&dir).output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {:?} failed: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            run(&["init", "-q"]);
+            run(&["config", "user.email", "test@example.com"]);
+            run(&["config", "user.name", "Test"]);
+            Self(dir)
+        }
+
+        fn commit_file(&self, name: &str, contents: &str, msg: &str) -> String {
+            fs::write(self.0.join(name), contents).unwrap();
+            let run = |args: &[&str]| {
+                let out = Command::new("git").args(args).current_dir(&self.0).output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {:?} failed: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8_lossy(&out.stdout).trim().to_owned()
+            };
+            run(&["add", name]);
+            run(&["commit", "-q", "-m", msg]);
+            run(&["rev-parse", "HEAD"])
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn worker_item(id: &str, folder: &Path) -> Item {
+        Item {
+            id: format!("worker:{id}"),
+            source: Source::Process,
+            kind: Kind::Agent,
+            isolation: Isolation::Process,
+            name: "Commit agent".to_owned(),
+            running: true,
+            started_by: "Heron".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: "waiting for you".to_owned(),
+            active: false,
+            since: Some(100),
+            detail: Detail::Agent {
+                harness: "omp".to_owned(),
+                pid: 42,
+                folder: Some(folder.display().to_string()),
+                pane: None,
+                session_file: None,
+                last_deed: None,
+                helpers: Vec::new(),
+                asks: Vec::new(),
+                worker: Some(Worker {
+                    id: id.to_owned(),
+                    model: None,
+                    task: "Commit work".to_owned(),
+                    said: None,
+                    ended: None,
+                }),
+            },
+            ending: None,
+        }
+    }
+
+    #[test]
+    fn clean_working_tree_with_commits_shows_commits_and_loads_commit_files() {
+        let repo = TempRepo::new();
+        let _base = repo.commit_file("base.txt", "base\n", "init");
+        let sha = repo.commit_file("commit_only.txt", "added in commit\n", "add commit_only");
+        let short = &sha[..7];
+
+        let agent = worker_item("c1", &repo.0);
+        let mut app = App::new(Some(Open::Thing(agent.id.clone())), Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent.clone()],
+            ..Sight::default()
+        })));
+        let want = Want::Changed {
+            worker_id: Some("c1".to_owned()),
+            folder: repo.0.display().to_string(),
+            session_file: None,
+        };
+        let make_changed = || {
+            Seen::Changed(Box::new(Changed {
+                since: Since::LastCommit { folder: repo.0.clone() },
+                copy: None,
+                summary: Summary {
+                    files: Vec::new(),
+                    commits: vec![AgentCommit {
+                        sha: sha.clone(),
+                        files: 1,
+                    }],
+                    ..Summary::default()
+                },
+                problem: None,
+            }))
+        };
+        let _ = app.update(Message::View((want.clone(), make_changed())));
+        assert!(shows(&app, "1 commit(s) made"));
+        assert!(shows(&app, "See the changes"));
+
+        let _ = app.update(Message::Open(Open::Changes(agent.id.clone())));
+        let _ = app.update(Message::View((want, make_changed())));
+        assert!(!shows(&app, "No files changed yet."));
+        assert!(shows(&app, "Its commits"));
+        let commit_label = format!("{short}  1 file(s)");
+        assert!(shows(&app, &commit_label));
+
+        // Leave an in-progress comment draft to verify PickCommit clears `writing`.
+        let _ = app.update(Message::Changes(Act::StartComment {
+            path: "x".to_owned(),
+            line: 1,
+            removed: false,
+            quote: "q".to_owned(),
+        }));
+        assert!(app.changes_page.writing.is_some());
+
+        let picked = clicks(&app, &commit_label);
+        assert!(matches!(&picked[..], [Message::Changes(Act::PickCommit(Some(s)))] if s == &sha));
+        let task = app.update(picked.into_iter().next().unwrap());
+        assert!(app.changes_page.writing.is_none());
+        feed(&mut app, outputs(task));
+
+        assert!(shows(&app, &format!("Commit {short}. 1 files, +1 −0.")));
+        assert!(shows(&app, "commit_only.txt new"));
+        assert!(app.changes_wants().iter().any(|w| matches!(
+            w,
+            Want::Diff {
+                since: Since::Commit { sha: s, .. },
+                path,
+                ..
+            } if s == &sha && path == "commit_only.txt"
+        )));
+    }
+
+    #[test]
+    fn pick_commit_shows_commit_files_instead_of_working_tree_files() {
+        let repo = TempRepo::new();
+        let _base = repo.commit_file("base.txt", "base\n", "init");
+        let sha = repo.commit_file("committed.rs", "fn a() {}\n", "add committed");
+        fs::write(repo.0.join("dirty.rs"), "fn dirty() {}\n").unwrap();
+
+        let agent = worker_item("c2", &repo.0);
+        let mut app = App::new(Some(Open::Changes(agent.id.clone())), Mode::LightGrey);
+        app.changes_page.enter(&agent.id);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent],
+            ..Sight::default()
+        })));
+        let want = Want::Changed {
+            worker_id: Some("c2".to_owned()),
+            folder: repo.0.display().to_string(),
+            session_file: None,
+        };
+        let _ = app.update(Message::View((
+            want,
+            Seen::Changed(Box::new(Changed {
+                since: Since::LastCommit { folder: repo.0.clone() },
+                copy: None,
+                summary: Summary {
+                    files: vec![FileSum {
+                        path: "dirty.rs".to_owned(),
+                        old_path: None,
+                        status: Status::Added,
+                        added: Some(1),
+                        removed: Some(0),
+                        its_own: true,
+                    }],
+                    commits: vec![AgentCommit {
+                        sha: sha.clone(),
+                        files: 1,
+                    }],
+                    ..Summary::default()
+                },
+                problem: None,
+            })),
+        )));
+        assert!(shows(&app, "dirty.rs new"));
+        let task = app.update(Message::Changes(Act::PickCommit(Some(sha))));
+        feed(&mut app, outputs(task));
+        assert!(shows(&app, "committed.rs new"));
+        assert!(!shows(&app, "dirty.rs new"));
+
+        let _ = app.update(Message::Changes(Act::PickCommit(None)));
+        assert!(shows(&app, "dirty.rs new"));
+    }
+
+    #[test]
+    fn send_comments_preserves_in_flight_edits_and_merges_on_failure() {
+        static SENT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn ok_keeper(_: &str, order: &Order) -> anyhow::Result<()> {
+            if let Order::Say { text } = order {
+                SENT.lock().unwrap().push(text.clone());
+            }
+            Ok(())
+        }
+        let agent = worker_item("s1", Path::new("/tmp/work"));
+        let mut app = App::new(Some(Open::Changes(agent.id.clone())), Mode::LightGrey);
+        app.keeper = ok_keeper;
+        app.changes_page.enter(&agent.id);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent.clone()],
+            ..Sight::default()
+        })));
+
+        // Add first batch and start sending.
+        app.changes_page.comments.push(Comment {
+            path: "a.rs".to_owned(),
+            line: 1,
+            removed: false,
+            quote: "q1".to_owned(),
+            note: "first".to_owned(),
+        });
+        let _ = app.update(Message::Changes(Act::GeneralText("G1".to_owned())));
+        let _ = app.update(Message::Changes(Act::Undone {
+            item: agent.id.clone(),
+            path: "u1.rs".to_owned(),
+            to: Back::Start,
+            result: Ok("Put back".to_owned()),
+        }));
+        let send_task = app.update(Message::Changes(Act::SendComments));
+        assert!(app.changes_page.sending.is_some());
+        // Second SendComments while in flight is ignored.
+        let dup_task = app.update(Message::Changes(Act::SendComments));
+        assert!(outputs(dup_task).is_empty());
+
+        // Type new comment, general edit, and undo while the first send is in flight.
+        app.changes_page.comments.push(Comment {
+            path: "b.rs".to_owned(),
+            line: 2,
+            removed: false,
+            quote: "q2".to_owned(),
+            note: "second".to_owned(),
+        });
+        let _ = app.update(Message::Changes(Act::GeneralText("G2".to_owned())));
+        let _ = app.update(Message::Changes(Act::Undone {
+            item: agent.id.clone(),
+            path: "u2.rs".to_owned(),
+            to: Back::Start,
+            result: Ok("Put back".to_owned()),
+        }));
+
+        // First send completes Ok: in-flight edits must survive!
+        feed(&mut app, outputs(send_task));
+        assert!(app.changes_page.sending.is_none());
+        assert_eq!(app.changes_page.comments.len(), 1);
+        assert_eq!(app.changes_page.comments[0].note, "second");
+        assert_eq!(app.changes_page.general, "G2");
+        assert_eq!(app.changes_page.undone.len(), 1);
+        assert_eq!(app.changes_page.undone[0].path, "u2.rs");
+
+        // Now send fails: failed snapshot merges with newer edits without overwriting them.
+        let send2 = app.update(Message::Changes(Act::SendComments));
+        app.changes_page.comments.push(Comment {
+            path: "c.rs".to_owned(),
+            line: 3,
+            removed: false,
+            quote: "q3".to_owned(),
+            note: "third".to_owned(),
+        });
+        let _ = app.update(Message::Changes(Act::GeneralText("G3".to_owned())));
+        let _ = app.update(Message::Changes(Act::Undone {
+            item: agent.id.clone(),
+            path: "u3.rs".to_owned(),
+            to: Back::Start,
+            result: Ok("Put back".to_owned()),
+        }));
+        let _ = outputs(send2);
+        let _ = app.update(Message::Changes(Act::CommentsSent(
+            agent.id,
+            Err("network error".to_owned()),
+        )));
+        assert!(app.changes_page.sending.is_none());
+        let notes: Vec<&str> = app.changes_page.comments.iter().map(|c| c.note.as_str()).collect();
+        assert_eq!(notes, vec!["second", "third"]);
+        assert_eq!(app.changes_page.general, "G2\nG3");
+        let undone: Vec<&str> = app.changes_page.undone.iter().map(|u| u.path.as_str()).collect();
+        assert_eq!(undone, vec!["u2.rs", "u3.rs"]);
+    }
+
+    #[test]
+    fn stale_shown_reply_for_other_item_is_ignored() {
+        let mut app = App::new(Some(Open::Changes("process:1".to_owned())), Mode::LightGrey);
+        app.changes_page.enter("process:1");
+        let _ = app.update(Message::Changes(Act::Shown("process:2".to_owned(), Ok(String::new()))));
+        assert_eq!(app.changes_page.note, None);
+        let _ = app.update(Message::Changes(Act::Shown("process:1".to_owned(), Ok(String::new()))));
+        assert_eq!(app.changes_page.note.as_deref(), Some("Shown in Tern."));
     }
 }

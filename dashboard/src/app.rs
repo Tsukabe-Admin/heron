@@ -204,6 +204,8 @@ pub enum Message {
         pane: u64,
     },
     Folder(String),
+    /// Folders suggested in the new-task view, loaded asynchronously.
+    Folders(Vec<String>),
     /// The program picked for the new agent.
     Harness(Harness),
     /// The model picked for the new agent; `DEFAULT_MODEL` for the one its program picks.
@@ -343,6 +345,8 @@ pub enum Message {
         text: String,
         problem: String,
     },
+    /// Cached `tern::typing` state for a Claude Code agent in Tern, keyed by `(pid, started)`.
+    TernTyping((u32, u64), tern::Typing),
 }
 
 pub struct App {
@@ -353,7 +357,7 @@ pub struct App {
     open: Option<Open>,
     /// What the open view's own sources said last.
     seen: HashMap<Want, Seen>,
-    screen: Option<image::Handle>,
+    screen: Option<((String, String), image::Handle)>,
     /// The app's own picture, at the top of the wall.
     icon: image::Handle,
     /// The waves of the panel at the top of the wall, as last drawn.
@@ -493,6 +497,14 @@ pub struct App {
     /// How a reply is typed into an agent's Tern pane: `tern::tell`. Tests put their own here,
     /// so that nothing is typed.
     teller: fn(&tern::Agent, &str) -> anyhow::Result<tern::Told>,
+    /// Cached Claude Code typing state keyed by `(pid, started)`, populated asynchronously.
+    tern_typing: HashMap<(u32, u64), tern::Typing>,
+    /// Claude Code agents whose `tern::typing` probe is currently in flight.
+    tern_typing_pending: HashSet<(u32, u64)>,
+    /// How `tern::typing` is read for an agent in Tern. Tests put their own here.
+    tern_typing_probe: fn(&tern::Agent) -> tern::Typing,
+    /// Opens a validated web URL in the desktop browser (`xdg-open`). Tests can swap this.
+    visitor: fn(String),
     /// The programs a new task can be given to: those installed.
     programs: Vec<Harness>,
 }
@@ -513,6 +525,8 @@ struct Draft {
     task: text_editor::Content,
     /// Folders to pick from: where agents work now, then the projects changed last.
     folders: Vec<String>,
+    /// Whether `folders` is currently being loaded in the background.
+    folders_loading: bool,
     /// Whether a new task in a git project gets its own copy (worktree); on by default.
     own_copy: bool,
     /// Git facts of the currently typed folder, read in the background.
@@ -532,6 +546,7 @@ impl Default for Draft {
             model: None,
             task: text_editor::Content::default(),
             folders: Vec::new(),
+            folders_loading: false,
             own_copy: true,
             git_facts: None,
             orphans: Vec::new(),
@@ -564,7 +579,7 @@ impl App {
         let budget = Config::load()
             .expect("config.toml is compiled in and checked by the server's start")
             .budget;
-        let mut app = Self {
+        Self {
             budget,
             sight: None,
             history: History::default(),
@@ -635,12 +650,12 @@ impl App {
             asker: crate::sources::asks::answer,
             window_lock: None,
             teller: tern::tell,
+            tern_typing: HashMap::new(),
+            tern_typing_pending: HashSet::new(),
+            tern_typing_probe: tern::typing,
+            visitor: spawn_xdg_open,
             programs: Harness::installed(),
-        };
-        if app.open == Some(Open::NewTask) {
-            app.draft.folders = app.folders();
         }
-        app
     }
 
     /// The same window, folding the cards `folds` says and remembering what is folded next
@@ -664,9 +679,6 @@ impl App {
         self.status_file = status::path();
         self.sweeper = copy::sweep;
         self.copy_records = copy::records;
-        if self.open == Some(Open::NewTask) {
-            self.draft.folders = self.folders();
-        }
         self.window_lock = heron_core::asks::window_lock()
             .and_then(|lock| heron_core::asks::hold_window(&lock))
             .ok();
@@ -762,6 +774,13 @@ impl App {
                 if self.starting.as_deref().is_some_and(|id| self.find(id).is_some()) {
                     self.starting = None;
                 }
+                let live_keys: HashSet<(u32, u64)> = self
+                    .things()
+                    .iter()
+                    .filter_map(|item| tell_view::agent(item).map(|agent| tell_view::typing_key(item, &agent)))
+                    .collect();
+                self.tern_typing.retain(|key, _| live_keys.contains(key));
+                self.tern_typing_pending.retain(|key| live_keys.contains(key));
                 self.publish_status();
                 let history = self.history_sees();
                 // The new-task view opened before the first look lists its copies now.
@@ -769,14 +788,22 @@ impl App {
                     true => self.sweep_orphans(),
                     false => Task::none(),
                 };
-                Task::batch([self.tell(), history, orphans])
+                let typing = self.refresh_tern_typing();
+                Task::batch([self.tell(), history, orphans, typing])
             }
             Message::Watch(Update::Log(entries)) => {
                 self.history.absorb(entries);
                 Task::none()
             }
-            Message::View((_, Seen::Screen(png))) => {
-                self.screen = Some(image::Handle::from_bytes(png));
+            Message::View((Want::Screen { project, name }, Seen::Screen(png))) => {
+                let matches_open = self.open_thing().is_some_and(|item| {
+                    item.running
+                        && item.isolation == Isolation::Vm
+                        && matches!(&item.detail, Detail::Incus { project: p, .. } if p == &project && item.name == name)
+                });
+                if matches_open {
+                    self.screen = Some(((project, name), image::Handle::from_bytes(png)));
+                }
                 Task::none()
             }
             Message::View((want, seen)) => {
@@ -816,10 +843,9 @@ impl App {
             // A minute is over: a longer span shows it.
             Message::Watch(Update::Recorded) => self.read_spread(),
             Message::Visit(link) => {
-                // Waited for on a thread of its own, so that it leaves no process behind.
-                thread::spawn(move || {
-                    let _ = Command::new("xdg-open").arg(link).status();
-                });
+                if is_safe_web_url(&link) {
+                    (self.visitor)(link);
+                }
                 Task::none()
             }
             Message::Blink => {
@@ -990,7 +1016,7 @@ impl App {
                 self.open = Some(open);
                 match self.open {
                     Some(Open::NewTask) => {
-                        self.draft.folders = self.folders();
+                        let folders = self.load_folders();
                         let models = self.want_models(self.draft.harness);
                         // Only once the wall has been looked at: before, every copy is unknown.
                         let orphans = match self.sight.is_some() {
@@ -998,15 +1024,16 @@ impl App {
                             false => Task::none(),
                         };
                         let git = self.probe_git_facts();
-                        Task::batch([models, orphans, git])
+                        Task::batch([folders, models, orphans, git])
                     }
                     Some(Open::History) => self.enter_history(),
+                    Some(Open::Thing(_)) => self.refresh_tern_typing(),
                     _ => Task::none(),
                 }
             }
             Message::Open(Open::Thing(id)) => {
                 self.unseen.remove(&id);
-                Task::none()
+                self.refresh_tern_typing()
             }
             Message::Open(_) => Task::none(),
             Message::Close => {
@@ -1047,6 +1074,11 @@ impl App {
                 self.draft.problem = None;
                 self.probe_git_facts()
             }
+            Message::Folders(folders) => {
+                self.draft.folders = folders;
+                self.draft.folders_loading = false;
+                Task::none()
+            }
             Message::OwnCopy(on) => {
                 self.draft.own_copy = on;
                 Task::none()
@@ -1069,6 +1101,13 @@ impl App {
             }
             Message::FinishNow => match self.finishing.take() {
                 Some((item, copy, how, task)) => {
+                    if self.find(&item).is_some_and(|thing| thing.running && thing.active) {
+                        self.finished_note = Some((
+                            item,
+                            "It is at work right now: stop it first before finishing its copy.".to_owned(),
+                        ));
+                        return Task::none();
+                    }
                     self.finished_note = Some((item.clone(), "Finishing…".to_owned()));
                     let finisher = self.finisher;
                     let keeper = self.keeper;
@@ -1258,6 +1297,11 @@ impl App {
             Message::RuleAnswer { key, choice } => self.answer_rule(key, choice),
             Message::Tell(item) => self.type_in_tern(item),
             Message::Untold { item, text, problem } => self.untyped(item, text, problem),
+            Message::TernTyping(key, typing) => {
+                self.tern_typing_pending.remove(&key);
+                self.tern_typing.insert(key, typing);
+                Task::none()
+            }
         };
         self.now = SystemTime::now();
         self.keep_awake();
@@ -1562,11 +1606,13 @@ impl App {
     }
 
     /// The first thing to do when the window opens: the view for a new task, when it is the
-    /// one open from the start, needs its list of models; History asks its index.
+    /// one open from the start, needs its list of models and folders; History asks its index;
+    /// an open agent view refreshes its typing state.
     pub fn first_task(&mut self) -> Task<Message> {
         match self.open {
-            Some(Open::NewTask) => self.want_models(self.draft.harness),
+            Some(Open::NewTask) => Task::batch([self.want_models(self.draft.harness), self.load_folders()]),
             Some(Open::History) => self.enter_history(),
+            Some(Open::Thing(_)) => self.refresh_tern_typing(),
             _ => Task::none(),
         }
     }
@@ -1598,48 +1644,27 @@ impl App {
         }
     }
 
-    /// Folders a new agent could work in: where agents work now, then the projects that
-    /// changed last.
-    fn folders(&self) -> Vec<String> {
-        let mut folders: Vec<String> = Vec::new();
-        let mut add = |folder: String| {
-            if !folders.contains(&folder) && folder != "~" {
-                folders.push(folder);
-            }
-        };
-        let copies = (self.copy_records)();
-        for item in self.things() {
-            if let Detail::Agent {
-                folder: Some(folder),
-                worker,
-                ..
-            } = &item.detail
-            {
-                // Map an agent's copy folder back to its real repo so suggestions stay clean.
-                let mapped = worker
-                    .as_ref()
-                    .and_then(|w| copies.iter().find(|c| c.id == w.id))
-                    .map(|c| c.repo.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| folder.clone());
-                add(look::short_path(&mapped));
-            }
-        }
-        let home = std::env::var("HOME").unwrap_or_default();
-        let mut projects: Vec<(SystemTime, String)> = fs::read_dir(format!("{home}/Projects"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-            .filter_map(|entry| {
-                let changed = entry.metadata().and_then(|about| about.modified()).ok()?;
-                Some((changed, look::short_path(&entry.path().to_string_lossy())))
+    /// Loads folders a new agent could work in asynchronously, so `update()` never blocks on
+    /// `copy::records()` or `~/Projects`.
+    fn load_folders(&mut self) -> Task<Message> {
+        self.draft.folders_loading = true;
+        let agent_folders: Vec<(String, Option<String>)> = self
+            .things()
+            .iter()
+            .filter_map(|item| match &item.detail {
+                Detail::Agent {
+                    folder: Some(folder),
+                    worker,
+                    ..
+                } => Some((folder.clone(), worker.as_ref().map(|w| w.id.clone()))),
+                _ => None,
             })
             .collect();
-        projects.sort_by(|a, b| b.cmp(a));
-        projects.into_iter().for_each(|(_, folder)| add(folder));
-        folders.truncate(FOLDERS);
-        folders
+        let copy_records = self.copy_records;
+        Task::perform(
+            background(move || list_folders(&agent_folders, copy_records)),
+            Message::Folders,
+        )
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -2523,11 +2548,24 @@ impl App {
             .into()
     }
 
+    /// The screen picture to show for `item`, only while `item` is a running VM matching the
+    /// cached `(project, name)` key.
+    fn shown_screen(&self, item: &Item) -> Option<&image::Handle> {
+        if !item.running || item.isolation != Isolation::Vm {
+            return None;
+        }
+        let Detail::Incus { project, .. } = &item.detail else {
+            return None;
+        };
+        let ((p, n), screen) = self.screen.as_ref()?;
+        (p == project && n == &item.name).then_some(screen)
+    }
+
     /// The view of one thing: its facts in a hollow, what can be done to it, then each part of
     /// what is known about it under its name, in a hollow of its own.
     fn about<'a>(&'a self, item: &'a Item, room: f32) -> Element<'a, Message> {
         let mut page = Column::new();
-        if let (Isolation::Vm, Some(screen)) = (item.isolation, &self.screen) {
+        if let Some(screen) = self.shown_screen(item) {
             let screen = image(screen.clone()).width(Fill).border_radius(look::ROUND_BUTTON);
             page = page.push(screen).push(space().height(look::S16));
         }
@@ -3847,6 +3885,10 @@ impl App {
                         .on_press(Message::Folder(folder.clone())),
                 );
             }
+        } else if draft.folders_loading {
+            page = page
+                .push(space().height(look::S8))
+                .push(fact("Reading folders…", ON_VIEW_SOFT));
         }
         page = self.copy_switch_part(page);
         page = page
@@ -3890,7 +3932,7 @@ impl App {
             return page;
         };
         let (summary, copy) = (&changed.summary, changed.copy.as_ref());
-        let has_changes = !summary.files.is_empty() || !summary.plain_names.is_empty();
+        let has_changes = !summary.files.is_empty() || !summary.plain_names.is_empty() || !summary.commits.is_empty();
         if let Some(problem) = &changed.problem {
             page = page.push(part("What it changed", warned(problem.clone())));
         }
@@ -3930,11 +3972,13 @@ impl App {
                 if summary.files.len() > 10 {
                     block = block.push(fact(format!("… and {} more", summary.files.len() - 10), ON_VIEW_SOFT));
                 }
-            } else {
+            } else if !summary.plain_names.is_empty() {
                 block = block.push(fact(
                     format!("{} files touched (not a git project)", summary.plain_names.len()),
                     ON_VIEW,
                 ));
+            } else {
+                block = block.push(fact(format!("{} commit(s) made", summary.commits.len()), ON_VIEW));
             }
             block = block
                 .push(space().height(look::S4))
@@ -4099,12 +4143,17 @@ impl App {
                 .wrapping(Wrapping::WordOrGlyph),
             );
         }
+        let copy_button = if self.draft.own_copy {
+            let floor = button(look::label("Its own copy").color(ON_VIEW))
+                .padding([5.0, BUTTON_PAD])
+                .style(look::hollow_entry(Square::Open))
+                .on_press(Message::OwnCopy(false));
+            look::sunk_floor(floor, Square::Open)
+        } else {
+            press("Its own copy", Press::Plain, Message::OwnCopy(true))
+        };
         let toggle = row![
-            history_view::choice(
-                "Its own copy",
-                self.draft.own_copy,
-                Message::OwnCopy(!self.draft.own_copy)
-            ),
+            copy_button,
             fact(if self.draft.own_copy { "on" } else { "off" }, ON_VIEW_SOFT),
         ]
         .spacing(look::S8)
@@ -4531,8 +4580,77 @@ fn keys(event: keyboard::Event) -> Option<Message> {
     }
 }
 
-/// Production finisher: ends the agent via its keeper (if running), waits briefly for it to exit,
-/// and completes the git worktree operation, then forgets the report.
+/// Validates that `link` is a safe `http://` or `https://` URL with a non-empty host and no
+/// whitespace or control characters.
+fn is_safe_web_url(link: &str) -> bool {
+    if link.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let rest = if link.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        &link[7..]
+    } else if link.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        &link[8..]
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split_once(']').map_or("", |(h, _)| h)
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    !host.is_empty()
+}
+
+/// Spawns `xdg-open` on a detached thread so closing it leaves no zombie behind. Note: standard
+/// `/usr/bin/xdg-open` rejects `--`, and `is_safe_web_url` guarantees an `http://`/`https://`
+/// prefix (never starting with `-`).
+fn spawn_xdg_open(link: String) {
+    thread::spawn(move || {
+        let _ = Command::new("xdg-open").arg(link).status();
+    });
+}
+
+/// Collects suggested project folders from running agents' repos and recently modified `~/Projects`.
+fn list_folders(agent_folders: &[(String, Option<String>)], copy_records: fn() -> Vec<copy::Copy>) -> Vec<String> {
+    let mut folders: Vec<String> = Vec::new();
+    let mut add = |folder: String| {
+        if !folders.contains(&folder) && folder != "~" {
+            folders.push(folder);
+        }
+    };
+    let copies = copy_records();
+    for (folder, worker_id) in agent_folders {
+        // Map an agent's copy folder back to its real repo so suggestions stay clean.
+        let mapped = worker_id
+            .as_ref()
+            .and_then(|id| copies.iter().find(|c| &c.id == id))
+            .map(|c| c.repo.to_string_lossy().into_owned())
+            .unwrap_or_else(|| folder.clone());
+        add(look::short_path(&mapped));
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut projects: Vec<(SystemTime, String)> = fs::read_dir(format!("{home}/Projects"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|entry| {
+            let changed = entry.metadata().and_then(|about| about.modified()).ok()?;
+            Some((changed, look::short_path(&entry.path().to_string_lossy())))
+        })
+        .collect();
+    projects.sort_by(|a, b| b.cmp(a));
+    projects.into_iter().for_each(|(_, folder)| add(folder));
+    folders.truncate(FOLDERS);
+    folders
+}
+
+/// Production finisher: ends the agent via its keeper (if running), waits up to 18s (past
+/// `worker.rs`'s 15s SIGTERM + SIGKILL escalation) for it to exit, and completes the git
+/// worktree operation, then forgets the report.
 fn finish_copy(
     copy: &copy::Copy,
     how: copy::Finish,
@@ -4540,23 +4658,56 @@ fn finish_copy(
     keeper: fn(&str, &Order) -> anyhow::Result<()>,
 ) -> anyhow::Result<copy::Outcome> {
     let outcome = copy::finish(copy, how, task, || {
-        let _ = keeper(&copy.id, &Order::End);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
-            let alive = workers::reports()
-                .into_iter()
-                .any(|r| r.id == copy.id && r.phase != crate::worker::Phase::Ended);
-            if !alive {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        Ok(())
+        end_worker_for_copy(
+            &copy.id,
+            keeper,
+            || {
+                workers::reports()
+                    .into_iter()
+                    .any(|r| r.id == copy.id && r.phase != crate::worker::Phase::Ended)
+            },
+            Duration::from_secs(18),
+            Duration::from_millis(100),
+        )
     })?;
     if matches!(outcome, copy::Outcome::Done(_)) {
         let _ = workers::forget(&copy.id);
     }
     Ok(outcome)
+}
+
+/// Orders `id` to end and waits up to `wait` for `is_alive` to become false, ignoring only errors
+/// that mean the agent is already gone/not found.
+fn end_worker_for_copy(
+    id: &str,
+    keeper: fn(&str, &Order) -> anyhow::Result<()>,
+    mut is_alive: impl FnMut() -> bool,
+    wait: Duration,
+    poll: Duration,
+) -> anyhow::Result<()> {
+    if let Err(err) = keeper(id, &Order::End) {
+        let alive = is_alive();
+        let gone = err.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                io.kind() == std::io::ErrorKind::NotFound
+                    || (!alive && io.kind() == std::io::ErrorKind::ConnectionRefused)
+            })
+        });
+        if !gone {
+            return Err(err.context("could not ask the agent to end"));
+        }
+    }
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if !is_alive() {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            anyhow::bail!("The agent did not stop within {} seconds.", wait.as_secs());
+        }
+        thread::sleep(poll.min(deadline.saturating_duration_since(now)));
+    }
 }
 
 /// The window coming to the front or going behind another.
@@ -7397,7 +7548,10 @@ mod resting_tests {
         let mut app = App::new(None, Mode::LightGrey);
         app.changes_page.enter("process:7");
         app.changes_page.general = "Use smaller steps".to_owned();
-        let _ = app.update(Message::Changes(changes_view::Act::Shown(Ok(String::new()))));
+        let _ = app.update(Message::Changes(changes_view::Act::Shown(
+            "process:7".to_owned(),
+            Ok(String::new()),
+        )));
         assert_eq!(app.changes_page.general, "Use smaller steps");
         assert_eq!(app.changes_page.note.as_deref(), Some("Shown in Tern."));
     }
@@ -7562,5 +7716,275 @@ mod resting_tests {
         let _ = app.update(Message::View((want, Seen::Changed(Box::new(changed)))));
         assert!(shows(&app, "What it changed could not be read: permission denied"));
         assert!(shows(&app, "Bring it into heron"));
+    }
+
+    /// F-05: Message::Visit validates http/https URLs (case-insensitive, non-empty host, no
+    /// whitespace or control characters) before invoking xdg-open.
+    #[test]
+    fn visit_only_opens_safe_http_and_https_urls() {
+        static VISITED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn record_visit(url: String) {
+            VISITED.lock().unwrap().push(url);
+        }
+
+        for safe in [
+            "https://example.com",
+            "http://10.43.83.239:3000/dashboard?tab=1",
+            "HTTP://localhost:8080",
+            "Https://[::1]:8443/path",
+        ] {
+            assert!(is_safe_web_url(safe), "expected safe: {safe}");
+        }
+        for unsafe_url in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com",
+            "http://",
+            "https:///path",
+            "http://:8080",
+            "https://user@/path",
+            "-flag",
+            "--help",
+            "https://example.com/with space",
+            "https://example.com/\nnewline",
+            "https://example.com/\x00nul",
+        ] {
+            assert!(!is_safe_web_url(unsafe_url), "expected rejected: {unsafe_url:?}");
+        }
+
+        let mut app = App::new(None, Mode::LightGrey);
+        app.visitor = record_visit;
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "--help",
+            "https://example.com/safe",
+            "HTTP://10.43.83.239:3000",
+        ] {
+            let _ = app.update(Message::Visit(url.to_owned()));
+        }
+        let visited = VISITED.lock().unwrap().clone();
+        assert_eq!(
+            visited,
+            vec![
+                "https://example.com/safe".to_owned(),
+                "HTTP://10.43.83.239:3000".to_owned()
+            ]
+        );
+    }
+
+    /// F-08: "Its own copy" toggle stays clickable in both ON and OFF states, toggling
+    /// `true -> false -> true`.
+    #[test]
+    fn own_copy_toggle_stays_clickable_in_both_states() {
+        let mut app = App::new(Some(Open::NewTask), Mode::LightGrey);
+        let _ = app.update(Message::Folder("~/Projects/heron".to_owned()));
+        let _ = app.update(Message::GitFacts(
+            "~/Projects/heron".to_owned(),
+            Some(copy::GitFacts {
+                repo: PathBuf::from("/tmp/heron"),
+                sub: PathBuf::new(),
+                head: Some("58fe529abc".to_owned()),
+                branch: Some("main".to_owned()),
+                dirty_files: 0,
+                will_copy: Vec::new(),
+            }),
+        ));
+        assert!(app.draft.own_copy);
+        assert!(shows(&app, "on"));
+
+        let first = clicks(&app, "Its own copy");
+        assert!(matches!(&first[..], [Message::OwnCopy(false)]));
+        feed(&mut app, first);
+        assert!(!app.draft.own_copy);
+        assert!(shows(&app, "off"));
+
+        let second = clicks(&app, "Its own copy");
+        assert!(matches!(&second[..], [Message::OwnCopy(true)]));
+        feed(&mut app, second);
+        assert!(app.draft.own_copy);
+        assert!(shows(&app, "on"));
+    }
+
+    /// F-10: FinishNow refuses cleanly if the agent became busy (`running && active`) before
+    /// confirmation, and `end_worker_for_copy` returns errors on keeper failure or timeout.
+    #[test]
+    fn finish_now_refuses_when_agent_became_busy_and_end_worker_handles_errors_and_timeouts() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        static FINISHER_CALLED: AtomicBool = AtomicBool::new(false);
+        fn unexpected_finisher(
+            _: &copy::Copy,
+            _: copy::Finish,
+            _: &str,
+            _: fn(&str, &Order) -> anyhow::Result<()>,
+        ) -> anyhow::Result<copy::Outcome> {
+            FINISHER_CALLED.store(true, Ordering::Relaxed);
+            Ok(copy::Outcome::Done("done".to_owned()))
+        }
+
+        let mut agent = heron_agent("busy1", "/tmp/copy-busy1");
+        let copy = work_copy("busy1", "abc1234");
+        let mut app = App::new(Some(Open::Thing(agent.id.clone())), Mode::LightGrey);
+        app.finisher = unexpected_finisher;
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent.clone()],
+            ..Sight::default()
+        })));
+        reads_changes(
+            &mut app,
+            &agent,
+            changes::Since::Start {
+                folder: PathBuf::from("/tmp/copy-busy1"),
+                commit: "abc1234".to_owned(),
+            },
+            Some(copy.clone()),
+            &["a.rs"],
+        );
+        let _ = app.update(Message::Finish {
+            item: agent.id.clone(),
+            copy: Box::new(copy),
+            how: copy::Finish::BringIn,
+            task: "Fix it".to_owned(),
+        });
+        agent.active = true;
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent.clone()],
+            ..Sight::default()
+        })));
+        let task = app.update(Message::FinishNow);
+        assert!(outputs(task).is_empty());
+        assert!(!FINISHER_CALLED.load(Ordering::Relaxed));
+        assert!(shows(
+            &app,
+            "It is at work right now: stop it first before finishing its copy."
+        ));
+
+        // `end_worker_for_copy`: error when keeper refuses.
+        fn refusing_keeper(_: &str, _: &Order) -> anyhow::Result<()> {
+            anyhow::bail!("keeper refused")
+        }
+        let err = end_worker_for_copy(
+            "w1",
+            refusing_keeper,
+            || false,
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("keeper refused"));
+
+        // `NotFound` when agent is already gone (`is_alive == false`) succeeds.
+        fn not_found_keeper(_: &str, _: &Order) -> anyhow::Result<()> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no socket").into())
+        }
+        assert!(
+            end_worker_for_copy(
+                "w1",
+                not_found_keeper,
+                || false,
+                Duration::from_millis(20),
+                Duration::from_millis(5)
+            )
+            .is_ok()
+        );
+
+        // Agent still alive past timeout returns an error.
+        fn ok_keeper(_: &str, _: &Order) -> anyhow::Result<()> {
+            Ok(())
+        }
+        let timeout_err = end_worker_for_copy(
+            "w1",
+            ok_keeper,
+            || true,
+            Duration::from_millis(15),
+            Duration::from_millis(5),
+        )
+        .unwrap_err();
+        assert!(format!("{timeout_err:#}").contains("did not stop"));
+
+        // Agent exits during wait loop -> succeeds.
+        let polls = AtomicUsize::new(0);
+        assert!(
+            end_worker_for_copy(
+                "w1",
+                ok_keeper,
+                || polls.fetch_add(1, Ordering::Relaxed) < 2,
+                Duration::from_millis(200),
+                Duration::from_millis(2),
+            )
+            .is_ok()
+        );
+    }
+
+    /// F-40: VM screen images are keyed by `(project, name)`, dropped if stale for another VM,
+    /// and rendered only while the matching VM is running.
+    #[test]
+    fn vm_screen_is_keyed_by_vm_and_shown_only_while_running() {
+        let mut vm1 = sandbox("running");
+        vm1.id = "incus:ai-sandbox/vm-1".to_owned();
+        vm1.name = "vm-1".to_owned();
+        vm1.isolation = Isolation::Vm;
+        let mut vm2 = sandbox("running");
+        vm2.id = "incus:ai-sandbox/vm-2".to_owned();
+        vm2.name = "vm-2".to_owned();
+        vm2.isolation = Isolation::Vm;
+
+        let mut app = App::new(Some(Open::Thing(vm1.id.clone())), Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![vm1.clone(), vm2.clone()],
+            ..Sight::default()
+        })));
+
+        // Stale screen from vm-2 while vm-1 is open is dropped.
+        let _ = app.update(Message::View((
+            Want::Screen {
+                project: "ai-sandbox".to_owned(),
+                name: "vm-2".to_owned(),
+            },
+            Seen::Screen(vec![1, 2, 3]),
+        )));
+        assert!(app.screen.is_none());
+        assert!(app.shown_screen(&vm1).is_none());
+
+        // Matching screen for running vm-1 is stored and shown.
+        let _ = app.update(Message::View((
+            Want::Screen {
+                project: "ai-sandbox".to_owned(),
+                name: "vm-1".to_owned(),
+            },
+            Seen::Screen(vec![1, 2, 3]),
+        )));
+        assert!(matches!(&app.screen, Some(((p, n), _)) if p == "ai-sandbox" && n == "vm-1"));
+        assert!(app.shown_screen(&vm1).is_some());
+        assert!(app.shown_screen(&vm2).is_none());
+
+        // When vm-1 stops, its screen is not shown.
+        let mut vm1_stopped = vm1.clone();
+        vm1_stopped.running = false;
+        assert!(app.shown_screen(&vm1_stopped).is_none());
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![vm1_stopped.clone(), vm2],
+            ..Sight::default()
+        })));
+        assert!(shows(&app, "vm-1"));
+    }
+
+    /// F-65: NewTask loads `draft.folders` asynchronously via background task with a loading state
+    /// while in flight.
+    #[test]
+    fn new_task_loads_folders_asynchronously() {
+        let mut app = App::new(None, Mode::LightGrey);
+        app.models
+            .insert(Harness::Omp, Models::Ready(combo_box::State::new(Vec::new())));
+        let task = app.update(Message::Open(Open::NewTask));
+        assert!(app.draft.folders_loading);
+        assert!(shows(&app, "Reading folders…"));
+        let msgs = outputs(task);
+        assert!(msgs.iter().any(|m| matches!(m, Message::Folders(_))));
+        feed(&mut app, vec![Message::Folders(vec!["~/Projects/heron".to_owned()])]);
+        assert!(!app.draft.folders_loading);
+        assert!(shows(&app, "~/Projects/heron"));
     }
 }

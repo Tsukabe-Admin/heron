@@ -13,7 +13,7 @@ use super::{App, Message, background, heading, press, saying_id};
 use crate::{
     look::{self, FIELD_PAD, ON_VIEW_SOFT, Press, fact},
     model::{Detail, Item},
-    sources::tern::{self, Agent, Typing},
+    sources::tern::{Agent, Typing},
 };
 
 /// What the view says under the field.
@@ -41,18 +41,61 @@ pub(super) fn agent(item: &Item) -> Option<Agent> {
 }
 
 /// Whether the view offers to type to the agent: for OMP, from the question the wall already
-/// read off its session; for the others, as `tern::typing` reads it, which costs little. The
-/// keeper of the field (`tern::tell`) reads it afresh before it types.
-fn shown(item: &Item, agent: &Agent) -> Typing {
-    match (&item.detail, agent.harness.as_str(), &agent.session_file) {
-        (Detail::Agent { asks, .. }, ..) if !asks.is_empty() => Typing::Asks,
-        (_, "omp", Some(_)) => Typing::Free,
-        (_, "omp", None) => Typing::Unknown,
-        _ => tern::typing(agent),
-    }
+/// read off its session; for Claude Code, from the cached async `tern::typing` result keyed by
+/// `(pid, started)`; for others, `Typing::Unknown`. The keeper of the field (`tern::tell`)
+/// reads it afresh before it types.
+enum Shown {
+    Ready(Typing),
+    Pending,
+}
+
+pub(super) fn typing_key(item: &Item, agent: &Agent) -> (u32, u64) {
+    let started = match item.ending {
+        Some(crate::model::Ending::Process { pid, started }) if pid == agent.pid => started,
+        _ => 0,
+    };
+    (agent.pid, started)
 }
 
 impl App {
+    fn shown_typing(&self, item: &Item, agent: &Agent) -> Shown {
+        match (&item.detail, agent.harness.as_str(), &agent.session_file) {
+            (Detail::Agent { asks, .. }, ..) if !asks.is_empty() => Shown::Ready(Typing::Asks),
+            (_, "omp", Some(_)) => Shown::Ready(Typing::Free),
+            (_, "omp", None) => Shown::Ready(Typing::Unknown),
+            (_, "claude", _) => match self.tern_typing.get(&typing_key(item, agent)) {
+                Some(&typing) => Shown::Ready(typing),
+                None => Shown::Pending,
+            },
+            _ => Shown::Ready(Typing::Unknown),
+        }
+    }
+
+    /// Refreshes Claude Code's `tern::typing` asynchronously for the open agent view so `view()`
+    /// never reads `/proc` or session JSON synchronously.
+    pub(super) fn refresh_tern_typing(&mut self) -> Task<Message> {
+        let Some(item) = self.open_thing() else {
+            return Task::none();
+        };
+        if !item.running {
+            return Task::none();
+        }
+        let Some(agent) = agent(item) else {
+            return Task::none();
+        };
+        if agent.harness != "claude" {
+            return Task::none();
+        }
+        let key = typing_key(item, &agent);
+        if !self.tern_typing_pending.insert(key) {
+            return Task::none();
+        }
+        let probe = self.tern_typing_probe;
+        Task::perform(background(move || probe(&agent)), move |typing| {
+            Message::TernTyping(key, typing)
+        })
+    }
+
     /// "Tell it something" under an agent in Tern: its field and Send while it shows no question,
     /// else why nothing can be typed.
     pub(super) fn tell_in_tern<'a>(&'a self, mut page: Column<'a, Message>, item: &'a Item) -> Column<'a, Message> {
@@ -61,8 +104,15 @@ impl App {
             return page;
         }
         page = page.push(heading("Tell it something"));
-        if let Some(why) = shown(item, &agent).why_not() {
-            return page.push(fact(why, ON_VIEW_SOFT));
+        match self.shown_typing(item, &agent) {
+            Shown::Pending => {
+                return page.push(fact("Checking whether it asks something…", ON_VIEW_SOFT));
+            }
+            Shown::Ready(typing) => {
+                if let Some(why) = typing.why_not() {
+                    return page.push(fact(why, ON_VIEW_SOFT));
+                }
+            }
         }
         let id = item.id.clone();
         let saying = self.sayings.get(&id).map_or("", String::as_str);
@@ -276,5 +326,46 @@ mod tests {
             &app,
             "Pasted into its pane in Tern but not sent: press Enter there."
         ));
+    }
+
+    #[test]
+    fn claude_code_typing_is_cached_asynchronously_not_read_in_view() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static PROBES: AtomicUsize = AtomicUsize::new(0);
+        fn probe_free(_: &Agent) -> Typing {
+            PROBES.fetch_add(1, Ordering::Relaxed);
+            Typing::Free
+        }
+
+        let mut item = in_tern("claude", 46, None, Vec::new());
+        item.ending = Some(crate::model::Ending::Process {
+            pid: u32::MAX - 1,
+            started: 777,
+        });
+        let mut app = App::new(Some(super::super::Open::Thing(item.id.clone())), look::Mode::LightGrey);
+        app.tern_typing_probe = probe_free;
+
+        let initial = PROBES.load(Ordering::Relaxed);
+        let sight_task = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![item],
+            ..Sight::default()
+        })));
+        assert!(shows(&app, "Checking whether it asks something…"));
+
+        feed(&mut app, outputs(sight_task));
+        assert_eq!(
+            app.tern_typing.get(&(u32::MAX - 1, 777)),
+            Some(&Typing::Free),
+            "cached under (pid, started)"
+        );
+        let after_task = PROBES.load(Ordering::Relaxed);
+        assert_eq!(after_task, initial + 1);
+        assert!(shows(&app, TYPED_THERE));
+        assert!(shows(&app, TYPED_THERE));
+        assert_eq!(
+            PROBES.load(Ordering::Relaxed),
+            after_task,
+            "repeated view() calls must use the cache"
+        );
     }
 }

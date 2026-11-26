@@ -430,8 +430,11 @@ pub struct Figures {
     days: Vec<Spent>,
     models: Vec<Spent>,
     folders: Vec<Spent>,
-    /// The sessions that used the most, each with its program.
+    /// The sessions that used the most (by cost or by tokens), each with its program.
     sessions: Vec<(Spent, Option<Harness>)>,
+    /// Full-span totals across all sessions in the span, used as denominator in `shares()`.
+    sessions_cost: f64,
+    sessions_tokens: f64,
     providers: Vec<Spent>,
     month: Vec<Bill>,
     plans: Plans,
@@ -489,7 +492,8 @@ pub enum Act {
     Scrolled(f32),
     /// Unfolds a step, by its place in the file, or folds it again.
     Unfold(u64, u32),
-    Unfolded(u64, u32, Result<Unfolded, String>),
+    /// What unfolding a step read, tagged with the session opening `.0`.
+    Unfolded(u64, u64, u32, Result<Unfolded, String>),
     /// Back to the list, in a narrow window.
     Back,
     /// Takes the open session up again in a new Tern tab.
@@ -576,11 +580,13 @@ fn follow((harness, source): &(Harness, PathBuf)) -> mpsc::UnboundedReceiver<(Pa
         let mut timeline: Option<Timeline> = None;
         let mut sent = Sent::default();
         let mut stamp = None;
+        let mut tried = false;
         while !sender.is_closed() {
             let now = std::fs::metadata(&source)
                 .ok()
                 .map(|about| (about.modified().ok(), about.len()));
-            if now != stamp {
+            if !tried || now != stamp {
+                tried = true;
                 stamp = now;
                 let read = match &mut timeline {
                     None => Timeline::read(harness, &source).map(|read| Some(sent.all(&timeline.insert(read).steps))),
@@ -956,7 +962,10 @@ impl App {
                 Task::none()
             }
             Act::Unfold(offset, part) => self.unfold(offset, part),
-            Act::Unfolded(offset, part, unfolded) => {
+            Act::Unfolded(opening, offset, part, unfolded) => {
+                if opening != self.past.openings {
+                    return Task::none();
+                }
                 // Folded again meanwhile: what was read is not wanted.
                 if let Some(held) = self
                     .past
@@ -1275,10 +1284,11 @@ impl App {
         let (Some((harness, source)), Some(step)) = (opened.file.clone(), step) else {
             return Task::none();
         };
+        let opening = self.past.openings;
         opened.unfolded.insert((offset, part), None);
         Task::perform(
             background(move || past::unfold(harness, &source, &step).map_err(|error| format!("{error:#}"))),
-            move |unfolded| Message::Past(Act::Unfolded(offset, part, unfolded)),
+            move |unfolded| Message::Past(Act::Unfolded(opening, offset, part, unfolded)),
         )
     }
 
@@ -1338,6 +1348,7 @@ impl App {
             Detail::Agent {
                 harness,
                 folder: Some(folder),
+                session_file: None,
                 ..
             } => *harness == session.harness.key() && *folder == session.folder,
             _ => false,
@@ -1690,7 +1701,10 @@ impl App {
         }
         page = page.push(heading("What it did"));
         let Some(steps) = &opened.steps else {
-            return page.push(fact("Reading its steps…", ON_VIEW_SOFT)).into();
+            if opened.trouble.is_none() {
+                return page.push(fact("Reading its steps…", ON_VIEW_SOFT)).into();
+            }
+            return page.into();
         };
         if steps.is_empty() {
             return page.push(fact("Nothing is written in it yet.", ON_VIEW_SOFT)).into();
@@ -2024,10 +2038,18 @@ impl App {
                 opens: spent.session.map(|key| Message::Past(Act::Open(key))),
             })
             .collect();
+        let session_total = if money {
+            figures.sessions_cost
+        } else {
+            figures.sessions_tokens
+        };
         let mut right = column![
-            part("By model", shares(models, inside, money)),
-            part("By folder", shares(folders, inside, money)),
-            part("The sessions that used the most", shares(sessions, inside, money)),
+            part("By model", shares(models, inside, money, None)),
+            part("By folder", shares(folders, inside, money, None)),
+            part(
+                "The sessions that used the most",
+                shares(sessions, inside, money, Some(session_total)),
+            ),
         ]
         .width(Fill);
         let unpriced: Vec<String> = figures
@@ -2247,8 +2269,8 @@ struct Line {
 }
 
 /// Rows like those of what holds a memory (LOOK.md rule 19): a name, a bar as long as its
-/// share of all the rows, and the amount; the first `ROWS`.
-fn shares<'a>(lines: Vec<Line>, room: f32, money: bool) -> Element<'a, Message> {
+/// share of all the rows (or `full_total` when given), and the amount; the first `ROWS`.
+fn shares<'a>(lines: Vec<Line>, room: f32, money: bool, full_total: Option<f64>) -> Element<'a, Message> {
     let mut lines = lines;
     if !money {
         lines.sort_by(|a, b| b.value.total_cmp(&a.value));
@@ -2256,7 +2278,9 @@ fn shares<'a>(lines: Vec<Line>, room: f32, money: bool) -> Element<'a, Message> 
     if lines.is_empty() {
         return fact("Nothing in this span.", ON_VIEW_SOFT).into();
     }
-    let total: f64 = lines.iter().map(|line| line.value).sum::<f64>().max(f64::MIN_POSITIVE);
+    let total: f64 = full_total
+        .unwrap_or_else(|| lines.iter().map(|line| line.value).sum())
+        .max(f64::MIN_POSITIVE);
     let words = room - BAR - AMOUNT - 2.0 * look::S16;
     let mut list = Column::new().spacing(look::S8).width(Fill);
     for line in lines.into_iter().take(ROWS) {
@@ -2397,11 +2421,31 @@ fn figures(index: &Index, span: Span, plans: Option<&Path>, agent: Option<&Path>
         Some(Err(error)) => (Plans::default(), Some(format!("{error:#}"))),
         None => (Plans::default(), None),
     };
-    let sessions = index
-        .usage(Group::Session, from, now)?
+    let all_sessions = index.usage(Group::Session, from, now)?;
+    let sessions_cost: f64 = all_sessions.iter().map(|s| s.usage.cost.unwrap_or(0.0)).sum();
+    let sessions_tokens: f64 = all_sessions.iter().map(|s| s.usage.tokens() as f64).sum();
+    // Keep top ROWS by cost union top ROWS by tokens so Tokens mode keeps high-token $0 sessions.
+    let mut by_tokens: Vec<usize> = (0..all_sessions.len()).collect();
+    by_tokens.sort_by(|&a, &b| {
+        all_sessions[b]
+            .usage
+            .tokens()
+            .cmp(&all_sessions[a].usage.tokens())
+            .then_with(|| {
+                all_sessions[b]
+                    .usage
+                    .cost
+                    .unwrap_or(0.0)
+                    .total_cmp(&all_sessions[a].usage.cost.unwrap_or(0.0))
+            })
+    });
+    let mut kept = std::collections::BTreeSet::new();
+    kept.extend(0..ROWS.min(all_sessions.len()));
+    kept.extend(by_tokens.into_iter().take(ROWS));
+    let sessions = kept
         .into_iter()
-        .take(ROWS)
-        .map(|spent| {
+        .map(|idx| {
+            let spent = all_sessions[idx].clone();
             let session = spent.session.and_then(|key| index.session(key).ok().flatten());
             (spent, session.map(|session| session.harness))
         })
@@ -2417,6 +2461,8 @@ fn figures(index: &Index, span: Span, plans: Option<&Path>, agent: Option<&Path>
         models: index.usage(Group::Model, from, now)?,
         folders: index.usage(Group::Folder, from, now)?,
         sessions,
+        sessions_cost,
+        sessions_tokens,
         providers: index.usage(Group::Provider, from, now)?,
         month: index.month(&plans, now)?,
         plans,
@@ -3800,5 +3846,192 @@ mod tests {
             top = session_scrolled(ui, renderer);
         });
         assert_eq!(top, 0.0, "the second session opened where the first was scrolled to");
+    }
+
+    /// F-41: A missing session file immediately surfaces an error instead of hanging on
+    /// "Reading its steps…" forever.
+    #[test]
+    fn follow_surfaces_missing_session_file_error_immediately() {
+        let fixture = Fixture::new();
+        let missing = fixture.root.join("missing.jsonl");
+        let mut steps = follow(&(Harness::Omp, missing.clone()));
+        let (source, read) = block_on(steps.next()).expect("missing file should emit an immediate error");
+        assert_eq!(source, missing);
+        assert!(read.is_err());
+
+        let mut app = reading(&fixture, None);
+        app.open = Some(Open::History);
+        app.past.opened = Some(Opened::new(None, Some((Harness::Omp, missing)), None, None));
+        settle(&mut app, vec![Message::Past(Act::Steps(source, read))]);
+        assert!(!shows(&app, "Reading its steps…"));
+        assert!(app.past.opened.as_ref().and_then(|o| o.trouble.as_ref()).is_some());
+    }
+
+    /// F-42: A crashed unclosed OMP session is not claimed as written by another running OMP
+    /// agent in the same folder that already knows its own `session_file`.
+    #[test]
+    fn crashed_omp_session_is_not_claimed_by_agent_with_known_session_file() {
+        let fixture = Fixture::new();
+        let crashed_file = omp_session(
+            &fixture,
+            "-here/2026-11-23T10-00-00-000Z_a.jsonl",
+            "Crashed A",
+            None,
+            1,
+            false,
+        );
+        let live_file = omp_session(
+            &fixture,
+            "-here/2026-11-23T10-05-00-000Z_b.jsonl",
+            "Live B",
+            None,
+            1,
+            false,
+        );
+        let now_secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut live_agent = agent_in(&live_file);
+        if let Detail::Agent { folder, .. } = &mut live_agent.detail {
+            *folder = Some(fixture.root.display().to_string());
+        }
+
+        let mut app = reading(&fixture, None);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![live_agent],
+            ..Sight::default()
+        })));
+        open_history(&mut app);
+
+        let index = Index::open(&fixture.index).unwrap();
+        let mut session_a = index.session_at(&crashed_file).unwrap().unwrap();
+        session_a.last = SystemTime::UNIX_EPOCH + Duration::from_secs(now_secs - 30);
+        let session_b = index.session_at(&live_file).unwrap().unwrap();
+
+        assert!(
+            app.writer(&session_a).is_none(),
+            "crashed A must not be claimed by agent B"
+        );
+        assert!(app.writer(&session_b).is_some(), "live B belongs to agent B");
+        assert_eq!(app.session_square(&session_a), Square::Stopped);
+    }
+
+    /// F-43: Tokens mode keeps high-token $0 local sessions even with >10 costlier sessions and
+    /// computes shares against the full-span total.
+    #[test]
+    fn tokens_mode_keeps_high_token_local_session_with_accurate_full_span_share() {
+        let fixture = Fixture::new();
+        let dir = fixture.root.join("omp/-here");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..11 {
+            let path = dir.join(format!("costly_{i}.jsonl"));
+            fixtures::write(
+                &path,
+                &[
+                    fixtures::omp_title(&format!("Costly {i}")),
+                    format!(r#"{{"type":"session","version":3,"id":"c{i}","timestamp":"2026-11-23T10:00:00.000Z","cwd":"/w"}}"#),
+                    r#"{"type":"message","timestamp":"2026-11-23T10:00:01.000Z","message":{"role":"user","content":"go","attribution":"user"}}"#.into(),
+                    r#"{"type":"message","timestamp":"2026-11-23T10:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"provider":"anthropic","model":"claude-opus-5-5","stopReason":"stop","usage":{"input":100,"output":100,"cacheRead":0,"cacheWrite":0,"cost":{"total":5.0}}}}"#.into(),
+                ],
+            );
+        }
+        let local_path = dir.join("local_big.jsonl");
+        fixtures::write(
+            &local_path,
+            &[
+                fixtures::omp_title("Local giant"),
+                r#"{"type":"session","version":3,"id":"local1","timestamp":"2026-11-23T10:00:00.000Z","cwd":"/w"}"#.into(),
+                r#"{"type":"message","timestamp":"2026-11-23T10:00:01.000Z","message":{"role":"user","content":"go","attribution":"user"}}"#.into(),
+                r#"{"type":"message","timestamp":"2026-11-23T10:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"provider":"ollama","model":"qwen3","stopReason":"stop","usage":{"input":50000,"output":10000,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.0}}}}"#.into(),
+            ],
+        );
+
+        let mut index = Index::open(&fixture.index).unwrap();
+        index.refresh(&fixture.places, &mut |_| {}).unwrap();
+        let figs = figures(&index, Span::All, None, None).unwrap();
+        assert!(
+            figs.sessions.iter().any(|(s, _)| s.name == "Local giant"),
+            "high-token $0 session was truncated before Tokens mode"
+        );
+        let expected_cost: f64 = index
+            .usage(Group::Session, std::time::UNIX_EPOCH, SystemTime::now())
+            .unwrap()
+            .iter()
+            .map(|s| s.usage.cost.unwrap_or(0.0))
+            .sum();
+        let expected_tokens: f64 = index
+            .usage(Group::Session, std::time::UNIX_EPOCH, SystemTime::now())
+            .unwrap()
+            .iter()
+            .map(|s| s.usage.tokens() as f64)
+            .sum();
+        assert!((figs.sessions_cost - expected_cost).abs() < 1e-6);
+        assert!((figs.sessions_tokens - expected_tokens).abs() < 1e-6);
+
+        let mut app = reading(&fixture, None);
+        app.open = Some(Open::History);
+        settle(
+            &mut app,
+            vec![
+                Message::Past(Act::Tab(Tab::Usage)),
+                Message::Past(Act::UsageSpan(Span::All)),
+                Message::Past(Act::Money(false)),
+            ],
+        );
+        assert!(shows(&app, "Local giant"));
+        assert!(shows(&app, "60 k"));
+    }
+
+    /// F-66: Stale `Unfolded` replies from a previous session opening are ignored.
+    #[test]
+    fn stale_unfolded_reply_from_previous_opening_is_ignored() {
+        let fixture = Fixture::new();
+        omp_session(&fixture, LONG, "Session One", None, 2, true);
+        let mut app = reading(&fixture, None);
+        open_history(&mut app);
+
+        let k1 = key_of(&app, "FIX: First title");
+        let k2 = key_of(&app, "Session One");
+        settle(&mut app, vec![Message::Past(Act::Open(k1))]);
+        follow_once(&mut app);
+        let opening1 = app.past.openings;
+        let step = app
+            .past
+            .opened
+            .as_ref()
+            .unwrap()
+            .steps
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|s| matches!(s.kind, Kind::Tool(_)))
+            .unwrap()
+            .clone();
+
+        let unfold1 = app.update(Message::Past(Act::Unfold(step.offset, step.part)));
+        // Switch to another session before unfold1 finishes.
+        settle(&mut app, vec![Message::Past(Act::Open(k2))]);
+        follow_once(&mut app);
+        assert_ne!(app.past.openings, opening1);
+        // Simulate an unfolded slot at the same (offset, part) on session 2 waiting for its own reply.
+        app.past
+            .opened
+            .as_mut()
+            .unwrap()
+            .unfolded
+            .insert((step.offset, step.part), None);
+        feed(&mut app, outputs(unfold1));
+        assert!(
+            app.past
+                .opened
+                .as_ref()
+                .unwrap()
+                .unfolded
+                .get(&(step.offset, step.part))
+                .unwrap()
+                .is_none(),
+            "stale Unfolded from opening1 overwrote opening2"
+        );
     }
 }
