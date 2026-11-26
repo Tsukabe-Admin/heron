@@ -31,7 +31,6 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::Path,
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -78,6 +77,14 @@ const LOOK_AT_MOST: Duration = Duration::from_secs(1);
 const RETELL: Duration = Duration::from_secs(1);
 /// How many blocked attempts are kept for `exec`'s note.
 const KEPT_ATTEMPTS: usize = 1000;
+/// Per-sandbox caps on logged and folded hosts, and total cap on remembered answered IDs.
+const MOST_LOGGED_PER_SANDBOX: usize = 500;
+const MOST_FOLDED_PER_SANDBOX: usize = 500;
+const MOST_ANSWERED: usize = 1000;
+/// Bounds on concurrent DNS lookups, tried dial addresses, and chunked framing lines.
+const MAX_RESOLVE_CONCURRENCY: usize = 64;
+const MAX_DIAL_ADDRESSES: usize = 8;
+const MAX_CHUNK_LINE: usize = 8 * 1024;
 /// The TLS alert `access_denied`: what a TLS client is told when its site is blocked.
 const TLS_ACCESS_DENIED: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x31];
 
@@ -204,18 +211,54 @@ struct Open {
     /// Being answered right now: a second answer is too late.
     answering: bool,
     notice: Option<Notice>,
+    /// True while a desktop notice is being spawned outside the state lock.
+    noticing: bool,
 }
 
 impl Open {
-    /// Writes the question out again, with what changed since, at most once a `RETELL`.
-    fn retell(&mut self, dir: &Path) {
+    /// Returns a clone of the question if enough time (`RETELL`) has passed to write it again.
+    fn take_retell(&mut self) -> Option<Question> {
         if self.told_at.elapsed() < RETELL {
-            return;
+            return None;
         }
         self.told_at = Instant::now();
-        if let Err(error) = asks::post(dir, &self.question) {
-            eprintln!("{error:#}");
+        Some(self.question.clone())
+    }
+}
+
+#[derive(Default)]
+struct LoggedSandbox {
+    entries: HashSet<(String, u16, bool)>,
+    overflowed: bool,
+}
+
+#[derive(Default)]
+struct Answered {
+    guests: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl Answered {
+    fn contains(&self, id: &str) -> bool {
+        self.guests.contains_key(id)
+    }
+
+    fn insert(&mut self, id: String, guest: String) {
+        if self.guests.contains_key(&id) {
+            return;
         }
+        self.guests.insert(id.clone(), guest);
+        self.order.push_back(id);
+        while self.order.len() > MOST_ANSWERED {
+            if let Some(old) = self.order.pop_front() {
+                self.guests.remove(&old);
+            }
+        }
+    }
+
+    fn retain_guests(&mut self, live: &HashSet<String>) {
+        self.guests.retain(|_, guest| live.contains(guest));
+        self.order.retain(|id| self.guests.contains_key(id));
     }
 }
 
@@ -229,12 +272,12 @@ struct State {
     folded: HashMap<String, HashSet<String>>,
     /// "Keep it blocked", for as long as the sandbox lives.
     refused: HashSet<(String, String)>,
-    /// What is in the action log already: sandbox, site, port, allowed.
-    logged: HashSet<(String, String, u16, bool)>,
+    /// What is in the action log already, per sandbox: site, port, allowed.
+    logged: HashMap<String, LoggedSandbox>,
     attempts: VecDeque<Attempt>,
     /// Open connections, by sandbox.
     connections: HashMap<String, usize>,
-    answered: HashSet<String>,
+    answered: Answered,
 }
 
 /// The site filter.
@@ -298,8 +341,9 @@ impl<W: World> Filter<W> {
         let gone: Vec<Open> = {
             let mut state = lock(&self.state);
             state.refused.retain(|(name, _)| names.contains(name));
-            state.logged.retain(|(name, ..)| names.contains(name));
+            state.logged.retain(|name, _| names.contains(name));
             state.folded.retain(|name, _| names.contains(name));
+            state.answered.retain_guests(&names);
             state
                 .connections
                 .retain(|name, count| *count > 0 || names.contains(name));
@@ -312,7 +356,7 @@ impl<W: World> Filter<W> {
             keys.iter().filter_map(|key| state.open.remove(key)).collect()
         };
         for open in gone {
-            self.close(open, "withdrawn", false);
+            self.close(open, "withdrawn", false, false).await;
         }
         Ok(())
     }
@@ -371,17 +415,35 @@ impl<W: World> Filter<W> {
             return;
         };
         let port = web.port();
-        let (head, name) = match tokio::time::timeout(NAME_TIME, read_name(&mut stream, web)).await {
+        enum Initial {
+            Tls { head: Vec<u8>, name: Option<String> },
+            Http(Option<(HttpHead, Vec<u8>)>),
+        }
+        let initial = match tokio::time::timeout(NAME_TIME, async {
+            match web {
+                Web::Tls => read_name(&mut stream, web)
+                    .await
+                    .map(|(head, name)| Initial::Tls { head, name }),
+                Web::Http => read_http(&mut stream).await.map(Initial::Http),
+            }
+        })
+        .await
+        {
             Ok(Ok(read)) => read,
             _ => return,
         };
-        let Some(host) = name.as_deref().and_then(rules::host_name) else {
-            self.blocked(&guest, "(no name)", port, Why::NoName, false);
+        let raw_name = match &initial {
+            Initial::Tls { name, .. } => name.as_deref(),
+            Initial::Http(Some((http, _))) => Some(http.host.as_str()),
+            Initial::Http(None) => None,
+        };
+        let Some(host) = raw_name.and_then(rules::host_name) else {
+            self.blocked(&guest, "(no name)", port, Why::NoName, false).await;
             refuse(&mut stream, web, "this site", Why::NoName, false).await;
             return;
         };
         if let Err((why, asked)) = self.decide(&guest, &host, port).await {
-            self.blocked(&guest, &host, port, why, asked);
+            self.blocked(&guest, &host, port, why, asked).await;
             refuse(&mut stream, web, &host, why, asked).await;
             return;
         }
@@ -394,16 +456,24 @@ impl<W: World> Filter<W> {
             Err(_) => return,
         };
         if addresses.is_empty() {
-            self.blocked(&guest, &host, port, Why::PrivateAddress, false);
+            self.blocked(&guest, &host, port, Why::PrivateAddress, false).await;
             refuse(&mut stream, web, &host, Why::PrivateAddress, false).await;
             return;
         }
         let Some(mut upstream) = dial(&addresses).await else {
             return;
         };
-        self.note(&guest.name, &host, port, true, None);
-        if upstream.write_all(&head).await.is_ok() {
-            splice(&mut stream, &mut upstream, IDLE_TIME).await;
+        self.note(&guest.name, &host, port, true, None).await;
+        match initial {
+            Initial::Tls { head, .. } => {
+                if upstream.write_all(&head).await.is_ok() {
+                    splice(&mut stream, &mut upstream, IDLE_TIME).await;
+                }
+            }
+            Initial::Http(Some((http, body_prefix))) => {
+                forward_http(&mut stream, &mut upstream, http, &body_prefix).await;
+            }
+            Initial::Http(None) => unreachable!(),
         }
     }
 
@@ -429,7 +499,7 @@ impl<W: World> Filter<W> {
             Reach::Quiet => return Err((Why::Quiet, false)),
             _ => return Err((Why::NotListed, false)),
         }
-        let Some(mut decided) = self.raise(guest, host, port) else {
+        let Some(mut decided) = self.raise(guest, host, port).await else {
             return Err((Why::NotListed, false));
         };
         // Held while the user might answer: a yes in time lets this very connection through.
@@ -443,109 +513,206 @@ impl<W: World> Filter<W> {
     /// Asks the user whether `guest` may reach `host`, or counts one more try of the question
     /// already open about it. Gives back where the answer is told; `None` when the sandbox has
     /// `MOST_QUESTIONS` open already, and the site is only counted on the newest.
-    fn raise(&self, guest: &Guest, host: &str, port: u16) -> Option<watch::Receiver<Option<bool>>> {
+    async fn raise(&self, guest: &Guest, host: &str, port: u16) -> Option<watch::Receiver<Option<bool>>> {
         let now = incus::now();
         let key = (guest.name.clone(), host.to_owned());
-        let mut state = lock(&self.state);
-        let state = &mut *state;
-        if let Some(open) = state.open.get_mut(&key) {
-            let about = &mut open.question.about;
-            about.tries = Some(about.tries.unwrap_or(1) + 1);
-            about.last_tried_at = Some(now);
-            open.retell(&self.place.dir);
-            return Some(open.decided.subscribe());
+        enum Action {
+            Retell {
+                question: Option<Question>,
+                rx: Option<watch::Receiver<Option<bool>>>,
+            },
+            Create {
+                question: Question,
+                number: u64,
+                should_tell: bool,
+                told: watch::Receiver<Option<bool>>,
+            },
         }
-        let (count, noticed) = state
-            .open
-            .iter()
-            .filter(|((name, _), _)| *name == guest.name)
-            .fold((0, false), |(count, noticed), (_, open)| {
-                (count + 1, noticed || open.notice.is_some())
-            });
-        if count >= MOST_QUESTIONS {
-            let folded = state.folded.entry(guest.name.clone()).or_default();
-            folded.insert(host.to_owned());
-            let newest = state
-                .open
-                .iter_mut()
-                .filter(|((name, _), _)| *name == guest.name)
-                .map(|(_, open)| open)
-                .max_by_key(|open| open.number);
-            if let Some(newest) = newest {
-                let asked = newest.question.about.host.as_deref().unwrap_or_default();
-                newest.question.detail = site_detail(&guest.name, asked, folded.len());
-                newest.retell(&self.place.dir);
+        let action = {
+            let mut state = lock(&self.state);
+            if let Some(open) = state.open.get_mut(&key) {
+                let about = &mut open.question.about;
+                about.tries = Some(about.tries.unwrap_or(1) + 1);
+                about.last_tried_at = Some(now);
+                Action::Retell {
+                    question: open.take_retell(),
+                    rx: Some(open.decided.subscribe()),
+                }
+            } else {
+                let (count, noticed) = state
+                    .open
+                    .iter()
+                    .filter(|((name, _), _)| *name == guest.name)
+                    .fold((0, false), |(count, noticed), (_, open)| {
+                        (count + 1, noticed || open.notice.is_some() || open.noticing)
+                    });
+                if count >= MOST_QUESTIONS {
+                    let folded = state.folded.entry(guest.name.clone()).or_default();
+                    if folded.len() < MOST_FOLDED_PER_SANDBOX {
+                        folded.insert(host.to_owned());
+                    }
+                    let count_folded = folded.len();
+                    let question = state
+                        .open
+                        .iter_mut()
+                        .filter(|((name, _), _)| *name == guest.name)
+                        .map(|(_, open)| open)
+                        .max_by_key(|open| open.number)
+                        .and_then(|newest| {
+                            let asked = newest.question.about.host.as_deref().unwrap_or_default();
+                            newest.question.detail = site_detail(&guest.name, asked, count_folded);
+                            newest.take_retell()
+                        });
+                    Action::Retell { question, rx: None }
+                } else {
+                    let (decided, told) = watch::channel(None);
+                    let Ok(id) = asks::new_id() else { return Some(told) };
+                    let question = Question {
+                        v: asks::VERSION,
+                        id,
+                        asked_at: now,
+                        gives_up_at: None,
+                        asker: Asker::this_process(asks::PROXY_SOCKET),
+                        about: About {
+                            kind: Kind::Site,
+                            tool: None,
+                            call_id: None,
+                            env_id: Some(guest.name.clone()),
+                            host: Some(host.to_owned()),
+                            port: Some(port),
+                            rule: "network.blocked".to_owned(),
+                            arguments: None,
+                            tries: Some(1),
+                            last_tried_at: Some(now),
+                        },
+                        agent: None,
+                        open: Some(guest.name.clone()),
+                        title: format!("Wants to reach {host}"),
+                        detail: site_detail(&guest.name, host, 0),
+                        choices: vec![
+                            Choice::new("allow-sandbox", "Allow for this sandbox"),
+                            Choice::new("allow-always", "Allow for every sandbox"),
+                            Choice::new("deny", "Keep it blocked"),
+                        ],
+                        note: false,
+                    };
+                    if let Some(folded) = state.folded.get_mut(&guest.name) {
+                        folded.remove(host);
+                    }
+                    state.opened += 1;
+                    let number = state.opened;
+                    let should_tell = !noticed;
+                    state.open.insert(
+                        key.clone(),
+                        Open {
+                            question: question.clone(),
+                            number,
+                            decided,
+                            told_at: Instant::now(),
+                            answering: false,
+                            notice: None,
+                            noticing: should_tell,
+                        },
+                    );
+                    Action::Create {
+                        question,
+                        number,
+                        should_tell,
+                        told,
+                    }
+                }
             }
-            return None;
-        }
-        let (decided, told) = watch::channel(None);
-        let Ok(id) = asks::new_id() else { return Some(told) };
-        let question = Question {
-            v: asks::VERSION,
-            id,
-            asked_at: now,
-            gives_up_at: None,
-            asker: Asker::this_process(asks::PROXY_SOCKET),
-            about: About {
-                kind: Kind::Site,
-                tool: None,
-                call_id: None,
-                env_id: Some(guest.name.clone()),
-                host: Some(host.to_owned()),
-                port: Some(port),
-                rule: "network.blocked".to_owned(),
-                arguments: None,
-                tries: Some(1),
-                last_tried_at: Some(now),
-            },
-            agent: None,
-            open: Some(guest.name.clone()),
-            title: format!("Wants to reach {host}"),
-            detail: site_detail(&guest.name, host, 0),
-            choices: vec![
-                Choice::new("allow-sandbox", "Allow for this sandbox"),
-                Choice::new("allow-always", "Allow for every sandbox"),
-                Choice::new("deny", "Keep it blocked"),
-            ],
-            note: false,
         };
-        if let Err(error) = asks::post(&self.place.dir, &question) {
-            eprintln!("{error:#}");
-            return Some(told);
-        }
-        if let Err(error) = audit::asked(&self.place.log, &question.asking()) {
-            eprintln!("{error:#}");
-        }
-        // One desktop notice a sandbox at a time: the rest are in the window.
-        let notice = if noticed { None } else { (self.place.tell)(&question) };
-        if let Some(folded) = state.folded.get_mut(&guest.name) {
-            folded.remove(host);
-        }
-        state.opened += 1;
-        state.open.insert(
-            key,
-            Open {
+
+        match action {
+            Action::Retell { question, rx } => {
+                if let Some(question) = question {
+                    let dir = self.place.dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(error) = asks::post(&dir, &question) {
+                            eprintln!("{error:#}");
+                        }
+                    })
+                    .await;
+                }
+                rx
+            }
+            Action::Create {
                 question,
-                number: state.opened,
-                decided,
-                told_at: Instant::now(),
-                answering: false,
-                notice,
-            },
-        );
-        Some(told)
+                number,
+                should_tell,
+                told,
+            } => {
+                let dir = self.place.dir.clone();
+                let log = self.place.log.clone();
+                let tell = self.place.tell;
+                let id = question.id.clone();
+                let (posted, notice) = tokio::task::spawn_blocking(move || {
+                    if let Err(error) = asks::post(&dir, &question) {
+                        eprintln!("{error:#}");
+                        return (false, None);
+                    }
+                    if let Err(error) = audit::asked(&log, &question.asking()) {
+                        eprintln!("{error:#}");
+                    }
+                    let notice = if should_tell { tell(&question) } else { None };
+                    (true, notice)
+                })
+                .await
+                .unwrap_or((false, None));
+
+                if !posted {
+                    let mut state = lock(&self.state);
+                    if state.open.get(&key).is_some_and(|open| open.number == number) {
+                        state.open.remove(&key);
+                    }
+                    return Some(told);
+                }
+
+                let stale_notice = {
+                    let mut state = lock(&self.state);
+                    if let Some(open) = state.open.get_mut(&key).filter(|open| open.number == number) {
+                        open.noticing = false;
+                        open.notice = notice;
+                        None
+                    } else {
+                        Some(notice)
+                    }
+                };
+                if let Some(stale) = stale_notice {
+                    let dir = self.place.dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        asks::remove(&dir, &id);
+                        drop(stale);
+                    })
+                    .await;
+                }
+                Some(told)
+            }
+        }
     }
 
     /// Ends the question `open` with `answer`: its file goes, the log says so, and what is held
     /// for it is let through or refused.
-    fn close(&self, open: Open, answer: &str, allowed: bool) {
-        let question = &open.question;
-        asks::remove(&self.place.dir, &question.id);
-        let millis = incus::now().saturating_sub(question.asked_at) * 1000;
-        if let Err(error) = audit::answered(&self.place.log, &question.asking(), answer, millis, None) {
-            eprintln!("{error:#}");
+    async fn close(&self, mut open: Open, answer: &str, allowed: bool, remember: bool) {
+        let notice = open.notice.take();
+        let question = open.question;
+        if remember {
+            let env_id = question.about.env_id.clone().unwrap_or_default();
+            lock(&self.state).answered.insert(question.id.clone(), env_id);
         }
-        lock(&self.state).answered.insert(question.id.clone());
+        let dir = self.place.dir.clone();
+        let log = self.place.log.clone();
+        let answer = answer.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            asks::remove(&dir, &question.id);
+            let millis = incus::now().saturating_sub(question.asked_at) * 1000;
+            if let Err(error) = audit::answered(&log, &question.asking(), &answer, millis, None) {
+                eprintln!("{error:#}");
+            }
+            drop(notice);
+        })
+        .await;
         let _ = open.decided.send(Some(allowed));
     }
 
@@ -595,7 +762,7 @@ impl<W: World> Filter<W> {
             state.open.remove(&found)
         };
         if let Some(open) = open {
-            self.close(open, choice, choice != "deny");
+            self.close(open, choice, choice != "deny", true).await;
         }
         json!({"ok": true})
     }
@@ -624,23 +791,41 @@ impl<W: World> Filter<W> {
     }
 
     /// Writes into the action log that `name` reached `host` on `port`, or was blocked, unless
-    /// it says so already.
-    fn note(&self, name: &str, host: &str, port: u16, allowed: bool, why: Option<Why>) {
-        let new = lock(&self.state)
-            .logged
-            .insert((name.to_owned(), host.to_owned(), port, allowed));
-        if !new {
+    /// it says so already, and within `MOST_LOGGED_PER_SANDBOX`.
+    async fn note(&self, name: &str, host: &str, port: u16, allowed: bool, why: Option<Why>) {
+        let entry_to_log = {
+            let mut state = lock(&self.state);
+            let sandbox = state.logged.entry(name.to_owned()).or_default();
+            let key = (host.to_owned(), port, allowed);
+            if sandbox.entries.contains(&key) {
+                None
+            } else if sandbox.entries.len() < MOST_LOGGED_PER_SANDBOX {
+                sandbox.entries.insert(key);
+                let verdict = if allowed { "allowed" } else { "blocked" };
+                Some((host.to_owned(), port, verdict, why.map(Why::word)))
+            } else if !allowed && !sandbox.overflowed {
+                sandbox.overflowed = true;
+                Some(("(overflow)".to_owned(), 0, "blocked", Some("overflow")))
+            } else {
+                None
+            }
+        };
+        let Some((host, port, verdict, why_word)) = entry_to_log else {
             return;
-        }
-        let verdict = if allowed { "allowed" } else { "blocked" };
-        if let Err(error) = audit::site(&self.place.log, name, host, port, verdict, why.map(Why::word)) {
-            eprintln!("{error:#}");
-        }
+        };
+        let log = self.place.log.clone();
+        let name = name.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(error) = audit::site(&log, &name, &host, port, verdict, why_word) {
+                eprintln!("{error:#}");
+            }
+        })
+        .await;
     }
 
     /// Keeps a blocked attempt for `exec`'s note, and logs it the first time.
-    fn blocked(&self, guest: &Guest, host: &str, port: u16, why: Why, asked: bool) {
-        self.note(&guest.name, host, port, false, Some(why));
+    async fn blocked(&self, guest: &Guest, host: &str, port: u16, why: Why, asked: bool) {
+        self.note(&guest.name, host, port, false, Some(why)).await;
         let mut state = lock(&self.state);
         state.attempts.push_back(Attempt {
             env_id: guest.name.clone(),
@@ -706,8 +891,7 @@ impl<W: World> Filter<W> {
     }
 }
 
-/// Reads from `stream` until the site it wants is known: the TLS server name or the HTTP host.
-/// Gives back what was read, to be sent on, and the name, if one came.
+/// Reads from `stream` until the TLS server name is known.
 async fn read_name(stream: &mut TcpStream, web: Web) -> io::Result<(Vec<u8>, Option<String>)> {
     let mut read = Vec::with_capacity(2048);
     let mut chunk = [0; 4096];
@@ -725,6 +909,29 @@ async fn read_name(stream: &mut TcpStream, web: Web) -> io::Result<(Vec<u8>, Opt
         let got = stream.read(&mut chunk).await?;
         if got == 0 {
             return Ok((read, None));
+        }
+        read.extend_from_slice(&chunk[..got]);
+    }
+}
+
+/// Reads from `stream` until the HTTP request head is complete and parsed, returning the parsed
+/// head and any body prefix bytes already read after `\r\n\r\n`.
+async fn read_http(stream: &mut TcpStream) -> io::Result<Option<(HttpHead, Vec<u8>)>> {
+    let mut read = Vec::with_capacity(2048);
+    let mut chunk = [0; 4096];
+    loop {
+        match parse_http_head(&read) {
+            HttpParsed::Head(head) => {
+                let body_prefix = read[head.body_offset..].to_vec();
+                return Ok(Some((head, body_prefix)));
+            }
+            HttpParsed::Invalid => return Ok(None),
+            HttpParsed::More if read.len() >= MOST_HELLO => return Ok(None),
+            HttpParsed::More => {}
+        }
+        let got = stream.read(&mut chunk).await?;
+        if got == 0 {
+            return Ok(None);
         }
         read.extend_from_slice(&chunk[..got]);
     }
@@ -762,20 +969,176 @@ async fn refuse(stream: &mut TcpStream, web: Web, host: &str, why: Why, asked: b
     let _ = stream.shutdown().await;
 }
 
-/// The first of `addresses` that answers, with keepalive on.
+/// The first of `addresses` (up to `MAX_DIAL_ADDRESSES`) that answers within `CONNECT_TIME * 2`,
+/// with keepalive on.
 async fn dial(addresses: &[SocketAddr]) -> Option<TcpStream> {
-    for address in addresses {
-        let socket = match address {
-            SocketAddr::V4(_) => TcpSocket::new_v4(),
-            SocketAddr::V6(_) => TcpSocket::new_v6(),
-        };
-        let Ok(socket) = socket else { continue };
-        let _ = socket.set_keepalive(true);
-        if let Ok(Ok(stream)) = tokio::time::timeout(CONNECT_TIME, socket.connect(*address)).await {
-            return Some(stream);
+    tokio::time::timeout(CONNECT_TIME * 2, async {
+        for address in addresses.iter().take(MAX_DIAL_ADDRESSES) {
+            let socket = match address {
+                SocketAddr::V4(_) => TcpSocket::new_v4(),
+                SocketAddr::V6(_) => TcpSocket::new_v6(),
+            };
+            let Ok(socket) = socket else { continue };
+            let _ = socket.set_keepalive(true);
+            if let Ok(Ok(stream)) = tokio::time::timeout(CONNECT_TIME, socket.connect(*address)).await {
+                return Some(stream);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn write_with_idle(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
+    tokio::time::timeout(IDLE_TIME, stream.write_all(bytes))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timed out"))?
+}
+
+async fn forward_exact_bytes(
+    stream: &mut TcpStream,
+    upstream: &mut TcpStream,
+    buf: &mut [u8],
+    pos: &mut usize,
+    mut remaining: u64,
+) -> io::Result<()> {
+    if *pos < buf.len() && remaining > 0 {
+        let avail = buf.len() - *pos;
+        let take = usize::try_from(remaining).unwrap_or(usize::MAX).min(avail);
+        write_with_idle(upstream, &buf[*pos..*pos + take]).await?;
+        *pos += take;
+        remaining -= take as u64;
+    }
+    let mut chunk = [0u8; 16 * 1024];
+    while remaining > 0 {
+        let to_read = usize::try_from(remaining).unwrap_or(usize::MAX).min(chunk.len());
+        let n = tokio::time::timeout(IDLE_TIME, stream.read(&mut chunk[..to_read]))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "body read timed out"))??;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF in body"));
+        }
+        write_with_idle(upstream, &chunk[..n]).await?;
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+async fn read_crlf_line(stream: &mut TcpStream, buf: &mut Vec<u8>, pos: &mut usize) -> io::Result<Vec<u8>> {
+    loop {
+        if let Some(rel) = buf[*pos..].windows(2).position(|w| w == b"\r\n") {
+            let line_end = *pos + rel + 2;
+            if buf[*pos..*pos + rel].iter().any(|&b| b == b'\n' || b == b'\r') {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bare CR/LF in chunked body"));
+            }
+            let line = buf[*pos..line_end].to_vec();
+            *pos = line_end;
+            return Ok(line);
+        }
+        if buf.len() - *pos > MAX_CHUNK_LINE {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "chunked line too long"));
+        }
+        if *pos > 0 {
+            buf.drain(..*pos);
+            *pos = 0;
+        }
+        let mut tmp = [0u8; 4096];
+        let n = tokio::time::timeout(IDLE_TIME, stream.read(&mut tmp))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "chunked body read timed out"))??;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF in chunked body",
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+async fn forward_chunked_body(stream: &mut TcpStream, upstream: &mut TcpStream, prefix: &[u8]) -> io::Result<()> {
+    let mut buf = prefix.to_vec();
+    let mut pos = 0;
+    loop {
+        let size_line = read_crlf_line(stream, &mut buf, &mut pos).await?;
+        let line_str = std::str::from_utf8(&size_line[..size_line.len() - 2])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 chunk size"))?;
+        let size_part = line_str.split(';').next().unwrap_or("").trim_end_matches([' ', '\t']);
+        if size_part.is_empty() || !size_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"));
+        }
+        let size = u64::from_str_radix(size_part, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk size overflow"))?;
+        write_with_idle(upstream, &size_line).await?;
+        if size == 0 {
+            loop {
+                let trailer = read_crlf_line(stream, &mut buf, &mut pos).await?;
+                write_with_idle(upstream, &trailer).await?;
+                if trailer == b"\r\n" {
+                    return Ok(());
+                }
+            }
+        }
+        forward_exact_bytes(stream, upstream, &mut buf, &mut pos, size).await?;
+        while buf.len() - pos < 2 {
+            if pos > 0 {
+                buf.drain(..pos);
+                pos = 0;
+            }
+            let mut tmp = [0u8; 4096];
+            let n = tokio::time::timeout(IDLE_TIME, stream.read(&mut tmp))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "chunk CRLF read timed out"))??;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF after chunk",
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        if &buf[pos..pos + 2] != b"\r\n" {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "missing CRLF after chunk"));
+        }
+        pos += 2;
+        write_with_idle(upstream, b"\r\n").await?;
+    }
+}
+
+/// Forwards strictly one HTTP request and its exact body to `upstream`, closes the upstream
+/// write half, and copies the single upstream HTTP response back to `stream`.
+async fn forward_http(stream: &mut TcpStream, upstream: &mut TcpStream, head: HttpHead, body_prefix: &[u8]) {
+    if write_with_idle(upstream, &head.rewritten_head).await.is_err() {
+        return;
+    }
+    let body_ok = match head.framing {
+        HttpFraming::None => Ok(()),
+        HttpFraming::ContentLength(len) => {
+            let mut buf = body_prefix.to_vec();
+            let mut pos = 0;
+            forward_exact_bytes(stream, upstream, &mut buf, &mut pos, len).await
+        }
+        HttpFraming::Chunked => forward_chunked_body(stream, upstream, body_prefix).await,
+    };
+    if body_ok.is_err() {
+        return;
+    }
+    let _ = upstream.shutdown().await;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match tokio::time::timeout(IDLE_TIME, upstream.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                if write_with_idle(stream, &buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            _ => break,
         }
     }
-    None
+    let _ = stream.shutdown().await;
 }
 
 /// Passes bytes both ways between `inside` and `outside` until both have closed, or until
@@ -929,39 +1292,215 @@ fn hello_name(hello: &[u8]) -> Option<String> {
     None
 }
 
-/// The host an HTTP request is for: that of an absolute URI, else its `Host` header, without
-/// the port.
-pub fn http_host(data: &[u8]) -> Sniffed {
-    let Some(end) = data.windows(4).position(|four| four == b"\r\n\r\n") else {
-        return Sniffed::More;
-    };
-    let Ok(head) = std::str::from_utf8(&data[..end]) else {
-        return Sniffed::Nameless;
-    };
-    let mut lines = head.split("\r\n");
-    let target = lines.next().and_then(|line| line.split(' ').nth(1)).unwrap_or("");
-    let absolute = ["http://", "https://"]
-        .iter()
-        .find_map(|scheme| target.strip_prefix(scheme))
-        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""));
-    let header = lines.find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim().eq_ignore_ascii_case("host").then_some(value.trim())
-    });
-    match absolute.or(header).map(without_port) {
-        Some(host) if !host.is_empty() => Sniffed::Name(host.to_owned()),
-        _ => Sniffed::Nameless,
+enum HttpFraming {
+    None,
+    ContentLength(u64),
+    Chunked,
+}
+
+struct HttpHead {
+    host: String,
+    rewritten_head: Vec<u8>,
+    body_offset: usize,
+    framing: HttpFraming,
+}
+
+enum HttpParsed {
+    More,
+    Invalid,
+    Head(HttpHead),
+}
+
+fn strip_http_scheme(target: &str) -> Option<&str> {
+    if target.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
+        Some(&target[7..])
+    } else if target.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+        Some(&target[8..])
+    } else {
+        None
     }
 }
 
-/// `authority` without its user and port: `example.org` of `me@example.org:8080`.
-fn without_port(authority: &str) -> &str {
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    // An IPv6 address in brackets is no name; it is kept to its bracket, and refused.
-    if host.starts_with('[') {
-        return host.find(']').map_or(host, |end| &host[..=end]);
+fn strip_port(host_port: &str) -> Option<&str> {
+    if host_port.is_empty() {
+        return None;
     }
-    host.split(':').next().unwrap_or(host)
+    // An IPv6 address in brackets is no name; it is kept to its bracket, and refused.
+    if host_port.starts_with('[') {
+        let end = host_port.find(']')?;
+        let rest = &host_port[end + 1..];
+        if !rest.is_empty() {
+            let port = rest.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        return Some(&host_port[..=end]);
+    }
+    if let Some((host, port)) = host_port.split_once(':') {
+        if host.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(host)
+    } else {
+        Some(host_port)
+    }
+}
+
+fn authority_host(authority: &str) -> Option<&str> {
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    strip_port(host_port)
+}
+
+fn host_header_host(value: &str) -> Option<&str> {
+    if value.contains('@')
+        || value.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || value.contains(['/', '?', '#'])
+    {
+        return None;
+    }
+    strip_port(value)
+}
+
+fn parse_http_head(data: &[u8]) -> HttpParsed {
+    let end = data.windows(4).position(|four| four == b"\r\n\r\n");
+    let check_len = end.unwrap_or(data.len());
+    for i in 0..check_len {
+        match data[i] {
+            b'\n' if i == 0 || data[i - 1] != b'\r' => return HttpParsed::Invalid,
+            b'\r' if i + 1 < check_len && data[i + 1] != b'\n' => return HttpParsed::Invalid,
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
+        return HttpParsed::More;
+    };
+    if end == 0 || data[end - 1] == b'\r' {
+        return HttpParsed::Invalid;
+    }
+    let Ok(head) = std::str::from_utf8(&data[..end]) else {
+        return HttpParsed::Invalid;
+    };
+    if head.contains('\0') {
+        return HttpParsed::Invalid;
+    }
+    let mut lines = head.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return HttpParsed::Invalid;
+    };
+    let mut parts = request_line.split(' ');
+    let (Some(method), Some(target), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return HttpParsed::Invalid;
+    };
+    if method.is_empty()
+        || method.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || target.is_empty()
+        || target.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || !version.starts_with("HTTP/1.")
+        || version.len() != 8
+        || !version.as_bytes()[7].is_ascii_digit()
+    {
+        return HttpParsed::Invalid;
+    }
+
+    let abs_host = if let Some(rest) = strip_http_scheme(target) {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let Some(host) = authority_host(authority) else {
+            return HttpParsed::Invalid;
+        };
+        Some(host)
+    } else {
+        None
+    };
+
+    let mut host_header: Option<&str> = None;
+    let mut content_length: Option<u64> = None;
+    let mut transfer_chunked = false;
+    let mut rewritten = Vec::with_capacity(end + 32);
+    rewritten.extend_from_slice(request_line.as_bytes());
+    rewritten.extend_from_slice(b"\r\n");
+
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            return HttpParsed::Invalid;
+        };
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+            return HttpParsed::Invalid;
+        }
+        let val = value.trim();
+        if name.eq_ignore_ascii_case("host") {
+            if host_header.is_some() {
+                return HttpParsed::Invalid;
+            }
+            let Some(h) = host_header_host(val) else {
+                return HttpParsed::Invalid;
+            };
+            host_header = Some(h);
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() || val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return HttpParsed::Invalid;
+            }
+            let Ok(len) = val.parse::<u64>() else {
+                return HttpParsed::Invalid;
+            };
+            content_length = Some(len);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if transfer_chunked || !val.eq_ignore_ascii_case("chunked") {
+                return HttpParsed::Invalid;
+            }
+            transfer_chunked = true;
+        }
+        if name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("proxy-connection")
+            || name.eq_ignore_ascii_case("keep-alive")
+        {
+            continue;
+        }
+        rewritten.extend_from_slice(line.as_bytes());
+        rewritten.extend_from_slice(b"\r\n");
+    }
+
+    if content_length.is_some() && transfer_chunked {
+        return HttpParsed::Invalid;
+    }
+
+    let host = match (abs_host, host_header) {
+        (Some(a), Some(h)) => {
+            if !a.eq_ignore_ascii_case(h) {
+                return HttpParsed::Invalid;
+            }
+            a
+        }
+        (Some(a), None) => a,
+        (None, Some(h)) => h,
+        (None, None) => return HttpParsed::Invalid,
+    };
+
+    rewritten.extend_from_slice(b"Connection: close\r\n\r\n");
+    let framing = match (content_length, transfer_chunked) {
+        (Some(len), false) => HttpFraming::ContentLength(len),
+        (None, true) => HttpFraming::Chunked,
+        (None, false) => HttpFraming::None,
+        (Some(_), true) => unreachable!(),
+    };
+
+    HttpParsed::Head(HttpHead {
+        host: host.to_owned(),
+        rewritten_head: rewritten,
+        body_offset: end + 4,
+        framing,
+    })
+}
+
+/// The host an HTTP request is for: that of an absolute URI, else its `Host` header, without
+/// the port.
+pub fn http_host(data: &[u8]) -> Sniffed {
+    match parse_http_head(data) {
+        HttpParsed::More => Sniffed::More,
+        HttpParsed::Invalid => Sniffed::Nameless,
+        HttpParsed::Head(head) => Sniffed::Name(head.host),
+    }
 }
 
 /// Whether `address` is out on the internet: not this PC, the local network, a link-local,
@@ -1082,6 +1621,7 @@ fn near_v6(list: &str) -> Vec<Prefix> {
 /// The PC itself: the sandboxes Incus knows, the host's resolver, and the addresses near it.
 struct ThisPc {
     near: Mutex<Vec<Prefix>>,
+    resolving: tokio::sync::Semaphore,
 }
 
 impl World for ThisPc {
@@ -1099,7 +1639,16 @@ impl World for ThisPc {
     }
 
     async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-        Ok(tokio::net::lookup_host((host, port)).await?.collect())
+        tokio::time::timeout(CONNECT_TIME, async {
+            let _permit = self
+                .resolving
+                .acquire()
+                .await
+                .map_err(|_| io::Error::other("resolver closed"))?;
+            Ok(tokio::net::lookup_host((host, port)).await?.collect())
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))?
     }
 
     fn may_dial(&self, address: IpAddr) -> bool {
@@ -1187,9 +1736,11 @@ async fn bind(address: IpAddr, port: u16) -> TcpListener {
 /// `heron-server proxy`: the site filter, for as long as it runs.
 pub async fn run() -> Result<()> {
     let place = Place::of_user()?;
-    asks::sweep(&place.dir);
+    let sweep_dir = place.dir.clone();
+    let _ = tokio::task::spawn_blocking(move || asks::sweep(&sweep_dir)).await;
     let world = ThisPc {
         near: Mutex::new(nearby()),
+        resolving: tokio::sync::Semaphore::new(MAX_RESOLVE_CONCURRENCY),
     };
     let filter = Arc::new(Filter::new(world, rules::Watched::of_user()?, place));
     let _socket = filter.listen().await?;
@@ -1325,9 +1876,19 @@ mod tests {
             Sniffed::Name("deb.debian.org".into())
         );
         assert_eq!(
-            host("GET http://me@example.org:8080/x?y HTTP/1.1\r\nHost: other.org\r\n\r\n"),
+            host("GET http://me@example.org:8080/x?y HTTP/1.1\r\nHost: Example.ORG:8080\r\n\r\n"),
             Sniffed::Name("example.org".into()),
-            "the absolute form wins"
+            "matching absolute form and Host header pass"
+        );
+        assert_eq!(
+            host("GET HTTP://evil.com/x HTTP/1.1\r\nHost: allowed.test\r\n\r\n"),
+            Sniffed::Nameless,
+            "mismatched uppercase HTTP:// scheme and Host rejected"
+        );
+        assert_eq!(
+            host("GET HTTP://example.org/x HTTP/1.1\r\n\r\n"),
+            Sniffed::Name("example.org".into()),
+            "uppercase HTTP:// scheme parsed case-insensitively"
         );
         assert_eq!(
             host("GET / HTTP/1.1\r\nhOsT:a.org\r\n\r\n"),
@@ -1340,6 +1901,47 @@ mod tests {
             Sniffed::Name("[::1]".into())
         );
         assert_eq!(rules::host_name("[::1]"), None, "which is then refused");
+        // Parser differentials rejected:
+        assert_eq!(
+            host("GET / HTTP/1.1\nHost: allowed.test\r\n\r\n"),
+            Sniffed::Nameless,
+            "bare LF rejected"
+        );
+        assert_eq!(
+            host("GET / HTTP/1.1\rHost: allowed.test\r\n\r\n"),
+            Sniffed::Nameless,
+            "bare CR rejected"
+        );
+        assert_eq!(
+            host("GET / HTTP/1.1\r\nHost: allowed.test\r\nHost: evil.com\r\n\r\n"),
+            Sniffed::Nameless,
+            "duplicate Host rejected"
+        );
+        assert_eq!(
+            host("GET / HTTP/1.1\r\nHost : evil.com\r\n\r\n"),
+            Sniffed::Nameless,
+            "whitespace before colon rejected"
+        );
+        assert_eq!(
+            host("GET / HTTP/1.1\r\nHost: evil@deb.debian.org\r\n\r\n"),
+            Sniffed::Nameless,
+            "@ inside Host header rejected"
+        );
+        assert_eq!(
+            host("POST / HTTP/1.1\r\nHost: a.org\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"),
+            Sniffed::Nameless,
+            "duplicate Content-Length rejected"
+        );
+        assert_eq!(
+            host("POST / HTTP/1.1\r\nHost: a.org\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello"),
+            Sniffed::Nameless,
+            "Content-Length + Transfer-Encoding rejected"
+        );
+        assert_eq!(
+            host("POST / HTTP/1.1\r\nHost: a.org\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"),
+            Sniffed::Nameless,
+            "unknown Transfer-Encoding rejected"
+        );
     }
 
     #[test]
@@ -1590,7 +2192,11 @@ fe800000000000000211223344556677 02 40 20 80     eth0
             let back = exchange(filter.http, &request).await;
             assert!(back.ends_with(b"\r\n\r\nok"), "{}", String::from_utf8_lossy(&back));
         }
-        assert_eq!(lock(&filter.heard)[0], request, "what was read for the name is sent on");
+        assert_eq!(
+            lock(&filter.heard)[0],
+            b"GET / HTTP/1.1\r\nHost: allowed.test\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            "HTTP head is rewritten with Connection: close"
+        );
         let hello = client_hello(Some("deb.debian.org"), 1600, 1000);
         exchange(filter.tls, &hello).await;
         assert_eq!(lock(&filter.heard)[2], hello, "every sandbox gets the debian list");
@@ -1906,5 +2512,178 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         let mut rest = Vec::new();
         assert_eq!(site.read_to_end(&mut rest).await.unwrap(), 0);
         assert_eq!(sandbox.read_to_end(&mut rest).await.unwrap(), 0);
+    }
+
+    /// Starts an upstream that reads until EOF (proving `upstream.shutdown()` ran) and answers `ok`.
+    async fn eof_upstream() -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let kept = heard.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let kept = kept.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let _ = stream.read_to_end(&mut buf).await;
+                    lock(&kept).push(buf);
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+        (address, heard)
+    }
+
+    async fn running_with_eof_upstream(rules: &str) -> Running {
+        let dir = folder();
+        let rules_path = dir.join("rules.toml");
+        std::fs::write(&rules_path, rules).unwrap();
+        let place = Place {
+            dir: dir.join("asks"),
+            log: dir.join("actions.jsonl"),
+            may_answer: |_| true,
+            tell: |_| None,
+        };
+        let (upstream, heard) = eof_upstream().await;
+        let stand_in = Arc::new(StandIn {
+            upstream,
+            there: Mutex::new(Some(Some("127.0.0.1".parse().unwrap()))),
+            granted: Mutex::new(Vec::new()),
+        });
+        let filter = Arc::new(Filter::new(
+            stand_in.clone(),
+            rules::Watched::at(rules_path),
+            place.clone(),
+        ));
+        let socket = filter.listen().await.unwrap();
+        let (http, tls) = (
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        );
+        let (http_at, tls_at) = (http.local_addr().unwrap(), tls.local_addr().unwrap());
+        tokio::spawn(filter.clone().serve(http, Web::Http));
+        tokio::spawn(filter.clone().serve(tls, Web::Tls));
+        Running {
+            dir,
+            place,
+            http: http_at,
+            tls: tls_at,
+            stand_in,
+            filter,
+            heard,
+            _socket: socket,
+        }
+    }
+
+    #[tokio::test]
+    async fn http_enforces_one_request_per_connection_and_forwards_bodies() {
+        let filter = running_with_eof_upstream(&quick(0)).await;
+
+        // 1. Keep-alive 2nd request on same TCP connection is blocked/never reaches upstream.
+        let mut stream = TcpStream::connect(filter.http).await.unwrap();
+        stream
+            .write_all(b"GET /1 HTTP/1.1\r\nHost: allowed.test\r\nConnection: keep-alive\r\nProxy-Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n")
+            .await
+            .unwrap();
+        // Send a 2nd request on the same connection targeting an unlisted host.
+        let _ = stream.write_all(b"GET /2 HTTP/1.1\r\nHost: evil.test\r\n\r\n").await;
+        let mut back = Vec::new();
+        let _ = stream.read_to_end(&mut back).await;
+        assert!(back.ends_with(b"\r\n\r\nok"), "{}", String::from_utf8_lossy(&back));
+        let first_heard = String::from_utf8(lock(&filter.heard)[0].clone()).unwrap();
+        assert_eq!(
+            first_heard,
+            "GET /1 HTTP/1.1\r\nHost: allowed.test\r\nConnection: close\r\n\r\n"
+        );
+        assert!(!first_heard.contains("evil.test"));
+
+        // 2. Pipelined 2nd request in the same write is never forwarded.
+        let pipelined = b"GET /a HTTP/1.1\r\nHost: allowed.test\r\n\r\nGET /b HTTP/1.1\r\nHost: evil.test\r\n\r\n";
+        let back = exchange(filter.http, pipelined).await;
+        assert!(back.ends_with(b"\r\n\r\nok"));
+        let second_heard = String::from_utf8(lock(&filter.heard)[1].clone()).unwrap();
+        assert_eq!(
+            second_heard,
+            "GET /a HTTP/1.1\r\nHost: allowed.test\r\nConnection: close\r\n\r\n"
+        );
+
+        // 3. POST with Content-Length forwards exact body and drops trailing pipelined bytes.
+        let cl_post = b"POST /cl HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 5\r\n\r\nhelloGET /evil HTTP/1.1\r\nHost: evil.test\r\n\r\n";
+        let back = exchange(filter.http, cl_post).await;
+        assert!(back.ends_with(b"\r\n\r\nok"));
+        let cl_heard = String::from_utf8(lock(&filter.heard)[2].clone()).unwrap();
+        assert_eq!(
+            cl_heard,
+            "POST /cl HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+        );
+
+        // 4. POST with Transfer-Encoding: chunked forwards exact chunks + trailers and drops trailing pipelined bytes.
+        let chunked_post = b"POST /ch HTTP/1.1\r\nHost: allowed.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nworld\r\n0\r\nX-Trail: 1\r\n\r\nGET /evil HTTP/1.1\r\nHost: evil.test\r\n\r\n";
+        let back = exchange(filter.http, chunked_post).await;
+        assert!(back.ends_with(b"\r\n\r\nok"));
+        let ch_heard = String::from_utf8(lock(&filter.heard)[3].clone()).unwrap();
+        assert_eq!(
+            ch_heard,
+            "POST /ch HTTP/1.1\r\nHost: allowed.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nworld\r\n0\r\nX-Trail: 1\r\n\r\n"
+        );
+
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn flooding_blocked_hosts_caps_logged_folded_and_audit_entries() {
+        let filter = running(&quick(0)).await;
+        let guest = Guest {
+            name: SANDBOX.to_owned(),
+            address: Some("127.0.0.1".parse().unwrap()),
+            sites: vec!["allowed.test".to_owned()],
+        };
+        for i in 0..1000 {
+            let host = format!("flood-{i}.test");
+            let _ = filter.filter.decide(&guest, &host, 80).await;
+            filter
+                .filter
+                .blocked(&guest, &host, 80, Why::NotListed, i < MOST_QUESTIONS)
+                .await;
+        }
+        {
+            let state = lock(&filter.filter.state);
+            let logged = &state.logged[SANDBOX];
+            assert_eq!(logged.entries.len(), MOST_LOGGED_PER_SANDBOX);
+            assert!(logged.overflowed);
+            assert_eq!(state.folded[SANDBOX].len(), MOST_FOLDED_PER_SANDBOX);
+            assert_eq!(state.attempts.len(), KEPT_ATTEMPTS);
+        }
+        let site_events: Vec<Value> = log(&filter.place.log)
+            .into_iter()
+            .filter(|event| event["event"] == "site")
+            .collect();
+        // At most MOST_LOGGED_PER_SANDBOX normal entries + 1 overflow marker.
+        assert_eq!(site_events.len(), MOST_LOGGED_PER_SANDBOX + 1);
+        assert_eq!(site_events.last().unwrap()["host"], "(overflow)");
+        assert_eq!(site_events.last().unwrap()["why"], "overflow");
+
+        // Also check answered bound & pruning when guest disappears.
+        {
+            let mut state = lock(&filter.filter.state);
+            for i in 0..(MOST_ANSWERED + 200) {
+                state.answered.insert(format!("q-{i}"), SANDBOX.to_owned());
+            }
+            assert_eq!(state.answered.guests.len(), MOST_ANSWERED);
+            assert_eq!(state.answered.order.len(), MOST_ANSWERED);
+        }
+        *lock(&filter.stand_in.there) = None;
+        filter.filter.look().await.unwrap();
+        {
+            let state = lock(&filter.filter.state);
+            assert!(state.answered.guests.is_empty());
+            assert!(state.answered.order.is_empty());
+            assert!(state.logged.is_empty());
+            assert!(state.folded.is_empty());
+        }
+
+        std::fs::remove_dir_all(&filter.dir).unwrap();
     }
 }

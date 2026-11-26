@@ -6,9 +6,9 @@
 //! or not at all.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     future::Future,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::{Duration, Instant},
 };
 
@@ -45,6 +45,10 @@ const MAX_TASK_CHARS: usize = 200;
 const MAX_SITES: usize = 50;
 /// The longest a string of a call's arguments is in a question to the user.
 const MAX_SHOWN_CHARS: usize = 300;
+/// Caps on nested structures and question size so no Question exceeds `asks::MOST_LINE` (64 KiB).
+const MAX_SHOWN_ITEMS: usize = 20;
+const MAX_SHOWN_DEPTH: usize = 4;
+const MAX_QUESTION_BYTES: usize = 64 * 1024;
 /// Starts the reply of a successful spawn_env; the action log reads the new id back from it.
 const ENV_ID_LABEL: &str = "env_id: ";
 /// The tools that work in a sandbox: before one runs, the sandbox is made ready for it.
@@ -146,6 +150,23 @@ struct EnvRef {
     env_id: String,
 }
 
+#[derive(Debug)]
+enum InvalidCall {
+    Params(String),
+    Rejected(String),
+}
+
+fn check_env_id(id: &str) -> Result<()> {
+    let valid = !id.is_empty()
+        && id.len() <= 63
+        && id.starts_with(|c: char| c.is_ascii_lowercase())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    ensure!(valid, "{id:?} is not a valid env_id");
+    Ok(())
+}
+
 fn check_path(path: &str) -> Result<()> {
     ensure!(
         incus::is_absolute(path),
@@ -164,9 +185,9 @@ pub struct Sandbox {
     origin: incus::Origin,
     /// Spawns run one at a time, so two of them cannot both pass the budget check.
     spawning: tokio::sync::Mutex<()>,
-    /// Wakes run one at a time, so two parallel calls on a paused or idle sandbox do not both
-    /// try to start it at once.
-    waking: tokio::sync::Mutex<()>,
+    /// Per-sandbox wake locks, so two parallel calls on the same paused or idle sandbox serialize
+    /// without blocking calls on other sandboxes.
+    waking: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// The user's rules, read again whenever the file changes.
     rules: Mutex<rules::Watched>,
     /// What the user allowed for the rest of this session, by `grant_key`.
@@ -195,7 +216,7 @@ impl Sandbox {
         description = "Create a fresh sandbox from a template and wait until it is ready. Returns the env_id that every other tool takes. Refused when the shared budget is used up. network=\"internet\" asks the user first; prefer network=\"sites\" with the sites you need."
     )]
     async fn spawn_env(&self, Parameters(request): Parameters<SpawnEnv>) -> Result<String, String> {
-        report(self.spawn(request).await)
+        report(self.spawn(request, std::future::pending()).await)
     }
 
     #[tool(
@@ -290,30 +311,29 @@ impl ServerHandler for Sandbox {
         };
 
         let started = Instant::now();
-        // The request's own token: cancelled when the client gives up on it or goes away.
-        let cancel = context.ct.clone();
-        let gate = self
-            .gate(
-                &tool,
-                request.arguments.as_ref(),
-                &call_id,
-                client.as_deref(),
-                cancel.cancelled(),
-                progress_sender(&context),
-            )
-            .await;
         let working = env_id_argument.as_deref().filter(|_| WORKING.contains(&tool.as_str()));
-        let outcome = match gate {
-            Err(refused) => Ok(CallToolResult::error(vec![ContentBlock::text(refused)]).into()),
-            Ok(()) => self.carry_out(request, context, working).await,
+        let outcome = match self.validate_call(&tool, request.arguments.as_ref()) {
+            Err(InvalidCall::Params(message)) => Err(ErrorData::invalid_params(message, None)),
+            Err(InvalidCall::Rejected(message)) => Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into()),
+            Ok(()) => {
+                // The request's own token: cancelled when the client gives up on it or goes away.
+                let cancel = context.ct.clone();
+                let gate = self
+                    .gate(
+                        &tool,
+                        request.arguments.as_ref(),
+                        &call_id,
+                        client.as_deref(),
+                        cancel.cancelled(),
+                        progress_sender(&context),
+                    )
+                    .await;
+                match gate {
+                    Err(refused) => Ok(CallToolResult::error(vec![ContentBlock::text(refused)]).into()),
+                    Ok(()) => self.carry_out(request, context, working).await,
+                }
+            }
         };
-        // A long call ends long after the note it made at its start: the time unused counts from now.
-        if let Some(env_id) = working
-            && started.elapsed() >= USE_NOTED_WITHIN
-            && let Err(error) = incus::mark_used(env_id).await
-        {
-            eprintln!("{error:#}");
-        }
         let (ok, text) = match &outcome {
             Ok(CallToolResponse::Complete(result)) => {
                 let text = result.content.iter().find_map(|block| block.as_text());
@@ -443,6 +463,23 @@ fn grant_key(tool: &str, arguments: Option<&Map<String, Value>>, verdict: &Verdi
     format!("{tool} {network} {}", new_sites.join(","))
 }
 
+/// Formats a list of sites for prompts and refusals, cutting each item and capping count/length.
+fn format_site_list<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
+    let mut shown = Vec::new();
+    let mut more = false;
+    for item in items {
+        if shown.len() >= MAX_SITES {
+            more = true;
+            break;
+        }
+        shown.push(cut(item, MAX_SHOWN_CHARS));
+    }
+    if more {
+        shown.push("…".to_owned());
+    }
+    cut(&shown.join(", "), 2048)
+}
+
 /// What the agent wanted, in words for "the user's rules do not let agents …".
 fn deed(tool: &str, verdict: &Verdict) -> String {
     match verdict.by.as_str() {
@@ -450,9 +487,9 @@ fn deed(tool: &str, verdict: &Verdict) -> String {
         "network.sites" => "make a sandbox that reaches sites".to_owned(),
         "network.new_sites" => format!(
             "give a sandbox sites that are not on their lists ({})",
-            verdict.new_sites.join(", ")
+            format_site_list(verdict.new_sites.iter().map(String::as_str))
         ),
-        _ => format!("use {tool}"),
+        _ => format!("use {}", cut(tool, MAX_SHOWN_CHARS)),
     }
 }
 
@@ -461,8 +498,11 @@ fn wish(tool: &str, verdict: &Verdict) -> String {
     match verdict.by.as_str() {
         "network.internet" => "a sandbox with the whole internet".to_owned(),
         "network.sites" => "a sandbox that reaches sites".to_owned(),
-        "network.new_sites" => format!("a sandbox that reaches {}", verdict.new_sites.join(", ")),
-        _ => format!("this call of {tool}"),
+        "network.new_sites" => format!(
+            "a sandbox that reaches {}",
+            format_site_list(verdict.new_sites.iter().map(String::as_str))
+        ),
+        _ => format!("this call of {}", cut(tool, MAX_SHOWN_CHARS)),
     }
 }
 
@@ -474,20 +514,55 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
-/// A copy of a call's arguments for a question, with long strings cut short: a file's content
-/// can be a megabyte.
+/// Recursively truncates a JSON value for a question: strings to `MAX_SHOWN_CHARS`, arrays and
+/// objects to `MAX_SHOWN_ITEMS`, and nesting depth to `MAX_SHOWN_DEPTH`.
+fn shown_value(value: &Value, depth: usize) -> Value {
+    match value {
+        Value::String(text) => Value::String(cut(text, MAX_SHOWN_CHARS)),
+        Value::Array(items) => {
+            if depth >= MAX_SHOWN_DEPTH {
+                return Value::String("...".to_owned());
+            }
+            let mut out: Vec<Value> = items
+                .iter()
+                .take(MAX_SHOWN_ITEMS)
+                .map(|item| shown_value(item, depth + 1))
+                .collect();
+            if items.len() > MAX_SHOWN_ITEMS {
+                out.push(Value::String("...".to_owned()));
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => {
+            if depth >= MAX_SHOWN_DEPTH {
+                return Value::String("...".to_owned());
+            }
+            let mut out: Map<String, Value> = map
+                .iter()
+                .take(MAX_SHOWN_ITEMS)
+                .map(|(key, val)| (cut(key, MAX_SHOWN_CHARS), shown_value(val, depth + 1)))
+                .collect();
+            if map.len() > MAX_SHOWN_ITEMS && !out.contains_key("...") {
+                out.insert("...".to_owned(), Value::String("...".to_owned()));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// A copy of a call's arguments for a question, with long strings and nested structures bounded:
+/// a file's content can be a megabyte.
 fn shown_arguments(arguments: &Map<String, Value>) -> Value {
-    arguments
+    let mut out: Map<String, Value> = arguments
         .iter()
-        .map(|(key, value)| {
-            let value = match value {
-                Value::String(text) => Value::String(cut(text, MAX_SHOWN_CHARS)),
-                other => other.clone(),
-            };
-            (key.clone(), value)
-        })
-        .collect::<Map<_, _>>()
-        .into()
+        .take(MAX_SHOWN_ITEMS)
+        .map(|(key, value)| (cut(key, MAX_SHOWN_CHARS), shown_value(value, 1)))
+        .collect();
+    if arguments.len() > MAX_SHOWN_ITEMS && !out.contains_key("...") {
+        out.insert("...".to_owned(), Value::String("...".to_owned()));
+    }
+    Value::Object(out)
 }
 
 /// What the agent reads when the user said no, with their words when they gave any.
@@ -506,7 +581,7 @@ impl Sandbox {
             session: heron_core::random_hex(8)?,
             origin: incus::Origin::of_this_process(),
             spawning: tokio::sync::Mutex::new(()),
-            waking: tokio::sync::Mutex::new(()),
+            waking: Mutex::new(HashMap::new()),
             rules: Mutex::new(rules),
             grants: Mutex::new(HashSet::new()),
             place,
@@ -607,7 +682,7 @@ impl Sandbox {
                 .and_then(|arguments| arguments.get(name))
                 .and_then(Value::as_str)
         };
-        let env = text("env_id").unwrap_or("a sandbox");
+        let env = cut(text("env_id").unwrap_or("a sandbox"), MAX_SHOWN_CHARS);
         let (title, detail) = match (verdict.by.as_str(), tool) {
             ("network.internet", _) => (
                 "Give a new sandbox the whole internet?".to_owned(),
@@ -626,27 +701,38 @@ impl Sandbox {
                 format!("Run a command in {env}?"),
                 cut(text("command").unwrap_or(""), MAX_SHOWN_CHARS),
             ),
-            (_, "read_file") => (format!("Read a file in {env}?"), text("path").unwrap_or("").to_owned()),
+            (_, "read_file") => (
+                format!("Read a file in {env}?"),
+                cut(text("path").unwrap_or(""), MAX_SHOWN_CHARS),
+            ),
             (_, "write_file") => (
                 format!("Write a file in {env}?"),
                 format!(
                     "{}, {} characters.",
-                    text("path").unwrap_or(""),
+                    cut(text("path").unwrap_or(""), MAX_SHOWN_CHARS),
                     text("content").map_or(0, |content| content.chars().count())
                 ),
             ),
             (_, "snapshot") => (
                 format!("Take a snapshot of {env}?"),
-                format!("Named {}.", text("name").unwrap_or("")),
+                format!("Named {}.", cut(text("name").unwrap_or(""), MAX_SHOWN_CHARS)),
             ),
             (_, "restore") => (
                 format!("Roll {env} back to a snapshot?"),
-                format!("To {}. What changed in it since is lost.", text("name").unwrap_or("")),
+                format!(
+                    "To {}. What changed in it since is lost.",
+                    cut(text("name").unwrap_or(""), MAX_SHOWN_CHARS)
+                ),
             ),
             (_, "destroy") => (format!("Delete {env}?"), "With all its snapshots.".to_owned()),
-            _ => (format!("Let an agent use {tool}?"), String::new()),
+            _ => (
+                format!("Let an agent use {}?", cut(tool, MAX_SHOWN_CHARS)),
+                String::new(),
+            ),
         };
-        let asked_by = client.map(|client| format!(" Asked by {client}.")).unwrap_or_default();
+        let asked_by = client
+            .map(|client| format!(" Asked by {}.", cut(client, MAX_SHOWN_CHARS)))
+            .unwrap_or_default();
         let now = incus::now();
         let ancestors = self.origin.ancestors();
         // `heron process:<pid>` opens the window on the agent whose harness that is.
@@ -654,7 +740,7 @@ impl Sandbox {
             let (pid, name) = entry.split_once(':')?;
             HARNESSES.contains(&name).then(|| format!("process:{pid}"))
         });
-        Ok(Question {
+        let mut question = Question {
             v: asks::VERSION,
             id: asks::new_id()?,
             asked_at: now,
@@ -662,9 +748,9 @@ impl Sandbox {
             asker: Asker::this_process(&self.socket()),
             about: About {
                 kind: Kind::Tool,
-                tool: Some(tool.to_owned()),
+                tool: Some(cut(tool, MAX_SHOWN_CHARS)),
                 call_id: Some(call_id.to_owned()),
-                env_id: text("env_id").map(str::to_owned),
+                env_id: text("env_id").map(|id| cut(id, MAX_SHOWN_CHARS)),
                 host: None,
                 port: None,
                 rule: verdict.by.clone(),
@@ -675,10 +761,10 @@ impl Sandbox {
             agent: Some(Agent {
                 ancestors: ancestors.to_owned(),
                 tern_pane: self.origin.tern_pane().map(str::to_owned),
-                client: client.map(str::to_owned),
+                client: client.map(|client| cut(client, MAX_SHOWN_CHARS)),
             }),
             open,
-            title,
+            title: cut(&title, MAX_SHOWN_CHARS),
             detail: format!("{detail}{asked_by}").trim().to_owned(),
             choices: vec![
                 Choice::new("allow", "Allow"),
@@ -686,15 +772,23 @@ impl Sandbox {
                 Choice::new("deny", "Deny"),
             ],
             note: true,
-        })
+        };
+        if serde_json::to_vec_pretty(&question).is_ok_and(|bytes| bytes.len() > MAX_QUESTION_BYTES) {
+            question.about.arguments = None;
+        }
+        if serde_json::to_vec_pretty(&question).is_ok_and(|bytes| bytes.len() > MAX_QUESTION_BYTES) {
+            question.detail = cut(&question.detail, 4096);
+        }
+        Ok(question)
     }
 
     /// The sandbox a spawn_env asks for, in a sentence or two: "A debian-13 container for 30
     /// min, to "build the docs". It could reach any site."
     fn making(&self, arguments: Option<&Map<String, Value>>, verdict: &Verdict) -> String {
         let argument = |name: &str| arguments.and_then(|arguments| arguments.get(name));
-        let name = argument("template").and_then(Value::as_str).unwrap_or("new");
-        let template = self.config.template(name);
+        let raw_name = argument("template").and_then(Value::as_str).unwrap_or("new");
+        let template = self.config.template(raw_name);
+        let name = cut(raw_name, MAX_SHOWN_CHARS);
         let kind = template.map_or("sandbox", |template| template.kind.label());
         let minutes = argument("ttl_minutes")
             .and_then(Value::as_u64)
@@ -707,24 +801,79 @@ impl Sandbox {
             words.push_str(&format!(", to \"{}\"", cut(task, MAX_TASK_CHARS)));
         }
         words.push('.');
-        let sites: Vec<&str> = argument("sites")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
+        let sites = format_site_list(
+            argument("sites")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        );
+        let new_sites = format_site_list(verdict.new_sites.iter().map(String::as_str));
         let network = argument("network").and_then(Value::as_str).unwrap_or("none");
         match (network, verdict.new_sites.is_empty()) {
             ("internet", _) => words.push_str(" It could reach any site."),
             ("sites", false) => words.push_str(&format!(
-                " It names sites not on your lists: {}. All it names: {}.",
-                verdict.new_sites.join(", "),
-                sites.join(", ")
+                " It names sites not on your lists: {new_sites}. All it names: {sites}."
             )),
-            ("sites", true) => words.push_str(&format!(" It could reach: {}.", sites.join(", "))),
+            ("sites", true) => words.push_str(&format!(" It could reach: {sites}.")),
             _ => words.push_str(" It has no network."),
         }
         words
+    }
+
+    /// Validates `tool` and `arguments` before `gate()` asks the user or records a session grant.
+    fn validate_call(
+        &self,
+        tool: &str,
+        arguments: Option<&Map<String, Value>>,
+    ) -> std::result::Result<(), InvalidCall> {
+        fn parse<P: serde::de::DeserializeOwned>(
+            arguments: Option<&Map<String, Value>>,
+        ) -> std::result::Result<P, InvalidCall> {
+            let obj = arguments.cloned().unwrap_or_default();
+            serde_json::from_value(Value::Object(obj))
+                .map_err(|error| InvalidCall::Params(format!("failed to deserialize parameters: {error}")))
+        }
+        fn check(res: Result<()>) -> std::result::Result<(), InvalidCall> {
+            res.map_err(|error| InvalidCall::Rejected(format!("{error:#}")))
+        }
+        match tool {
+            "list_templates" | "list_envs" => Ok(()),
+            "spawn_env" => {
+                let req: SpawnEnv = parse(arguments)?;
+                check(self.validate_spawn(&req).map(|_| ()))
+            }
+            "exec" => {
+                let req: Exec = parse(arguments)?;
+                check(validate_exec(&req).map(|_| ()))
+            }
+            "read_file" => {
+                let req: ReadFile = parse(arguments)?;
+                check((|| {
+                    check_env_id(&req.env_id)?;
+                    check_path(&req.path)
+                })())
+            }
+            "write_file" => {
+                let req: WriteFile = parse(arguments)?;
+                check((|| {
+                    check_env_id(&req.env_id)?;
+                    validate_write(&req.path, &req.content)
+                })())
+            }
+            "snapshot" | "restore" => {
+                let req: SnapshotRef = parse(arguments)?;
+                check((|| {
+                    check_env_id(&req.env_id)?;
+                    incus::check_snapshot_name(&req.name)
+                })())
+            }
+            "destroy" => {
+                let req: EnvRef = parse(arguments)?;
+                check(check_env_id(&req.env_id))
+            }
+            _ => Err(InvalidCall::Params(format!("unknown tool: {tool}"))),
+        }
     }
 
     /// Runs the call: the sandbox it works in is made ready first, and what was done to it then
@@ -742,10 +891,37 @@ impl Sandbox {
         match woke {
             Err(refused) => Ok(CallToolResult::error(vec![ContentBlock::text(format!("{refused:#}"))]).into()),
             Ok(note) => {
-                let mut outcome = self
-                    .tool_router
-                    .call(ToolCallContext::new(self, request, context))
-                    .await;
+                let ran_from = Instant::now();
+                let mut outcome = if request.name == "spawn_env" {
+                    let obj = request.arguments.unwrap_or_default();
+                    match serde_json::from_value::<SpawnEnv>(Value::Object(obj)) {
+                        Err(error) => Err(ErrorData::invalid_params(
+                            format!("failed to deserialize parameters: {error}"),
+                            None,
+                        )),
+                        Ok(req) => {
+                            let ct = context.ct.clone();
+                            let res = self.spawn(req, async move { ct.cancelled().await }).await;
+                            let result = match report(res) {
+                                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                                Err(error) => CallToolResult::error(vec![ContentBlock::text(error)]),
+                            };
+                            Ok(result.into())
+                        }
+                    }
+                } else {
+                    self.tool_router
+                        .call(ToolCallContext::new(self, request, context))
+                        .await
+                };
+                // A long call ends long after the note it made at its start: the time unused counts from now.
+                if let Some(env_id) = working
+                    && outcome.is_ok()
+                    && ran_from.elapsed() >= USE_NOTED_WITHIN
+                    && let Err(error) = incus::mark_used(env_id).await
+                {
+                    eprintln!("{error:#}");
+                }
                 if let (Some(note), Ok(CallToolResponse::Complete(result))) = (note, &mut outcome) {
                     tell(result, &note);
                 }
@@ -834,7 +1010,7 @@ impl Sandbox {
         Ok(checked)
     }
 
-    async fn spawn(&self, request: SpawnEnv) -> Result<String> {
+    fn validate_spawn(&self, request: &SpawnEnv) -> Result<(&Template, u32, Vec<String>)> {
         let name = &request.template;
         let template = self
             .config
@@ -846,14 +1022,13 @@ impl Sandbox {
             "ttl_minutes must be between 1 and {} for template {name}",
             template.max_ttl_minutes
         );
-        let network = request.network;
-        let sites = match (network, request.sites) {
-            (Network::Sites, sites) => self.check_sites(sites.unwrap_or_default())?,
+        let sites = match (request.network, request.sites.as_ref()) {
+            (Network::Sites, sites) => self.check_sites(sites.cloned().unwrap_or_default())?,
             (_, None) => Vec::new(),
             (_, Some(_)) => bail!("\"sites\" goes with network \"sites\" only"),
         };
         ensure!(
-            network == Network::None || template.internet,
+            request.network == Network::None || template.internet,
             "template {name} does not allow network access"
         );
         if let Some(task) = &request.task {
@@ -862,6 +1037,13 @@ impl Sandbox {
                 "task must be a single line of at most {MAX_TASK_CHARS} characters"
             );
         }
+        Ok((template, ttl, sites))
+    }
+
+    async fn spawn(&self, request: SpawnEnv, cancel: impl Future<Output = ()>) -> Result<String> {
+        let (template, ttl, sites) = self.validate_spawn(&request)?;
+        let name = &request.template;
+        let network = request.network;
         if network == Network::Sites {
             ensure!(
                 incus::sites_bridge_exists().await?,
@@ -886,21 +1068,18 @@ impl Sandbox {
             task: request.task.as_deref(),
             origin: &self.origin,
         };
-        let launched = {
-            let _one_at_a_time = self.spawning.lock().await;
-            incus::ensure_project(&self.config.budget).await?;
-            check_budget(&self.config.budget, template).await?;
-            incus::launch(&id, &making).await
-        };
-        let ready = match launched {
-            Ok(()) => incus::wait_ready(&id, template, network.of_incus()).await,
-            failed => failed,
-        };
-        if let Err(error) = ready {
-            // Fails harmlessly when the launch never created the instance.
-            let _ = incus::delete(&id).await;
-            return Err(error);
-        }
+        launch_and_wait_with_cancel(
+            cancel,
+            || async {
+                let _one_at_a_time = self.spawning.lock().await;
+                incus::ensure_project(&self.config.budget).await?;
+                check_budget(&self.config.budget, template).await?;
+                incus::launch(&id, &making).await
+            },
+            || incus::wait_ready(&id, template, network.of_incus()),
+            || incus::delete(&id),
+        )
+        .await?;
         let network = match network {
             Network::Sites => format!("sites ({})", sites.join(", ")),
             other => other.of_incus().word().to_owned(),
@@ -911,25 +1090,13 @@ impl Sandbox {
     }
 
     async fn run_command(&self, request: Exec) -> Result<String> {
+        let secs = validate_exec(&request)?;
         let Exec {
             env_id,
             command,
             cwd,
-            timeout_secs,
+            timeout_secs: _,
         } = request;
-        ensure!(!command.trim().is_empty(), "command is empty");
-        ensure!(
-            command.len() <= MAX_COMMAND_BYTES && !command.contains('\0'),
-            "command is too long or contains a NUL byte"
-        );
-        if let Some(cwd) = &cwd {
-            check_path(cwd)?;
-        }
-        let secs = timeout_secs.unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
-        ensure!(
-            (1..=MAX_EXEC_TIMEOUT_SECS).contains(&secs),
-            "timeout_secs must be between 1 and {MAX_EXEC_TIMEOUT_SECS}"
-        );
 
         let instance = incus::instance(&env_id).await?;
         ensure!(
@@ -1005,12 +1172,24 @@ impl Sandbox {
         })
     }
 
+    fn wake_lock(&self, env_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = lock(&self.waking);
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(env_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let created = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(env_id.to_owned(), Arc::downgrade(&created));
+        created
+    }
+
     /// Makes the sandbox `env_id` ready for an agent's call, and notes that it is in use: one
     /// that is paused is resumed, and one the reap timer stopped for going unused is started
     /// again. Says what it did, in words for the agent. One stopped from the window is refused:
     /// only a person starts that one again.
     async fn wake(&self, env_id: &str) -> Result<Option<String>> {
-        let _waking = self.waking.lock().await;
+        let wake_lock = self.wake_lock(env_id);
+        let _waking = wake_lock.lock().await;
         let instance = incus::instance(env_id).await?;
         if instance.is_paused() {
             incus::resume(env_id).await?;
@@ -1093,7 +1272,72 @@ impl Sandbox {
     }
 }
 
+async fn launch_and_wait_with_cancel<L, LFut, W, WFut, D, DFut>(
+    cancel: impl Future<Output = ()>,
+    launch: L,
+    wait_ready: W,
+    delete: D,
+) -> Result<()>
+where
+    L: FnOnce() -> LFut,
+    LFut: Future<Output = Result<()>>,
+    W: FnOnce() -> WFut,
+    WFut: Future<Output = Result<()>>,
+    D: FnOnce() -> DFut,
+    DFut: Future<Output = Result<()>>,
+{
+    let mut cancelled = std::pin::pin!(cancel);
+    let launched = tokio::select! {
+        biased;
+        () = &mut cancelled => Err(anyhow::anyhow!("cancelled during launch")),
+        res = launch() => res,
+    };
+    let ready = match launched {
+        Ok(()) => tokio::select! {
+            biased;
+            () = &mut cancelled => Err(anyhow::anyhow!("cancelled while waiting for sandbox")),
+            res = wait_ready() => res,
+        },
+        failed => failed,
+    };
+    if let Err(error) = ready {
+        // Fails harmlessly when the launch never created the instance.
+        let _ = delete().await;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn validate_exec(request: &Exec) -> Result<u32> {
+    check_env_id(&request.env_id)?;
+    ensure!(!request.command.trim().is_empty(), "command is empty");
+    ensure!(
+        request.command.len() <= MAX_COMMAND_BYTES && !request.command.contains('\0'),
+        "command is too long or contains a NUL byte"
+    );
+    if let Some(cwd) = &request.cwd {
+        check_path(cwd)?;
+    }
+    let secs = request.timeout_secs.unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
+    ensure!(
+        (1..=MAX_EXEC_TIMEOUT_SECS).contains(&secs),
+        "timeout_secs must be between 1 and {MAX_EXEC_TIMEOUT_SECS}"
+    );
+    Ok(secs)
+}
+
+fn validate_write(path: &str, content: &str) -> Result<()> {
+    check_path(path)?;
+    ensure!(!path.ends_with(['/', '\\']), "path must name a file, not a directory");
+    ensure!(
+        content.len() <= MAX_WRITE_BYTES,
+        "content is larger than 1 MiB; write it in parts with exec"
+    );
+    Ok(())
+}
+
 async fn read(env_id: &str, path: &str) -> Result<String> {
+    check_env_id(env_id)?;
     check_path(path)?;
     let (mut text, truncated) = incus::file_pull(env_id, path, MAX_READ_BYTES).await?;
     if truncated {
@@ -1103,12 +1347,8 @@ async fn read(env_id: &str, path: &str) -> Result<String> {
 }
 
 async fn write(env_id: &str, path: &str, content: &str) -> Result<String> {
-    check_path(path)?;
-    ensure!(!path.ends_with(['/', '\\']), "path must name a file, not a directory");
-    ensure!(
-        content.len() <= MAX_WRITE_BYTES,
-        "content is larger than 1 MiB; write it in parts with exec"
-    );
+    check_env_id(env_id)?;
+    validate_write(path, content)?;
     incus::file_push(env_id, path, content.as_bytes()).await?;
     Ok(format!("wrote {} bytes to {path}", content.len()))
 }
@@ -1398,5 +1638,226 @@ mod tests {
         );
         assert_eq!(network_of(&instance(json!({}))), "none");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shown_arguments_truncates_nested_strings_arrays_objects_and_depth() {
+        let long = "x".repeat(MAX_SHOWN_CHARS + 50);
+        let big_array: Vec<Value> = (0..30).map(|i| json!(format!("item-{i}-{long}"))).collect();
+        let mut big_obj = Map::new();
+        for i in 0..25 {
+            big_obj.insert(format!("k{i}-{long}"), json!(long));
+        }
+        let deep = json!({"l1": {"l2": {"l3": {"l4": {"l5": "hidden"}}}}});
+        let args = arguments(json!({
+            "nested_array": big_array,
+            "nested_obj": big_obj,
+            "deep": deep,
+        }));
+        let shown = shown_arguments(&args);
+        let arr = shown["nested_array"].as_array().unwrap();
+        assert_eq!(arr.len(), MAX_SHOWN_ITEMS + 1);
+        assert_eq!(arr.last().unwrap(), "...");
+        assert!(arr[0].as_str().unwrap().chars().count() <= MAX_SHOWN_CHARS + 1);
+
+        let obj = shown["nested_obj"].as_object().unwrap();
+        assert_eq!(obj.len(), MAX_SHOWN_ITEMS + 1);
+        assert_eq!(obj["..."], "...");
+        for (k, v) in obj {
+            assert!(k.chars().count() <= MAX_SHOWN_CHARS + 1);
+            assert!(v.as_str().unwrap().chars().count() <= MAX_SHOWN_CHARS + 1);
+        }
+
+        // Top-level object is depth 0; l1=1, l2=2, l3=3, l4=4 (>= MAX_SHOWN_DEPTH) -> collapsed.
+        assert_eq!(shown["deep"]["l1"]["l2"]["l3"], "...");
+    }
+
+    #[test]
+    fn question_size_is_always_bounded_below_most_line() {
+        let dir = folder();
+        let server = sandbox(&dir, rules::DEFAULTS);
+        let huge = "a".repeat(100_000);
+        let verdict = Verdict {
+            rule: Rule::Ask,
+            by: "network.new_sites".to_owned(),
+            new_sites: (0..100).map(|i| format!("site-{i}-{huge}.example.org")).collect(),
+        };
+        let args = arguments(json!({
+            "template": huge,
+            "network": "sites",
+            "sites": (0..100).map(|i| format!("site-{i}-{huge}.example.org")).collect::<Vec<_>>(),
+            "env_id": huge,
+            "path": huge,
+            "name": huge,
+        }));
+        for tool in ["spawn_env", "write_file", "read_file", "snapshot", "restore", "destroy"] {
+            let q = server
+                .question(tool, Some(&args), "c1", Some(&huge), &verdict, Duration::from_secs(600))
+                .unwrap();
+            let encoded = serde_json::to_vec_pretty(&q).unwrap();
+            assert!(
+                encoded.len() <= MAX_QUESTION_BYTES,
+                "{tool} question was {} bytes",
+                encoded.len()
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_call_rejects_malformed_inputs_before_gate() {
+        let dir = folder();
+        let server = sandbox(&dir, rules::DEFAULTS);
+
+        // Unknown field rejected via deny_unknown_fields.
+        let extra = arguments(json!({"env_id": "debian-13-abc", "extra": 1}));
+        assert!(server.validate_call("destroy", Some(&extra)).is_err());
+
+        // Unknown template / non-internet template rejected before gate.
+        let bad_tpl = arguments(json!({"template": "does-not-exist", "network": "internet"}));
+        assert!(server.validate_call("spawn_env", Some(&bad_tpl)).is_err());
+
+        // Bad site name in network="sites" rejected before gate.
+        let bad_site = arguments(json!({"template": "debian-13", "network": "sites", "sites": ["1.2.3.4"]}));
+        assert!(server.validate_call("spawn_env", Some(&bad_site)).is_err());
+
+        // Bad env_id / relative path / bad snapshot name / oversized content rejected before gate.
+        assert!(
+            server
+                .validate_call(
+                    "read_file",
+                    Some(&arguments(json!({"env_id": "BAD_ID", "path": "/etc/hosts"})))
+                )
+                .is_err()
+        );
+        assert!(
+            server
+                .validate_call(
+                    "read_file",
+                    Some(&arguments(json!({"env_id": "debian-13-abc", "path": "rel"})))
+                )
+                .is_err()
+        );
+        assert!(
+            server
+                .validate_call(
+                    "snapshot",
+                    Some(&arguments(json!({"env_id": "debian-13-abc", "name": "-bad"})))
+                )
+                .is_err()
+        );
+        assert!(
+            server
+                .validate_call(
+                    "write_file",
+                    Some(&arguments(json!({
+                        "env_id": "debian-13-abc",
+                        "path": "/tmp/x",
+                        "content": "a".repeat(MAX_WRITE_BYTES + 1)
+                    })))
+                )
+                .is_err()
+        );
+        assert!(
+            server
+                .validate_call(
+                    "exec",
+                    Some(&arguments(json!({"env_id": "debian-13-abc", "command": "  "})))
+                )
+                .is_err()
+        );
+
+        // Valid calls pass pre-gate validation.
+        assert!(
+            server
+                .validate_call(
+                    "spawn_env",
+                    Some(&arguments(json!({"template": "debian-13", "network": "internet"})))
+                )
+                .is_ok()
+        );
+        assert!(
+            server
+                .validate_call(
+                    "exec",
+                    Some(&arguments(json!({"env_id": "debian-13-abc", "command": "echo hi"})))
+                )
+                .is_ok()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn per_env_wake_locks_do_not_block_other_sandboxes_and_prune_dead_entries() {
+        let dir = folder();
+        let server = sandbox(&dir, rules::DEFAULTS);
+        let lock_a1 = server.wake_lock("env-a");
+        let lock_a2 = server.wake_lock("env-a");
+        let lock_b = server.wake_lock("env-b");
+        assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
+        assert!(!Arc::ptr_eq(&lock_a1, &lock_b));
+
+        // Holding env-a's lock does not block acquiring env-b's lock.
+        let _guard_a = lock_a1.lock().await;
+        assert!(lock_b.try_lock().is_ok());
+        drop(_guard_a);
+
+        // Once env-a and env-b Arcs are dropped, acquiring env-c prunes the dead Weak entries.
+        drop(lock_a1);
+        drop(lock_a2);
+        drop(lock_b);
+        let _lock_c = server.wake_lock("env-c");
+        assert_eq!(lock(&server.waking).len(), 1);
+        assert!(lock(&server.waking).contains_key("env-c"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_spawn_deletes_orphaned_sandbox_during_launch_and_wait_ready() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Case 1: cancelled during launch.
+        let deleted = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let del = deleted.clone();
+        let res = launch_and_wait_with_cancel(
+            async move {
+                let _ = rx.await;
+            },
+            || async {
+                let _ = tx.send(());
+                std::future::pending::<Result<()>>().await
+            },
+            || async { Ok(()) },
+            || async move {
+                del.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(deleted.load(Ordering::SeqCst));
+
+        // Case 2: cancelled during wait_ready.
+        let deleted = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let del = deleted.clone();
+        let res = launch_and_wait_with_cancel(
+            async move {
+                let _ = rx.await;
+            },
+            || async { Ok(()) },
+            || async {
+                let _ = tx.send(());
+                std::future::pending::<Result<()>>().await
+            },
+            || async move {
+                del.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(deleted.load(Ordering::SeqCst));
     }
 }
