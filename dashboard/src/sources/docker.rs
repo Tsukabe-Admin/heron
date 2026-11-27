@@ -46,6 +46,16 @@ impl Container {
         !self.networks.is_empty() && self.networks != "none"
     }
 
+    /// Whether this PC reaches the container's TCP port `port` at its own port of the same
+    /// number, as after `-p 11434:11434`: given out on every address, or on this PC's own.
+    pub fn publishes(&self, port: u16) -> bool {
+        let wanted = format!(":{port}->{port}/tcp");
+        self.ports.split(", ").any(|published| {
+            let host = published.strip_suffix(wanted.as_str());
+            host.is_some_and(|host| matches!(host, "0.0.0.0" | "127.0.0.1" | "[::]" | "::" | "[::1]" | "::1"))
+        })
+    }
+
     /// Processor time in microseconds and memory in bytes, from the files the kernel keeps
     /// for the container's group. `None` when it is not running.
     pub fn meters(&self) -> Option<(u64, u64)> {
@@ -82,11 +92,21 @@ fn parse(lines: &str) -> Result<Vec<Container>> {
         .collect()
 }
 
-/// Which container a process lives in, from its control group: "…/docker-<id>.scope".
-pub fn container_of<'a>(cgroup: &str, containers: &'a [Container]) -> Option<&'a Container> {
-    let id = cgroup
+/// Whether a control group is that of a Docker container: "…/docker-<id>.scope". Told without
+/// asking Docker, so it holds while Docker does not answer.
+pub fn is_inside(cgroup: &str) -> bool {
+    id_in(cgroup).is_some()
+}
+
+fn id_in(cgroup: &str) -> Option<&str> {
+    cgroup
         .rsplit('/')
-        .find_map(|part| part.strip_prefix("docker-")?.strip_suffix(".scope"))?;
+        .find_map(|part| part.strip_prefix("docker-")?.strip_suffix(".scope"))
+}
+
+/// Which container a process lives in, from its control group.
+pub fn container_of<'a>(cgroup: &str, containers: &'a [Container]) -> Option<&'a Container> {
+    let id = id_in(cgroup)?;
     containers.iter().find(|container| container.id == id)
 }
 
@@ -143,5 +163,24 @@ mod tests {
         );
         assert!(container_of("/system.slice/ollama.service", &containers).is_none());
         assert!(container_of("/system.slice/docker-ffff.scope", &containers).is_none());
+    }
+
+    #[test]
+    fn a_port_given_out_under_its_own_number_is_reached_from_this_pc() {
+        let with = |ports: &str| Container {
+            ports: ports.to_owned(),
+            ..parse(LINE).unwrap().remove(0)
+        };
+        let usual = with("0.0.0.0:11434->11434/tcp, [::]:11434->11434/tcp");
+        assert!(usual.publishes(11434));
+        assert!(!usual.publishes(1143));
+        assert!(with("127.0.0.1:8080->8080/tcp").publishes(8080));
+        // Under another number, only inside, as UDP, or on one address of the LAN: not reached
+        // at this PC's own port of that number, where something else may listen.
+        assert!(!with("0.0.0.0:9000->8080/tcp").publishes(8080));
+        assert!(!with("8080/tcp").publishes(8080));
+        assert!(!with("0.0.0.0:8080->8080/udp").publishes(8080));
+        assert!(!with("192.168.1.5:8080->8080/tcp").publishes(8080));
+        assert!(!with("").publishes(8080));
     }
 }

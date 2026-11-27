@@ -54,7 +54,9 @@ public static extern int ucal_getWindowsTimeZoneID(string id, int length, System
         if (Test-Path $drivers) {
             Write-Host "--- $($_.Name)"
             pnputil.exe /add-driver "$drivers\*.inf" /install
-            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
+            # 259: no device in this machine uses the driver, which is so for most of the
+            # disc (the machine is built without a network card). 3010: installed, wants a restart.
+            if ($LASTEXITCODE -notin 0, 259, 3010) {
                 throw "pnputil.exe failed for $($_.Name) with exit code $LASTEXITCODE"
             }
         }
@@ -78,13 +80,11 @@ public static extern int ucal_getWindowsTimeZoneID(string id, int length, System
         throw "incus-agent install.ps1 failed with exit code $LASTEXITCODE"
     }
 
-    # 4. Settings for a machine nobody sits at.
-    powercfg.exe /hibernate off
-    if ($LASTEXITCODE -ne 0) { throw "powercfg /hibernate off failed ($LASTEXITCODE)" }
-    powercfg.exe /change standby-timeout-ac 0
-    if ($LASTEXITCODE -ne 0) { throw "powercfg standby-timeout-ac failed ($LASTEXITCODE)" }
-    powercfg.exe /change monitor-timeout-ac 0
-    if ($LASTEXITCODE -ne 0) { throw "powercfg monitor-timeout-ac failed ($LASTEXITCODE)" }
+    # 4. Settings for a machine nobody sits at. One that Windows refuses is said, not fatal.
+    foreach ($setting in @('/hibernate', 'off'), @('/change', 'standby-timeout-ac', '0'), @('/change', 'monitor-timeout-ac', '0')) {
+        powercfg.exe @setting
+        if ($LASTEXITCODE -ne 0) { Write-Warning "powercfg $setting failed ($LASTEXITCODE)" }
+    }
     Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1
     # Scripts made in the sandbox may run. Written straight to the registry: Set-ExecutionPolicy
     # complains that this very script was started with another policy.
@@ -110,7 +110,8 @@ public static extern int ucal_getWindowsTimeZoneID(string id, int length, System
     Stop-Transcript | Out-Null
     shutdown.exe /s /t 5 /f
 } catch {
-    Write-Error $_
+    # Not Write-Error: with 'Stop' it would end the script here, before the lines below.
+    Write-Host "FAILED: $_"
     try { Stop-Transcript | Out-Null } catch {}
     exit 1
 }

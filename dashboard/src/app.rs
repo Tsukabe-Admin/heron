@@ -7696,37 +7696,12 @@ mod resting_tests {
         assert!(shows(&app, "Bring it into heron"));
     }
 
-    /// F-05: Message::Visit validates http/https URLs (case-insensitive, non-empty host, no
-    /// whitespace or control characters) before invoking xdg-open.
+    /// F-05: Message::Visit hands only what `prose::is_safe_web_url` takes to xdg-open.
     #[test]
     fn visit_only_opens_safe_http_and_https_urls() {
         static VISITED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         fn record_visit(url: String) {
             VISITED.lock().unwrap().push(url);
-        }
-
-        for safe in [
-            "https://example.com",
-            "http://10.43.83.239:3000/dashboard?tab=1",
-            "HTTP://localhost:8080",
-            "Https://[::1]:8443/path",
-        ] {
-            assert!(prose::is_safe_web_url(safe), "expected safe: {safe}");
-        }
-        for unsafe_url in [
-            "",
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "ftp://example.com",
-            "http://",
-            "https:///path",
-            "-flag",
-            "--help",
-            "https://example.com/with space",
-            "https://example.com/\nnewline",
-            "https://example.com/\x00nul",
-        ] {
-            assert!(!prose::is_safe_web_url(unsafe_url), "expected rejected: {unsafe_url:?}");
         }
 
         let mut app = App::new(None, Mode::LightGrey);

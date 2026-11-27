@@ -177,8 +177,9 @@ impl Now {
             counted.extend(report.pid);
             let pid = report.pid.unwrap_or(0);
             let mut has_rule_ask = false;
+            // A question makes one agent ask, as in the window: the first it matches.
             for (index, question) in questions.iter().enumerate() {
-                if matches_agent(question, pid, None) {
+                if !matched[index] && matches_agent(question, pid, None) {
                     matched[index] = true;
                     has_rule_ask = true;
                 }
@@ -204,7 +205,7 @@ impl Now {
             let pane_id = pane.map(|pane| pane.id);
             let mut has_rule_ask = false;
             for (index, question) in questions.iter().enumerate() {
-                if matches_agent(question, proc.pid, pane_id) {
+                if !matched[index] && matches_agent(question, proc.pid, pane_id) {
                     matched[index] = true;
                     has_rule_ask = true;
                 }
@@ -635,6 +636,28 @@ mod tests {
             9,
         );
         assert_eq!((quick.agents, quick.asks, quick.waiting), (1, 4, 0));
+
+        // An agent started by another in the same pane: one question, asked by one of them.
+        let in_pane_9 = || About {
+            pane: Some(9),
+            ..About::default()
+        };
+        let nested = Procs::told(vec![
+            (60, 1, "omp", true, in_pane_9()),
+            (61, 60, "omp", true, in_pane_9()),
+        ]);
+        let pane_9 = [Pane {
+            id: 9,
+            tab: None,
+            title: String::new(),
+            folder: String::new(),
+            session_file: None,
+            working: true,
+            last_output: 0,
+        }];
+        let one = [q("q-6", AskKind::Tool, None, Some("9"), "61:omp,60:omp")];
+        let quick = Now::quick(&[], &pane_9, &nested, |_| false, &one, &[], 9);
+        assert_eq!((quick.agents, quick.asks, quick.in_use), (2, 1, true));
     }
 
     #[test]

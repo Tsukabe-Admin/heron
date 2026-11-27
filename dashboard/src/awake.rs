@@ -16,7 +16,8 @@ use crate::{look, sources::feed};
 const NAMED: usize = 3;
 /// How many characters of each name it keeps.
 const NAME: usize = 40;
-/// How long to wait before trying again after starting `systemd-inhibit` failed.
+/// How long to wait before trying again after `systemd-inhibit` could not be started, or
+/// started and ended at once (the lock was refused).
 const RETRY: Duration = Duration::from_secs(10);
 
 /// The lock, while it is held.
@@ -26,7 +27,8 @@ pub struct Awake {
     names: Vec<String>,
     /// The program that holds the lock: while it runs, the PC does not sleep.
     lock: Option<Child>,
-    /// When starting `systemd-inhibit` last failed, so missing/broken tools are not spammed.
+    /// When `systemd-inhibit` last failed to start or ended by itself, so that a missing tool
+    /// or a refused lock is not tried again on every message.
     failed_at: Option<Instant>,
     /// Whether the lock is really taken. Off in tests, which only see what it would say.
     real: bool,
@@ -43,13 +45,16 @@ impl Awake {
         }
     }
 
-    /// Checks whether a held lock process is still running, clearing it if it has exited.
+    /// Checks whether a held lock process is still running, clearing it if it has exited. One
+    /// that has exited did not keep the lock: taking it again waits `RETRY`, as after a start
+    /// that failed.
     pub fn alive(&mut self) -> bool {
         if let Some(child) = self.lock.as_mut()
             && !matches!(child.try_wait(), Ok(None))
         {
             self.lock = None;
             self.names.clear();
+            self.failed_at = Some(Instant::now());
         }
         self.is_held()
     }
@@ -211,7 +216,19 @@ mod tests {
         assert!(!awake.is_held());
         assert!(awake.is_for(std::iter::empty()));
 
-        // Re-acquiring succeeds with a live child.
+        // A lock that was refused is not asked for again at once: the window gets a message
+        // five times a second, and each try is a new program.
+        let mut called = false;
+        awake
+            .keep_with(vec!["agent 1".to_owned()], |_| {
+                called = true;
+                feed::start("sleep", &["30"])
+            })
+            .unwrap();
+        assert!(!called && !awake.is_held());
+
+        // After the wait, re-acquiring succeeds with a live child.
+        awake.failed_at = Some(Instant::now() - RETRY - Duration::from_secs(1));
         awake
             .keep_with(vec!["agent 1".to_owned()], |_| feed::start("sleep", &["30"]))
             .unwrap();

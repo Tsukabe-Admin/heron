@@ -66,7 +66,10 @@ image = "heron-win11"
 shell = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", 'C:\heron\run.ps1', "{secs}"]
 # Quotes do not survive a Windows command line, so the command travels encoded.
 command_as = "powershell-base64"
-ready = "$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_ComputerSystem | Out-Null; Get-PnpDevice -PresentOnly | Where-Object InstanceId -Like 'PCI\\VEN_1AF4&DEV_1053*' | ForEach-Object { if ((Get-ItemProperty \"HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\$($_.InstanceId)\\Device Parameters\\Interrupt Management\\Affinity Policy\" -EA SilentlyContinue).DevicePolicy -ne 4) { exit 1 } }"
+# Ready once Windows answers and agent-on-one-cpu.ps1 has done its work: the socket's interrupts
+# are set to one processor, and the agent is held on it. That script holds the agent only on a
+# start that needed no restart, so a sandbox is not called ready just before it restarts.
+ready = "$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_ComputerSystem | Out-Null; Get-PnpDevice -PresentOnly | Where-Object InstanceId -Like 'PCI\\VEN_1AF4&DEV_1053*' | ForEach-Object { if ((Get-ItemProperty \"HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\$($_.InstanceId)\\Device Parameters\\Interrupt Management\\Affinity Policy\" -EA SilentlyContinue).DevicePolicy -ne 4) { exit 1 } }; if (@(Get-Process incus-agent | Where-Object { $_.ProcessorAffinity -ne 1 }).Count -gt 0) { exit 1 }"
 before_snapshot = "Write-VolumeCache -DriveLetter C"
 # Windows loads the Incus agent at every start from a disc that Incus attaches.
 agent_disc = true

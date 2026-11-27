@@ -323,8 +323,21 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
             .find(|(name, _)| *name == proc.name)
             .map(|(_, label)| *label);
         let container = docker::container_of(&about.cgroup, containers);
-        let in_container = container.is_some() || about.cgroup.contains("lxc.payload");
-        let loaded = if proc.name == "ollama" && !in_container {
+        // Told by the control group alone: while Docker does not answer, what runs in its
+        // containers is no less kept apart.
+        let in_container = docker::is_inside(&about.cgroup) || about.cgroup.contains("lxc.payload");
+        let runtime_key = known.map_or_else(|| proc.name.clone(), |label| label.to_lowercase().replace(' ', "-"));
+        // A runtime kept apart is asked only where this PC reaches it for certain: in a Docker
+        // container that gives the runtime's port out under the same number (`-p 11434:11434`).
+        // Otherwise anything may listen at that port of this PC, and asking there would show
+        // another program's models as this one's.
+        let reached = !in_container
+            || container.is_some_and(|container| {
+                let runtime = crate::sources::runtimes::Runtime::of(&runtime_key);
+                let port = runtime.and_then(|runtime| runtime.port(&about.command));
+                port.is_some_and(|port| container.publishes(port))
+            });
+        let loaded = if proc.name == "ollama" && reached {
             answer(&facts.loaded).to_vec()
         } else {
             Vec::new()
@@ -333,7 +346,6 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
             .ancestors(root)
             .find_map(|above| agents.iter().find(|(pid, ..)| *pid == above.pid));
         let uses = uses_of(&tree, container.is_none_or(Container::has_network));
-        let runtime_key = known.map_or_else(|| proc.name.clone(), |label| label.to_lowercase().replace(' ', "-"));
         items.push(Item {
             id: format!("process:{root}"),
             source: Source::Process,
@@ -361,11 +373,11 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
             uses,
             since: None,
             detail: Detail::Model {
-                // Containerized runtimes cannot be probed on host loopback, so suppress `Want::Runtime`.
-                runtime: if in_container {
-                    format!("container:{runtime_key}")
-                } else {
+                // One that cannot be asked is named so that `Want::Runtime` is not made for it.
+                runtime: if reached {
                     runtime_key
+                } else {
+                    format!("container:{runtime_key}")
                 },
                 pid: root,
                 loaded,
@@ -968,8 +980,42 @@ mod tests {
             (Kind::Machine, true, "docker run")
         );
 
+        // The usual way to run it, `docker run -p 11434:11434 ollama/ollama`: this PC reaches it
+        // at its own port of that number, so it is asked and its models are shown.
+        let published: Container = serde_json::from_value(
+            serde_json::json!({"ID": "abc123", "Names": "ollama", "Image": "ollama/ollama",
+            "State": "running", "Status": "Up 2 minutes", "Networks": "bridge",
+            "Ports": "0.0.0.0:11434->11434/tcp, [::]:11434->11434/tcp"}),
+        )
+        .unwrap();
+        facts.containers = Ok(vec![published]);
+        let items = assemble(&facts);
+        let runtime = named(&items, "Ollama");
+        assert_eq!(runtime.isolation, Isolation::Container);
+        assert!(matches!(&runtime.detail, Detail::Model { loaded, .. } if !loaded.is_empty()));
+        assert!(
+            runtime.now.ends_with("loaded") && runtime.now != "no model loaded",
+            "{}",
+            runtime.now
+        );
+        assert!(
+            crate::view::Want::of(runtime)
+                .iter()
+                .any(|want| matches!(want, crate::view::Want::Runtime { .. }))
+        );
+
+        // While Docker does not answer, the runtime is still kept apart, and not asked: the
+        // models of an Ollama on this PC itself would be shown as its own.
+        facts.containers = Err("Docker did not answer".to_owned());
+        let items = assemble(&facts);
+        let runtime = named(&items, "Ollama");
+        assert_eq!(
+            (runtime.isolation, runtime.now.as_str()),
+            (Isolation::Container, "no model loaded")
+        );
+
         // Incus container runtimes are likewise suppressed from host probing and host loaded models.
-        let mut incus_facts = machine_with_lxc_ollama(&facts);
+        let incus_facts = machine_with_lxc_ollama(&facts);
         let incus_items = assemble(&incus_facts);
         let incus_runtime = named(&incus_items, "Ollama");
         assert_eq!(incus_runtime.isolation, Isolation::Container);
@@ -979,7 +1025,6 @@ mod tests {
                 .iter()
                 .any(|want| matches!(want, crate::view::Want::Runtime { .. }))
         );
-        incus_facts.procs = Procs::default();
     }
 
     fn machine_with_lxc_ollama(base: &Facts) -> Facts {

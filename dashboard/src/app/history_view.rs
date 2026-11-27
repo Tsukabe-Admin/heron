@@ -492,8 +492,8 @@ pub enum Act {
     Scrolled(f32),
     /// Unfolds a step, by its place in the file, or folds it again.
     Unfold(u64, u32),
-    /// What unfolding a step read, tagged with the session opening `.0`.
-    Unfolded(u64, u64, u32, Result<Unfolded, String>),
+    /// What unfolding a step of the session in this file read.
+    Unfolded(PathBuf, u64, u32, Result<Unfolded, String>),
     /// Back to the list, in a narrow window.
     Back,
     /// Takes the open session up again in a new Tern tab.
@@ -962,15 +962,15 @@ impl App {
                 Task::none()
             }
             Act::Unfold(offset, part) => self.unfold(offset, part),
-            Act::Unfolded(opening, offset, part, unfolded) => {
-                if opening != self.past.openings {
-                    return Task::none();
-                }
-                // Folded again meanwhile: what was read is not wanted.
+            Act::Unfolded(source, offset, part, unfolded) => {
+                // Folded again meanwhile, or another session opened: what was read is not
+                // wanted. Told by the session's file, which stays the same while the session
+                // is looked at again and again as it grows.
                 if let Some(held) = self
                     .past
                     .opened
                     .as_mut()
+                    .filter(|opened| opened.file.as_ref().is_some_and(|(_, file)| *file == source))
                     .and_then(|opened| opened.unfolded.get_mut(&(offset, part)))
                 {
                     *held = Some(unfolded);
@@ -1284,11 +1284,11 @@ impl App {
         let (Some((harness, source)), Some(step)) = (opened.file.clone(), step) else {
             return Task::none();
         };
-        let opening = self.past.openings;
+        let of = source.clone();
         opened.unfolded.insert((offset, part), None);
         Task::perform(
             background(move || past::unfold(harness, &source, &step).map_err(|error| format!("{error:#}"))),
-            move |unfolded| Message::Past(Act::Unfolded(opening, offset, part, unfolded)),
+            move |unfolded| Message::Past(Act::Unfolded(of.clone(), offset, part, unfolded)),
         )
     }
 
@@ -3983,7 +3983,8 @@ mod tests {
         assert!(shows(&app, "60 k"));
     }
 
-    /// F-66: Stale `Unfolded` replies from a previous session opening are ignored.
+    /// F-66: a stale `Unfolded` reply for another session's file is ignored, and one for the
+    /// open session still lands after the session was looked at again.
     #[test]
     fn stale_unfolded_reply_from_previous_opening_is_ignored() {
         let fixture = Fixture::new();
@@ -3995,7 +3996,6 @@ mod tests {
         let k2 = key_of(&app, "Session One");
         settle(&mut app, vec![Message::Past(Act::Open(k1))]);
         follow_once(&mut app);
-        let opening1 = app.past.openings;
         let step = app
             .past
             .opened
@@ -4009,11 +4009,23 @@ mod tests {
             .unwrap()
             .clone();
 
+        let held = |app: &App| {
+            let opened = app.past.opened.as_ref().unwrap();
+            opened.unfolded.get(&(step.offset, step.part)).cloned()
+        };
+        // The session is looked at again while the step is read, as every few seconds while it
+        // grows: what was read still belongs to it, and is shown.
+        let unfold = app.update(Message::Past(Act::Unfold(step.offset, step.part)));
+        let _ = app.ask_facts();
+        feed(&mut app, outputs(unfold));
+        assert!(matches!(held(&app), Some(Some(Ok(_)))), "{:?}", held(&app));
+
+        // Folded, and unfolded again: another session is opened before that is read.
+        let _ = app.update(Message::Past(Act::Unfold(step.offset, step.part)));
+        assert_eq!(held(&app), None);
         let unfold1 = app.update(Message::Past(Act::Unfold(step.offset, step.part)));
-        // Switch to another session before unfold1 finishes.
         settle(&mut app, vec![Message::Past(Act::Open(k2))]);
         follow_once(&mut app);
-        assert_ne!(app.past.openings, opening1);
         // Simulate an unfolded slot at the same (offset, part) on session 2 waiting for its own reply.
         app.past
             .opened

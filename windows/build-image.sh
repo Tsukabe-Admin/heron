@@ -34,6 +34,9 @@ cleanup() {
   fi
   if [[ $vm_created -eq 1 && $preserve_vm -eq 0 ]]; then
     incus delete --project default --force "$VM" >/dev/null 2>&1 || true
+  elif [[ $vm_created -eq 1 && $rc -ne 0 ]]; then
+    echo "Kept the machine $VM to look at: incus console --project default $VM --type=vga"
+    echo "Delete it with: incus delete --project default --force $VM"
   fi
   exit "$rc"
 }
@@ -87,9 +90,11 @@ for ((waited = 0; waited < 3600; waited += 10)); do
   [[ $(state) == STOPPED ]] && break
   sleep 10
 done
+# From here on Windows is installed: a failure keeps the machine, which took twenty minutes
+# to make and is the only place to see why its agent does not answer.
+preserve_vm=1
 [[ $(state) == STOPPED ]] || {
-  preserve_vm=1
-  echo "not finished after an hour. Look at the screen: incus console --project default $VM --type=vga"
+  echo "not finished after an hour."
   exit 1
 }
 

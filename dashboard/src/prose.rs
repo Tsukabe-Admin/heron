@@ -42,7 +42,14 @@ pub fn is_safe_web_url(url: &str) -> bool {
     else {
         return false;
     };
-    !rest.is_empty() && !rest.starts_with(['/', '?', '#'])
+    // The host: what stands before the path, without a user before `@` and a port after it.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    !host.is_empty()
 }
 
 /// `markdown` drawn in the view, in its full ink; `on_link` is what a click on a link sends.
@@ -483,6 +490,9 @@ mod tests {
             "https://example.com/path?a=1#frag",
             "HTTP://localhost:8080/status",
             "Https://sub.domain.test",
+            "http://10.43.83.239:3000/dashboard?tab=1",
+            "https://user@example.com/",
+            "Https://[::1]:8443/path",
         ] {
             assert!(is_safe_web_url(safe), "{safe} should be safe");
         }
@@ -498,6 +508,11 @@ mod tests {
             "http:///path",
             "https://?query",
             "https://#frag",
+            // No host: only a port, only a user, or neither.
+            "http://:8080",
+            "https://user@/path",
+            "http://@",
+            "http://[]:80/",
             "http:// example.com",
             "https://example.com/with space",
             "https://example.com/\nline",

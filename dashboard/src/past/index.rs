@@ -259,6 +259,14 @@ impl Index {
         match Self::open_inner(path) {
             Ok(index) => Ok(index),
             Err(err) if is_corrupt_chain(&err) => {
+                // One at a time: a window's reader and its writer open the index at the same
+                // moment, and both find it damaged. One that deleted it after the other had
+                // made it anew would delete the new one. So whoever comes second finds a
+                // whole index here, and deletes nothing.
+                let _one = acquire_refresh_lock(&lock_path(path))?;
+                if let Ok(index) = Self::open_inner(path) {
+                    return Ok(index);
+                }
                 let _ = fs::remove_file(path);
                 let _ = fs::remove_file(sidecar(path, "-wal"));
                 let _ = fs::remove_file(sidecar(path, "-shm"));
@@ -270,7 +278,6 @@ impl Index {
 
     /// Opens an existing index read-only without taking a write lock. Falls back to `Index::open`
     /// if the file does not exist yet, has a different schema version, or is corrupted.
-    #[allow(dead_code)]
     pub fn open_read_only(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Self::open(path);

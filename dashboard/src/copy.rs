@@ -538,13 +538,20 @@ fn bring_in(copy: &Copy, task: &str, rec_dir: &Path, end_agent: impl FnOnce() ->
             )
         })?;
     }
+    // The agent is ended before the copy is written down as brought in: if it cannot be ended,
+    // the copy stays as it is, and choosing this again ends the agent and clears the copy away.
+    end_agent().map_err(|error| match commits {
+        0 => error,
+        _ => anyhow::anyhow!(
+            "Its work is in {target} now, but its copy is still there: {error:#} Choose this again to clear the copy away."
+        ),
+    })?;
     let mut done = copy.clone();
     done.finished = Some(Finished::BroughtIn {
         into: target.clone(),
         commits,
     });
     save_in(rec_dir, &done)?;
-    end_agent()?;
     let mut message = format!(
         "Brought in: {files} files, {commits} commits, into {target} in {}.",
         crate::look::short_path(&copy.repo.to_string_lossy())
@@ -890,6 +897,41 @@ mod tests {
         assert!(repo.join("greet.txt").is_file());
         let saved = records_in(&rec).into_iter().find(|r| r.id == copy.id).unwrap();
         assert!(matches!(saved.finished, Some(Finished::BroughtIn { commits: 1, .. })));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_agent_that_cannot_be_ended_leaves_the_copy_to_bring_in_again() {
+        let (base, repo, parent) = temp_dirs("end-fails");
+        let (rec, wt) = (parent.join("records"), parent.join("copies"));
+        let copy = make_in("cd34ef56", &repo, "Stuck", &rec, &wt).unwrap();
+        fs::write(copy.path.join("greet.txt"), "hi!\n").unwrap();
+
+        let stuck = finish_in(&copy, Finish::BringIn, "Stuck", &rec, || {
+            bail!("The agent did not stop.")
+        })
+        .unwrap_err();
+        // The work is in, and the message says so; the copy is not written down as finished.
+        assert!(repo.join("greet.txt").is_file());
+        let said = format!("{stuck:#}");
+        assert!(
+            said.contains("Its work is in") && said.contains("The agent did not stop."),
+            "{said}"
+        );
+        let saved = records_in(&rec).into_iter().find(|r| r.id == copy.id).unwrap();
+        assert_eq!(saved.finished, None);
+        assert!(copy.path.is_dir());
+
+        // So choosing it again ends the agent, and clears the copy and its branch away.
+        let outcome = finish_in(&copy, Finish::BringIn, "Stuck", &rec, || Ok(())).unwrap();
+        assert!(
+            matches!(&outcome, Outcome::Done(msg) if msg.contains("Brought in:")),
+            "{outcome:?}"
+        );
+        assert!(!copy.path.exists());
+        let saved = records_in(&rec).into_iter().find(|r| r.id == copy.id).unwrap();
+        assert!(matches!(saved.finished, Some(Finished::BroughtIn { .. })));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -44,6 +44,22 @@ impl Runtime {
             _ => return None,
         })
     }
+
+    /// The port a runtime started with `command` listens on, as far as its command tells: the
+    /// one it names, else the runtime's own. `None` for LM Studio, found only by looking.
+    pub fn port(self, command: &[String]) -> Option<u16> {
+        let named = |names: &[&str]| flag(command, names).and_then(|port| port.parse().ok());
+        match self {
+            Self::Ollama => Some(ollama::PORT),
+            Self::LlamaServer => Some(named(&["--port"]).unwrap_or(llama_server::PORT)),
+            Self::LlamaSwap => {
+                let listens = flag(command, &["--listen", "-listen"]).and_then(listen_address);
+                Some(listens.map_or(llama_swap::PORT, |address| address.port()))
+            }
+            Self::LmStudio => None,
+            Self::Vllm => Some(named(&["--port"]).unwrap_or(vllm::PORT)),
+        }
+    }
 }
 
 /// What a runtime holds in memory, and what it has that it could load.

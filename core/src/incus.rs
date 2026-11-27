@@ -421,16 +421,11 @@ fn parse_leases(json: &str) -> Result<Vec<Lease>> {
         .collect()
 }
 
-/// Leases on the `sites` bridge, skipping gateway entries.
+/// Leases on the `sites` bridge, skipping gateway entries. Incus lists only the leases of
+/// instances in the project asked, so this asks in the sandboxes' project, not `default`
+/// where the bridge itself lives.
 pub async fn sites_leases() -> Result<Vec<Lease>> {
-    let json = admin_in(
-        &DEFAULT_SCOPE,
-        &NETWORK_LEASES_ARGS,
-        None,
-        SHORT,
-        "could not read network leases",
-    )
-    .await?;
+    let json = admin(&NETWORK_LEASES_ARGS, None, SHORT, "could not read network leases").await?;
     parse_leases(&json)
 }
 
@@ -2011,30 +2006,6 @@ mod tests {
         assert_eq!(
             commands_in(json).unwrap(),
             HashSet::from(["debian-13-ab12cd".to_owned()])
-        );
-    }
-
-    #[test]
-    fn network_queries_run_in_the_default_project() {
-        assert_eq!(
-            [&DEFAULT_SCOPE[..], &NETWORK_LIST_ARGS[..]].concat(),
-            ["--project", "default", "network", "list", "--format", "json"]
-        );
-        assert_eq!(
-            [&DEFAULT_SCOPE[..], &NETWORK_GET_IPV4_ARGS[..]].concat(),
-            ["--project", "default", "network", "get", SITES_BRIDGE, "ipv4.address"]
-        );
-        assert_eq!(
-            [&DEFAULT_SCOPE[..], &NETWORK_LEASES_ARGS[..]].concat(),
-            [
-                "--project",
-                "default",
-                "network",
-                "list-leases",
-                SITES_BRIDGE,
-                "--format",
-                "json"
-            ]
         );
     }
 

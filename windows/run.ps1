@@ -39,7 +39,9 @@ $psi = New-Object Diagnostics.ProcessStartInfo
 $psi.FileName = 'powershell.exe'
 $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$file`""
 $psi.UseShellExecute = $false
-$psi.CreateNoWindow = $true
+# No console of its own: with one, what the command prints would go to that console, which
+# nobody sees, instead of to this script's output, which the Incus agent reads.
+$psi.CreateNoWindow = $false
 
 $child = $null
 try {

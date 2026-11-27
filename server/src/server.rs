@@ -150,9 +150,13 @@ struct EnvRef {
     env_id: String,
 }
 
+/// Why a call is turned down before anything is asked or done.
 #[derive(Debug)]
 enum InvalidCall {
-    Params(String),
+    /// No such tool: a mistake of the client's, told as a protocol error as rmcp tells it.
+    UnknownTool(String),
+    /// Arguments the tool cannot take: told as the tool's own answer, which the agent reads and
+    /// can mend, as rmcp tells arguments it cannot read.
     Rejected(String),
 }
 
@@ -313,7 +317,7 @@ impl ServerHandler for Sandbox {
         let started = Instant::now();
         let working = env_id_argument.as_deref().filter(|_| WORKING.contains(&tool.as_str()));
         let outcome = match self.validate_call(&tool, request.arguments.as_ref()) {
-            Err(InvalidCall::Params(message)) => Err(ErrorData::invalid_params(message, None)),
+            Err(InvalidCall::UnknownTool(message)) => Err(ErrorData::invalid_params(message, None)),
             Err(InvalidCall::Rejected(message)) => Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into()),
             Ok(()) => {
                 // The request's own token: cancelled when the client gives up on it or goes away.
@@ -463,7 +467,8 @@ fn grant_key(tool: &str, arguments: Option<&Map<String, Value>>, verdict: &Verdi
     format!("{tool} {network} {}", new_sites.join(","))
 }
 
-/// Formats a list of sites for prompts and refusals, cutting each item and capping count/length.
+/// Formats a list of sites for prompts and refusals, cutting each item and capping the count.
+/// The list itself is never cut short: what the user allows is all of it, so all of it is shown.
 fn format_site_list<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
     let mut shown = Vec::new();
     let mut more = false;
@@ -477,7 +482,7 @@ fn format_site_list<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
     if more {
         shown.push("…".to_owned());
     }
-    cut(&shown.join(", "), 2048)
+    shown.join(", ")
 }
 
 /// What the agent wanted, in words for "the user's rules do not let agents …".
@@ -832,7 +837,7 @@ impl Sandbox {
         ) -> std::result::Result<P, InvalidCall> {
             let obj = arguments.cloned().unwrap_or_default();
             serde_json::from_value(Value::Object(obj))
-                .map_err(|error| InvalidCall::Params(format!("failed to deserialize parameters: {error}")))
+                .map_err(|error| InvalidCall::Rejected(format!("failed to deserialize parameters: {error}")))
         }
         fn check(res: Result<()>) -> std::result::Result<(), InvalidCall> {
             res.map_err(|error| InvalidCall::Rejected(format!("{error:#}")))
@@ -872,7 +877,7 @@ impl Sandbox {
                 let req: EnvRef = parse(arguments)?;
                 check(check_env_id(&req.env_id))
             }
-            _ => Err(InvalidCall::Params(format!("unknown tool: {tool}"))),
+            _ => Err(InvalidCall::UnknownTool(format!("unknown tool: {tool}"))),
         }
     }
 
@@ -895,10 +900,10 @@ impl Sandbox {
                 let mut outcome = if request.name == "spawn_env" {
                     let obj = request.arguments.unwrap_or_default();
                     match serde_json::from_value::<SpawnEnv>(Value::Object(obj)) {
-                        Err(error) => Err(ErrorData::invalid_params(
-                            format!("failed to deserialize parameters: {error}"),
-                            None,
-                        )),
+                        Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                            "failed to deserialize parameters: {error}"
+                        ))])
+                        .into()),
                         Ok(req) => {
                             let ct = context.ct.clone();
                             let res = self.spawn(req, async move { ct.cancelled().await }).await;
@@ -1071,10 +1076,17 @@ impl Sandbox {
         launch_and_wait_with_cancel(
             cancel,
             || async {
-                let _one_at_a_time = self.spawning.lock().await;
+                let one_at_a_time = self.spawning.lock().await;
                 incus::ensure_project(&self.config.budget).await?;
                 check_budget(&self.config.budget, template).await?;
-                incus::launch(&id, &making).await
+                Ok(one_at_a_time)
+            },
+            |one_at_a_time| {
+                let launching = incus::launch(&id, &making);
+                async move {
+                    let _one_at_a_time = one_at_a_time;
+                    launching.await
+                }
             },
             || incus::wait_ready(&id, template, network.of_incus()),
             || incus::delete(&id),
@@ -1272,14 +1284,23 @@ impl Sandbox {
     }
 }
 
-async fn launch_and_wait_with_cancel<L, LFut, W, WFut, D, DFut>(
+/// Launches a sandbox and waits until it is ready, unless `cancel` comes first. Before the
+/// launch (`prepare`: waiting for its turn, the budget) a cancel ends it with nothing made.
+/// After that the sandbox is deleted, and a launch under way is let finish first. Dropping it
+/// would end only the `incus` program: Incus itself goes on making the sandbox, which would
+/// then appear after the delete, stopped, with nobody left to delete it. `launch` is handed
+/// what `prepare` gives, to hold for as long as it runs.
+async fn launch_and_wait_with_cancel<P, PFut, Held, L, LFut, W, WFut, D, DFut>(
     cancel: impl Future<Output = ()>,
+    prepare: P,
     launch: L,
     wait_ready: W,
     delete: D,
 ) -> Result<()>
 where
-    L: FnOnce() -> LFut,
+    P: FnOnce() -> PFut,
+    PFut: Future<Output = Result<Held>>,
+    L: FnOnce(Held) -> LFut,
     LFut: Future<Output = Result<()>>,
     W: FnOnce() -> WFut,
     WFut: Future<Output = Result<()>>,
@@ -1287,10 +1308,23 @@ where
     DFut: Future<Output = Result<()>>,
 {
     let mut cancelled = std::pin::pin!(cancel);
-    let launched = tokio::select! {
+    let held = tokio::select! {
         biased;
-        () = &mut cancelled => Err(anyhow::anyhow!("cancelled during launch")),
-        res = launch() => res,
+        () = &mut cancelled => bail!("cancelled before launch"),
+        held = prepare() => held?,
+    };
+    let mut launching = std::pin::pin!(launch(held));
+    let finished = tokio::select! {
+        biased;
+        () = &mut cancelled => None,
+        res = &mut launching => Some(res),
+    };
+    let launched = match finished {
+        Some(res) => res,
+        None => {
+            let _ = launching.await;
+            Err(anyhow::anyhow!("cancelled during launch"))
+        }
     };
     let ready = match launched {
         Ok(()) => tokio::select! {
@@ -1301,7 +1335,7 @@ where
         failed => failed,
     };
     if let Err(error) = ready {
-        // Fails harmlessly when the launch never created the instance.
+        // Fails harmlessly when the launch did not make the instance.
         let _ = delete().await;
         return Err(error);
     }
@@ -1705,13 +1739,48 @@ mod tests {
     }
 
     #[test]
+    fn a_question_about_new_sites_names_every_one_of_them() {
+        let dir = folder();
+        let server = sandbox(&dir, rules::DEFAULTS);
+        // As many as a call may name, long enough that all of them make a long line.
+        let sites: Vec<String> = (0..MAX_SITES)
+            .map(|i| format!("s{i:02}-cdn-mirror-cache.packages.example-provider.net"))
+            .collect();
+        let verdict = Verdict {
+            rule: Rule::Ask,
+            by: "network.new_sites".to_owned(),
+            new_sites: sites.clone(),
+        };
+        let args = arguments(json!({"template": "debian-13", "network": "sites", "sites": sites}));
+        let question = server
+            .question("spawn_env", Some(&args), "c1", None, &verdict, Duration::from_secs(600))
+            .unwrap();
+        // "Allow" allows every one of them, so the user is shown every one: none is cut off.
+        for site in &sites {
+            assert!(
+                question.detail.contains(site.as_str()),
+                "{site} is not in: {}",
+                question.detail
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn validate_call_rejects_malformed_inputs_before_gate() {
         let dir = folder();
         let server = sandbox(&dir, rules::DEFAULTS);
 
-        // Unknown field rejected via deny_unknown_fields.
+        // An unknown field is turned down as the tool's own answer, which the agent can mend.
         let extra = arguments(json!({"env_id": "debian-13-abc", "extra": 1}));
-        assert!(server.validate_call("destroy", Some(&extra)).is_err());
+        assert!(matches!(
+            server.validate_call("destroy", Some(&extra)),
+            Err(InvalidCall::Rejected(message)) if message.contains("unknown field `extra`")
+        ));
+        assert!(matches!(
+            server.validate_call("no_such_tool", None),
+            Err(InvalidCall::UnknownTool(_))
+        ));
 
         // Unknown template / non-internet template rejected before gate.
         let bad_tpl = arguments(json!({"template": "does-not-exist", "network": "internet"}));
@@ -1816,27 +1885,58 @@ mod tests {
     async fn cancelled_spawn_deletes_orphaned_sandbox_during_launch_and_wait_ready() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        // Case 1: cancelled during launch.
-        let deleted = Arc::new(AtomicBool::new(false));
+        // Case 0: cancelled while it waits for its turn. Nothing is launched, nothing deleted.
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let del = deleted.clone();
+        let touched = Arc::new(AtomicBool::new(false));
+        let (launched, deleted) = (touched.clone(), touched.clone());
         let res = launch_and_wait_with_cancel(
             async move {
                 let _ = rx.await;
             },
-            || async {
+            || async move {
                 let _ = tx.send(());
                 std::future::pending::<Result<()>>().await
             },
+            |()| async move {
+                launched.store(true, Ordering::SeqCst);
+                Ok(())
+            },
             || async { Ok(()) },
             || async move {
-                del.store(true, Ordering::SeqCst);
+                deleted.store(true, Ordering::SeqCst);
                 Ok(())
             },
         )
         .await;
-        assert!(res.is_err());
-        assert!(deleted.load(Ordering::SeqCst));
+        assert_eq!(res.unwrap_err().to_string(), "cancelled before launch");
+        assert!(!touched.load(Ordering::SeqCst));
+
+        // Case 1: cancelled during launch. The launch is let finish, and only then is the
+        // sandbox deleted: a delete before Incus has made it would delete nothing.
+        let launched = Arc::new(AtomicBool::new(false));
+        let deleted_after_launch = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let (made, seen, del) = (launched.clone(), launched.clone(), deleted_after_launch.clone());
+        let res = launch_and_wait_with_cancel(
+            async move {
+                let _ = rx.await;
+            },
+            || async { Ok(()) },
+            |()| async move {
+                let _ = tx.send(());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                made.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || async { Err(anyhow::anyhow!("a cancelled launch is not waited on")) },
+            || async move {
+                del.store(seen.load(Ordering::SeqCst), Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(res.unwrap_err().to_string(), "cancelled during launch");
+        assert!(deleted_after_launch.load(Ordering::SeqCst));
 
         // Case 2: cancelled during wait_ready.
         let deleted = Arc::new(AtomicBool::new(false));
@@ -1847,6 +1947,7 @@ mod tests {
                 let _ = rx.await;
             },
             || async { Ok(()) },
+            |()| async { Ok(()) },
             || async {
                 let _ = tx.send(());
                 std::future::pending::<Result<()>>().await

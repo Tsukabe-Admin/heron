@@ -42,8 +42,10 @@ const SYSTEM_PORTS: [u16; 13] = [22, 53, 67, 68, 111, 123, 137, 138, 139, 445, 6
 /// How often, in seconds, what an agent changed is read again when its `changes.jsonl` says
 /// nothing new: each read stages the whole project in a temporary index.
 const CHANGES_EVERY: u64 = 10;
-/// Maximum time a view-refresh subprocess (`incus`, `docker`) may run before being killed.
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum time a view-refresh subprocess (`incus`, `docker`) may run before being killed. It
+/// is there to end a command that hangs, not one that is slow: listing a large folder of a
+/// Windows sandbox takes many seconds, most of them before PowerShell has started.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Slice duration when sleeping between `watch()` polls so closed views exit promptly.
 const WATCH_SLICE: Duration = Duration::from_millis(200);
 /// Raised to have what agents changed read again at once.

@@ -61,6 +61,9 @@ const LAST_WORDS: usize = 2000;
 const LISTENING: Duration = Duration::from_secs(10);
 /// How often the keeper checks `child.try_wait()` while reading stdout.
 const POLL: Duration = Duration::from_millis(50);
+/// How long the keeper still reads what a harness that has ended printed last. Its output
+/// usually ends with it; a program it started may hold the output open for ever.
+const LAST_LINES: Duration = Duration::from_secs(1);
 
 /// What the keeper writes down for the window.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -326,15 +329,7 @@ pub fn keep(id: &str, folder: &str, harness: &str, model: &str) -> Result<()> {
             }
         });
     }
-    {
-        let keeper = Arc::clone(&keeper);
-        thread::spawn(move || {
-            for stream in listener.incoming().map_while(Result::ok) {
-                let keeper = Arc::clone(&keeper);
-                thread::spawn(move || keeper.obey(stream));
-            }
-        });
-    }
+    keeper.take_orders(listener);
 
     let (stdout_tx, stdout_rx) = mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
@@ -360,14 +355,15 @@ pub fn keep(id: &str, folder: &str, harness: &str, model: &str) -> Result<()> {
     };
     let status = match exit_status {
         Some(status) => status,
-        None => {
-            {
-                let mut guard = keeper.reaped.0.lock().expect("a thread holding reap state panicked");
-                *guard = true;
-                keeper.reaped.1.notify_all();
+        // Nothing more is read from the harness, but it still runs. It is waited for by asking
+        // again and again, not in one wait: End and Quit stop it only while it is not marked
+        // as gone, and one wait would have to mark it so before it is.
+        None => loop {
+            if let Some(status) = check_child_exit(&mut child, &keeper.reaped) {
+                break status;
             }
-            child.wait()
-        }
+            thread::sleep(POLL);
+        },
     };
     if keeper.ending.load(Ordering::SeqCst) {
         keeper.clear_away();
@@ -635,6 +631,18 @@ impl Keeper {
         }
     }
 
+    /// Takes the window's orders for as long as the keeper lives, each on a thread of its own:
+    /// one that waits on the harness must not hold up the next, an End least of all.
+    fn take_orders(self: &Arc<Self>, listener: UnixListener) {
+        let keeper = Arc::clone(self);
+        thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let keeper = Arc::clone(&keeper);
+                thread::spawn(move || keeper.obey(stream));
+            }
+        });
+    }
+
     /// Carries out the one order a connection brings, and answers it.
     fn obey(self: &Arc<Self>, mut stream: UnixStream) {
         let _ = stream.set_read_timeout(Some(ORDER_TIME));
@@ -766,8 +774,10 @@ fn pump_lines(
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(status) = check_child_exit(child, reaped) {
-                    while let Ok(line) = rx.recv_timeout(Duration::from_millis(10)) {
-                        if on_line(line).is_break() {
+                    // What it printed last may still be on its way: read to the output's end.
+                    let until = Instant::now() + LAST_LINES;
+                    while let Ok(line) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                        if on_line(line).is_break() || Instant::now() >= until {
                             break;
                         }
                     }
@@ -983,37 +993,38 @@ pub(crate) mod tests {
             socket_file: socket_file(&dir, "ab12"),
         });
         let _ = keeper.pid.set(pid);
-        // First verify `serve` times out reading the first stdout line instead of blocking.
-        let mut first_line = None;
-        let start = Instant::now();
-        let early = pump_lines(
-            &rx,
-            &mut child,
-            &keeper.reaped,
-            Some(Instant::now() + Duration::from_millis(80)),
-            |line| {
-                first_line = Some(line);
-                ControlFlow::Break(())
-            },
-        );
-        assert!(early.is_none() && first_line.is_none());
-        assert!(start.elapsed() < Duration::from_secs(2));
-        // Now verify `escalate_end_with` kills the process group `-pid`.
-        keeper.escalate_end_with(Duration::from_millis(40), Duration::from_millis(40));
-        let mut exited = false;
-        for _ in 0..40 {
-            if check_child_exit(&mut child, &keeper.reaped).is_some() {
-                exited = true;
+        // `serve` itself: it gives up waiting for the line that says where opencode listens,
+        // and closes it, instead of waiting for as long as it runs.
+        let serving = {
+            let keeper = Arc::clone(&keeper);
+            thread::spawn(move || {
+                let served = keeper.serve(&rx, &mut child, "pw", pid, Duration::from_millis(80));
+                // Its output may end before it is seen to have ended: `keep` then waits for it.
+                served.unwrap_or_else(|| child.wait())
+            })
+        };
+        let mut why = None;
+        for _ in 0..80 {
+            why = keeper.quit.lock().unwrap().clone();
+            if why.is_some() {
                 break;
             }
             thread::sleep(Duration::from_millis(25));
         }
-        if !exited {
+        assert_eq!(why.as_deref(), Some("opencode did not say where it listens."));
+        // Closing it started the steps that stop one that does not end: here with the real
+        // waits of 10 s and 5 s. The same steps with short waits stop its process group.
+        assert!(keeper.escalating.swap(false, Ordering::SeqCst));
+        keeper.escalate_end_with(Duration::from_millis(40), Duration::from_millis(40));
+        let (told, ended) = mpsc::channel();
+        thread::spawn(move || told.send(serving.join()));
+        let status = ended.recv_timeout(Duration::from_secs(5));
+        if status.is_err() {
             unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-            let _ = child.wait();
         }
         let _ = fs::remove_dir_all(&dir);
-        assert!(exited, "escalation should kill process group");
+        let status = status.expect("escalation should stop the process group").unwrap();
+        assert!(matches!(status, Ok(status) if !status.success()), "{status:?}");
     }
 
     #[test]
@@ -1058,13 +1069,7 @@ pub(crate) mod tests {
         });
         let _ = keeper.server.set(Server::new(addr, "pw"));
 
-        let accept_keeper = Arc::clone(&keeper);
-        thread::spawn(move || {
-            for stream in listener.incoming().map_while(Result::ok) {
-                let k = Arc::clone(&accept_keeper);
-                thread::spawn(move || k.obey(stream));
-            }
-        });
+        keeper.take_orders(listener);
 
         // Send a slow `Order::Stop` (makes HTTP POST) on one client connection.
         let sock_stop = sock_path.clone();

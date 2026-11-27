@@ -70,7 +70,6 @@ async fn reap() -> Result<()> {
 fn is_unused_candidate(instance: &incus::Instance, minutes: u32, now: u64) -> bool {
     instance.is_running()
         && instance.template().is_some()
-        && instance.rest().is_none()
         && instance.used_at().is_some_and(|at| now >= at + 60 * u64::from(minutes))
 }
 
@@ -105,7 +104,15 @@ async fn stop_unused(instances: &[incus::Instance], minutes: u32, now: u64) -> R
                 continue;
             }
         };
-        let fresh_running = incus::running_commands().await?;
+        // One sandbox Incus does not answer about must not keep the others running.
+        let fresh_running = match incus::running_commands().await {
+            Ok(running) => running,
+            Err(error) => {
+                eprintln!("{error:#}");
+                failures += 1;
+                continue;
+            }
+        };
         if !should_stop_unused(&fresh, &fresh_running, minutes, incus::now()) {
             continue;
         }
@@ -149,14 +156,13 @@ mod tests {
 
     use super::*;
 
-    fn instance(name: &str, status: &str, used_at: Option<u64>, rest: Option<&str>) -> incus::Instance {
+    fn instance(name: &str, status: &str, template: Option<&str>, used_at: Option<u64>) -> incus::Instance {
         let mut config = serde_json::Map::new();
-        config.insert("user.heron.template".into(), json!("debian-13"));
+        if let Some(template) = template {
+            config.insert("user.heron.template".into(), json!(template));
+        }
         if let Some(at) = used_at {
             config.insert("user.heron.used_at".into(), json!(at.to_string()));
-        }
-        if let Some(rest) = rest {
-            config.insert("user.heron.rest".into(), json!(rest));
         }
         serde_json::from_value(json!({
             "name": name,
@@ -170,7 +176,8 @@ mod tests {
     fn should_stop_unused_checks_all_conditions() {
         let now = 10_000;
         let minutes = 10;
-        let idle = instance("debian-13-aa11bb", "Running", Some(now - 600), None);
+        let template = Some("debian-13");
+        let idle = instance("debian-13-aa11bb", "Running", template, Some(now - 600));
         assert!(should_stop_unused(&idle, &HashSet::new(), minutes, now));
 
         // Active command running blocks stopping even if used_at is old.
@@ -178,22 +185,20 @@ mod tests {
         assert!(!should_stop_unused(&idle, &busy, minutes, now));
 
         // Recently refreshed used_at (e.g. concurrent tool call during TOCTOU window) blocks stopping.
-        let refreshed = instance("debian-13-aa11bb", "Running", Some(now - 599), None);
+        let refreshed = instance("debian-13-aa11bb", "Running", template, Some(now - 599));
         assert!(!should_stop_unused(&refreshed, &HashSet::new(), minutes, now));
 
-        // Non-running (stopped/paused) or already having user.heron.rest set is never stopped.
-        let stopped = instance("debian-13-aa11bb", "Stopped", Some(now - 1000), None);
+        // One that does not run (stopped or paused) is never stopped.
+        let stopped = instance("debian-13-aa11bb", "Stopped", template, Some(now - 1000));
         assert!(!should_stop_unused(&stopped, &HashSet::new(), minutes, now));
 
-        let rested = instance("debian-13-aa11bb", "Stopped", Some(now - 1000), Some("idle:10"));
-        assert!(rested.rest().is_some());
-        assert!(!should_stop_unused(&rested, &HashSet::new(), minutes, now));
-
-        let paused = instance("debian-13-aa11bb", "Frozen", Some(now - 1000), None);
+        let paused = instance("debian-13-aa11bb", "Frozen", template, Some(now - 1000));
         assert!(!should_stop_unused(&paused, &HashSet::new(), minutes, now));
 
-        // Missing used_at (not created with usage tracking) or missing template is left alone.
-        let untracked = instance("debian-13-aa11bb", "Running", None, None);
+        // One made before Heron noted when a sandbox is used, or not made by Heron, is left alone.
+        let untracked = instance("debian-13-aa11bb", "Running", template, None);
         assert!(!should_stop_unused(&untracked, &HashSet::new(), minutes, now));
+        let not_herons = instance("something-else", "Running", None, Some(now - 1000));
+        assert!(!should_stop_unused(&not_herons, &HashSet::new(), minutes, now));
     }
 }

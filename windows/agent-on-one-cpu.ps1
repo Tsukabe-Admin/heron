@@ -13,8 +13,8 @@
 # enough. Commands are not held back: run.ps1 gives each one every processor.
 #
 # heron-setup.ps1 calls this once with -Install, which also makes Windows start it at
-# every boot. With a fixed driver, delete this file, that call, and the two affinity
-# lines in run.ps1.
+# every boot. With a fixed driver, delete this file, that call, the two affinity lines in
+# run.ps1, and the two checks after the first in config.toml's `ready` for windows-11.
 param([switch]$Install)
 
 $socket = @()

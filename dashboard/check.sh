@@ -56,7 +56,10 @@ result = call("tools/call", {"name": tool, "arguments": arguments})["result"]
 print("\n".join(part.get("text", "") for part in result["content"]))
 p.stdin.close()
 p.stdout.close()
-p.wait()
+try:
+    p.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    pass  # left running: "processes of the check left over" counts it
 sys.exit(1 if result.get("isError") else 0)
 EOF
 }
@@ -137,10 +140,11 @@ else
 fi
 
 say "Remove them, and look again"
+started=("${sandboxes[@]}")
 remove_everything
 sight=$("$dashboard" --json)
 same "nothing of the check is left on the wall" \
-  "$(jq -r --arg a "${sandboxes[0]}" --arg b "${sandboxes[1]}" --arg c "$container" '[.items[] | select(.name == $a or .name == $b or .name == $c)] | length' <<<"$sight")" 0
+  "$(jq -r --arg a "${started[0]}" --arg b "${started[1]}" --arg c "$container" '[.items[] | select(.name == $a or .name == $b or .name == $c)] | length' <<<"$sight")" 0
 same "Incus instances, as before" "$(incus list --all-projects --format csv --columns n | wc -l)" "$before_incus"
 same "Docker containers, as before" "$(docker ps --all --quiet | wc -l)" "$before_docker"
 same "processes of the check left over" "$(pgrep -fc "^$server")" 0

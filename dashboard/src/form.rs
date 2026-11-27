@@ -32,10 +32,6 @@ const CELL_GAP: f32 = look::S12;
 const AREA_HEIGHT: f32 = 96.0;
 /// Maximum DOM recursion depth while reading HTML forms, so deeply nested tags cannot exhaust stack.
 const MAX_DOM_DEPTH: usize = 64;
-/// Maximum raw `pattern` attribute length (bytes) before JS-to-Rust regex translation.
-const MAX_PATTERN_BYTES: usize = 2048;
-/// Maximum compiled regex size (bytes) accepted for a field `pattern`.
-const MAX_REGEX_SIZE: usize = 256 * 1024;
 
 /// Elements that show nothing.
 const UNSEEN: &[&str] = &[
@@ -670,17 +666,15 @@ impl<'a> Reader<'a> {
                         shortest: control.attr("minlength").and_then(number),
                         longest: control.attr("maxlength").and_then(number),
                         // A pattern the agent or the regex crate cannot read is left out, as the
-                        // agent leaves out one it cannot read.
+                        // agent leaves out one it cannot read. The crate's own limit on a
+                        // compiled pattern (10 MiB) is the bound: a smaller one refuses patterns
+                        // the agent reads, such as `.{1,280}`, and an answer that breaks one sent
+                        // unchecked fails the agent's whole question.
                         pattern: control
                             .attr("pattern")
-                            .filter(|pattern| !pattern.is_empty() && pattern.len() <= MAX_PATTERN_BYTES)
+                            .filter(|pattern| !pattern.is_empty())
                             .and_then(js_pattern)
-                            .and_then(|pattern| {
-                                regex::RegexBuilder::new(&format!("^(?:{pattern})$"))
-                                    .size_limit(MAX_REGEX_SIZE)
-                                    .build()
-                                    .ok()
-                            }),
+                            .and_then(|pattern| Regex::new(&format!("^(?:{pattern})$")).ok()),
                         hint: control.attr("title").map(one_line).filter(|hint| !hint.is_empty()),
                     },
                 }
@@ -1753,7 +1747,7 @@ fn omp_entity(name: &str) -> Option<char> {
 /// JavaScript's `\s` takes its own spaces, and `[\b]` is a backspace. Nothing when the agent
 /// cannot compile the pattern: it then checks no answer against it.
 fn js_pattern(pattern: &str) -> Option<String> {
-    if pattern.len() > MAX_PATTERN_BYTES || !javascript_reads(pattern) {
+    if !javascript_reads(pattern) {
         return None;
     }
     let mut written = String::with_capacity(pattern.len());
@@ -2489,22 +2483,18 @@ mod tests {
     }
 
     #[test]
-    fn oversized_or_bloated_patterns_are_safely_rejected() {
-        // `\s{5000}` expands JS_SPACES 5000x; size_limit rejects it cleanly instead of allocating megabytes.
-        let form = Form::parse(r#"<input name="x" pattern="\s{5000}">"#);
-        let Some(Field {
-            kind: Kind::Text { pattern, .. },
-            ..
-        }) = form.fields.first()
-        else {
-            panic!("expected text field");
-        };
-        assert!(pattern.is_none());
-        assert!(passes(r"\s{5000}", "not-spaces"));
-
-        // Raw patterns longer than MAX_PATTERN_BYTES are also rejected before compiling.
-        let long = "a".repeat(MAX_PATTERN_BYTES + 1);
-        assert!(js_pattern(&long).is_none());
-        assert!(passes(&long, "anything"));
+    fn patterns_that_bound_a_length_are_checked() {
+        // Each compiles to more than a quarter of a megabyte, and the agent reads all of them.
+        assert!(passes(".{1,280}", &"a".repeat(280)));
+        assert!(!passes(".{1,280}", &"a".repeat(281)));
+        assert!(passes(r"\p{L}{2,30}", "Zoë"));
+        assert!(!passes(r"\p{L}{2,30}", "Z"));
+        let long_list = format!(
+            "(?:{})",
+            (0..400).map(|n| format!("zone-{n}")).collect::<Vec<_>>().join("|")
+        );
+        assert!(long_list.len() > 2048);
+        assert!(passes(&long_list, "zone-399"));
+        assert!(!passes(&long_list, "zone-400"));
     }
 }

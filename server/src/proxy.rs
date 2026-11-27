@@ -78,6 +78,8 @@ const RETELL: Duration = Duration::from_secs(1);
 /// How many blocked attempts are kept for `exec`'s note.
 const KEPT_ATTEMPTS: usize = 1000;
 /// Per-sandbox caps on logged and folded hosts, and total cap on remembered answered IDs.
+/// Sites let through and sites blocked are each logged up to the cap: tries at made-up names
+/// must not use up the room of the sites a sandbox really reached.
 const MOST_LOGGED_PER_SANDBOX: usize = 500;
 const MOST_FOLDED_PER_SANDBOX: usize = 500;
 const MOST_ANSWERED: usize = 1000;
@@ -229,7 +231,10 @@ impl Open {
 #[derive(Default)]
 struct LoggedSandbox {
     entries: HashSet<(String, u16, bool)>,
-    overflowed: bool,
+    /// How many of `entries` were blocked (first) and let through (second), and whether the
+    /// log says that more of that kind came than it holds.
+    count: [usize; 2],
+    overflowed: [bool; 2],
 }
 
 #[derive(Default)]
@@ -628,12 +633,20 @@ impl<W: World> Filter<W> {
             Action::Retell { question, rx } => {
                 if let Some(question) = question {
                     let dir = self.place.dir.clone();
+                    let id = question.id.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         if let Err(error) = asks::post(&dir, &question) {
                             eprintln!("{error:#}");
                         }
                     })
                     .await;
+                    // Answered or withdrawn while it was written: its file went then, and the
+                    // writing put it back, a question nobody waits on any more.
+                    let ended = !lock(&self.state).open.values().any(|open| open.question.id == id);
+                    if ended {
+                        let dir = self.place.dir.clone();
+                        let _ = tokio::task::spawn_blocking(move || asks::remove(&dir, &id)).await;
+                    }
                 }
                 rx
             }
@@ -791,21 +804,23 @@ impl<W: World> Filter<W> {
     }
 
     /// Writes into the action log that `name` reached `host` on `port`, or was blocked, unless
-    /// it says so already, and within `MOST_LOGGED_PER_SANDBOX`.
+    /// it says so already, and within `MOST_LOGGED_PER_SANDBOX` of each of the two.
     async fn note(&self, name: &str, host: &str, port: u16, allowed: bool, why: Option<Why>) {
         let entry_to_log = {
             let mut state = lock(&self.state);
             let sandbox = state.logged.entry(name.to_owned()).or_default();
             let key = (host.to_owned(), port, allowed);
+            let kind = usize::from(allowed);
+            let verdict = if allowed { "allowed" } else { "blocked" };
             if sandbox.entries.contains(&key) {
                 None
-            } else if sandbox.entries.len() < MOST_LOGGED_PER_SANDBOX {
+            } else if sandbox.count[kind] < MOST_LOGGED_PER_SANDBOX {
                 sandbox.entries.insert(key);
-                let verdict = if allowed { "allowed" } else { "blocked" };
+                sandbox.count[kind] += 1;
                 Some((host.to_owned(), port, verdict, why.map(Why::word)))
-            } else if !allowed && !sandbox.overflowed {
-                sandbox.overflowed = true;
-                Some(("(overflow)".to_owned(), 0, "blocked", Some("overflow")))
+            } else if !sandbox.overflowed[kind] {
+                sandbox.overflowed[kind] = true;
+                Some(("(overflow)".to_owned(), 0, verdict, Some("overflow")))
             } else {
                 None
             }
@@ -1107,8 +1122,14 @@ async fn forward_chunked_body(stream: &mut TcpStream, upstream: &mut TcpStream, 
     }
 }
 
-/// Forwards strictly one HTTP request and its exact body to `upstream`, closes the upstream
-/// write half, and copies the single upstream HTTP response back to `stream`.
+/// Forwards strictly one HTTP request and its exact body to `upstream`, and copies the single
+/// upstream HTTP response back to `stream`. The way to the site stays open until its answer
+/// ends: many sites (those behind Cloudflare, say) answer nothing to a sender that has
+/// already hung up. `Connection: close` in the rewritten head makes the site end the answer.
+///
+/// A request for a WebSocket is the one exception to "one answer, then closed": when the site
+/// agrees (`101`), the connection is passed on both ways. It carries WebSocket frames from
+/// then on, which no site reads as a request for another of its names.
 async fn forward_http(stream: &mut TcpStream, upstream: &mut TcpStream, head: HttpHead, body_prefix: &[u8]) {
     if write_with_idle(upstream, &head.rewritten_head).await.is_err() {
         return;
@@ -1125,17 +1146,50 @@ async fn forward_http(stream: &mut TcpStream, upstream: &mut TcpStream, head: Ht
     if body_ok.is_err() {
         return;
     }
-    let _ = upstream.shutdown().await;
     let mut buf = [0u8; 16 * 1024];
-    loop {
-        match tokio::time::timeout(IDLE_TIME, upstream.read(&mut buf)).await {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => {
-                if write_with_idle(stream, &buf[..n]).await.is_err() {
-                    break;
-                }
+    if head.upgrade {
+        let mut answer = Vec::new();
+        while !answer.windows(4).any(|window| window == b"\r\n\r\n") && answer.len() < MOST_HELLO {
+            match tokio::time::timeout(IDLE_TIME, upstream.read(&mut buf)).await {
+                Ok(Ok(got)) if got > 0 => answer.extend_from_slice(&buf[..got]),
+                _ => break,
             }
-            _ => break,
+        }
+        if write_with_idle(stream, &answer).await.is_err() {
+            return;
+        }
+        if answer.starts_with(b"HTTP/1.1 101 ") {
+            if write_with_idle(upstream, body_prefix).await.is_ok() {
+                splice(stream, upstream, IDLE_TIME).await;
+            }
+            return;
+        }
+        // Any other answer is copied as that of every request, and then it is over.
+    }
+    // What the sandbox sends after its one request goes nowhere. When it stops sending or is
+    // gone, the site is told so, as the sandbox itself would have told it: a sandbox that left
+    // in the middle of an answer that never ends would else keep the connection, and its share
+    // of connections, until nothing came for `IDLE_TIME`.
+    let mut unread = [0u8; 4096];
+    let mut sending = true;
+    loop {
+        tokio::select! {
+            answered = tokio::time::timeout(IDLE_TIME, upstream.read(&mut buf)) => match answered {
+                Ok(Ok(got)) if got > 0 => {
+                    if write_with_idle(stream, &buf[..got]).await.is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            },
+            sent = stream.read(&mut unread), if sending => match sent {
+                Ok(0) => {
+                    sending = false;
+                    let _ = upstream.shutdown().await;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            },
         }
     }
     let _ = stream.shutdown().await;
@@ -1303,6 +1357,8 @@ struct HttpHead {
     rewritten_head: Vec<u8>,
     body_offset: usize,
     framing: HttpFraming,
+    /// It asks for a WebSocket: `rewritten_head` then says `Connection: Upgrade`, not `close`.
+    upgrade: bool,
 }
 
 enum HttpParsed {
@@ -1417,6 +1473,7 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
     let mut host_header: Option<&str> = None;
     let mut content_length: Option<u64> = None;
     let mut transfer_chunked = false;
+    let (mut websocket, mut asks_upgrade) = (false, false);
     let mut rewritten = Vec::with_capacity(end + 32);
     rewritten.extend_from_slice(request_line.as_bytes());
     rewritten.extend_from_slice(b"\r\n");
@@ -1450,6 +1507,12 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
                 return HttpParsed::Invalid;
             }
             transfer_chunked = true;
+        } else if name.eq_ignore_ascii_case("upgrade") {
+            websocket |= val.eq_ignore_ascii_case("websocket");
+        } else if name.eq_ignore_ascii_case("connection") {
+            asks_upgrade |= val
+                .split(',')
+                .any(|option| option.trim().eq_ignore_ascii_case("upgrade"));
         }
         if name.eq_ignore_ascii_case("connection")
             || name.eq_ignore_ascii_case("proxy-connection")
@@ -1477,19 +1540,28 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
         (None, None) => return HttpParsed::Invalid,
     };
 
-    rewritten.extend_from_slice(b"Connection: close\r\n\r\n");
     let framing = match (content_length, transfer_chunked) {
         (Some(len), false) => HttpFraming::ContentLength(len),
         (None, true) => HttpFraming::Chunked,
         (None, false) => HttpFraming::None,
         (Some(_), true) => unreachable!(),
     };
+    // Only a WebSocket, and only asked for as a browser asks: any other upgrade (HTTP/2 in
+    // clear text, say) could carry requests for other names, and stays a plain request.
+    let upgrade = websocket && asks_upgrade && matches!(framing, HttpFraming::None);
+    let connection: &[u8] = if upgrade {
+        b"Connection: Upgrade\r\n\r\n"
+    } else {
+        b"Connection: close\r\n\r\n"
+    };
+    rewritten.extend_from_slice(connection);
 
     HttpParsed::Head(HttpHead {
         host: host.to_owned(),
         rewritten_head: rewritten,
         body_offset: end + 4,
         framing,
+        upgrade,
     })
 }
 
@@ -2143,6 +2215,16 @@ fe800000000000000211223344556677 02 40 20 80     eth0
 
     /// The same, telling the desktop with `tell`.
     async fn running_telling(rules: &str, tell: fn(&Question) -> Option<Notice>) -> Running {
+        running_with(rules, tell, upstream().await).await
+    }
+
+    /// The same, with the site every name resolves to being `upstream`, which keeps what it
+    /// hears in `heard`.
+    async fn running_with(
+        rules: &str,
+        tell: fn(&Question) -> Option<Notice>,
+        (upstream, heard): (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>),
+    ) -> Running {
         let dir = folder();
         let rules_path = dir.join("rules.toml");
         std::fs::write(&rules_path, rules).unwrap();
@@ -2152,7 +2234,6 @@ fe800000000000000211223344556677 02 40 20 80     eth0
             may_answer: |_| true,
             tell,
         };
-        let (upstream, heard) = upstream().await;
         let stand_in = Arc::new(StandIn {
             upstream,
             there: Mutex::new(Some(Some("127.0.0.1".parse().unwrap()))),
@@ -2538,8 +2619,9 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         assert_eq!(sandbox.read_to_end(&mut rest).await.unwrap(), 0);
     }
 
-    /// Starts an upstream that reads until EOF (proving `upstream.shutdown()` ran) and answers `ok`.
-    async fn eof_upstream() -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
+    /// Starts an upstream that keeps all it is sent and answers `ok` to a request, as the sites
+    /// behind Cloudflare do: nothing at all to a sender that hung up before the answer.
+    async fn hangup_wary_upstream() -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
@@ -2549,61 +2631,44 @@ fe800000000000000211223344556677 02 40 20 80     eth0
                 let kept = kept.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
-                    let _ = stream.read_to_end(&mut buf).await;
+                    let mut chunk = [0u8; 1024];
+                    // The request has come whole once nothing more follows for a moment.
+                    let hung_up = loop {
+                        match tokio::time::timeout(Duration::from_millis(100), stream.read(&mut chunk)).await {
+                            Ok(Ok(0) | Err(_)) => break true,
+                            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+                            Err(_) => break false,
+                        }
+                    };
+                    if !hung_up {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                        let _ = stream.shutdown().await;
+                        let _ = stream.read_to_end(&mut buf).await;
+                    }
                     lock(&kept).push(buf);
-                    let _ = stream
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                        .await;
                 });
             }
         });
         (address, heard)
     }
 
-    async fn running_with_eof_upstream(rules: &str) -> Running {
-        let dir = folder();
-        let rules_path = dir.join("rules.toml");
-        std::fs::write(&rules_path, rules).unwrap();
-        let place = Place {
-            dir: dir.join("asks"),
-            log: dir.join("actions.jsonl"),
-            may_answer: |_| true,
-            tell: |_| None,
-        };
-        let (upstream, heard) = eof_upstream().await;
-        let stand_in = Arc::new(StandIn {
-            upstream,
-            there: Mutex::new(Some(Some("127.0.0.1".parse().unwrap()))),
-            granted: Mutex::new(Vec::new()),
-        });
-        let filter = Arc::new(Filter::new(
-            stand_in.clone(),
-            rules::Watched::at(rules_path),
-            place.clone(),
-        ));
-        let socket = filter.listen().await.unwrap();
-        let (http, tls) = (
-            TcpListener::bind("127.0.0.1:0").await.unwrap(),
-            TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        );
-        let (http_at, tls_at) = (http.local_addr().unwrap(), tls.local_addr().unwrap());
-        tokio::spawn(filter.clone().serve(http, Web::Http));
-        tokio::spawn(filter.clone().serve(tls, Web::Tls));
-        Running {
-            dir,
-            place,
-            http: http_at,
-            tls: tls_at,
-            stand_in,
-            filter,
-            heard,
-            _socket: socket,
+    /// What the upstream was sent on its `nth` connection, once that one has ended.
+    async fn heard(filter: &Running, nth: usize) -> String {
+        for _ in 0..500 {
+            let found = lock(&filter.heard).get(nth).cloned();
+            if let Some(bytes) = found {
+                return String::from_utf8(bytes).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        panic!("the upstream's connection {nth} did not end");
     }
 
     #[tokio::test]
     async fn http_enforces_one_request_per_connection_and_forwards_bodies() {
-        let filter = running_with_eof_upstream(&quick(0)).await;
+        let filter = running_with(&quick(0), |_| None, hangup_wary_upstream().await).await;
 
         // 1. Keep-alive 2nd request on same TCP connection is blocked/never reaches upstream.
         let mut stream = TcpStream::connect(filter.http).await.unwrap();
@@ -2616,7 +2681,7 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         let mut back = Vec::new();
         let _ = stream.read_to_end(&mut back).await;
         assert!(back.ends_with(b"\r\n\r\nok"), "{}", String::from_utf8_lossy(&back));
-        let first_heard = String::from_utf8(lock(&filter.heard)[0].clone()).unwrap();
+        let first_heard = heard(&filter, 0).await;
         assert_eq!(
             first_heard,
             "GET /1 HTTP/1.1\r\nHost: allowed.test\r\nConnection: close\r\n\r\n"
@@ -2627,7 +2692,7 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         let pipelined = b"GET /a HTTP/1.1\r\nHost: allowed.test\r\n\r\nGET /b HTTP/1.1\r\nHost: evil.test\r\n\r\n";
         let back = exchange(filter.http, pipelined).await;
         assert!(back.ends_with(b"\r\n\r\nok"));
-        let second_heard = String::from_utf8(lock(&filter.heard)[1].clone()).unwrap();
+        let second_heard = heard(&filter, 1).await;
         assert_eq!(
             second_heard,
             "GET /a HTTP/1.1\r\nHost: allowed.test\r\nConnection: close\r\n\r\n"
@@ -2637,7 +2702,7 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         let cl_post = b"POST /cl HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 5\r\n\r\nhelloGET /evil HTTP/1.1\r\nHost: evil.test\r\n\r\n";
         let back = exchange(filter.http, cl_post).await;
         assert!(back.ends_with(b"\r\n\r\nok"));
-        let cl_heard = String::from_utf8(lock(&filter.heard)[2].clone()).unwrap();
+        let cl_heard = heard(&filter, 2).await;
         assert_eq!(
             cl_heard,
             "POST /cl HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
@@ -2647,12 +2712,170 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         let chunked_post = b"POST /ch HTTP/1.1\r\nHost: allowed.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nworld\r\n0\r\nX-Trail: 1\r\n\r\nGET /evil HTTP/1.1\r\nHost: evil.test\r\n\r\n";
         let back = exchange(filter.http, chunked_post).await;
         assert!(back.ends_with(b"\r\n\r\nok"));
-        let ch_heard = String::from_utf8(lock(&filter.heard)[3].clone()).unwrap();
+        let ch_heard = heard(&filter, 3).await;
         assert_eq!(
             ch_heard,
             "POST /ch HTTP/1.1\r\nHost: allowed.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nworld\r\n0\r\nX-Trail: 1\r\n\r\n"
         );
 
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    /// Starts an upstream that is asked for a WebSocket. One that `agrees` answers `101` and
+    /// then sends back whatever it is sent. One that does not answers `200` and keeps the
+    /// connection, as a site does that knows no WebSockets, and keeps all it is sent after.
+    async fn websocket_upstream(agrees: bool) -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let kept = heard.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let kept = kept.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(got) if got > 0 => buf.extend_from_slice(&chunk[..got]),
+                            _ => return,
+                        }
+                    }
+                    if agrees {
+                        lock(&kept).push(buf);
+                        let agreed =
+                            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                        let _ = stream.write_all(agreed).await;
+                        let (mut from, mut to) = stream.split();
+                        let _ = tokio::io::copy(&mut from, &mut to).await;
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno")
+                            .await;
+                        let listening = async {
+                            while let Ok(got) = stream.read(&mut chunk).await {
+                                if got == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk[..got]);
+                            }
+                        };
+                        let _ = tokio::time::timeout(Duration::from_millis(300), listening).await;
+                        lock(&kept).push(buf);
+                    }
+                });
+            }
+        });
+        (address, heard)
+    }
+
+    const WEBSOCKET: &[u8] =
+        b"GET /chat HTTP/1.1\r\nHost: allowed.test\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n\r\n";
+
+    #[tokio::test]
+    async fn a_websocket_the_site_agrees_to_passes_both_ways() {
+        let filter = running_with(&quick(0), |_| None, websocket_upstream(true).await).await;
+        let mut stream = TcpStream::connect(filter.http).await.unwrap();
+        stream.write_all(WEBSOCKET).await.unwrap();
+        let mut back = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !back.windows(4).any(|window| window == b"\r\n\r\n") {
+            let got = stream.read(&mut chunk).await.unwrap();
+            assert!(got > 0, "closed after {:?}", String::from_utf8_lossy(&back));
+            back.extend_from_slice(&chunk[..got]);
+        }
+        assert!(back.starts_with(b"HTTP/1.1 101 "), "{}", String::from_utf8_lossy(&back));
+        // The site was asked as the sandbox asked, not told to close.
+        assert_eq!(
+            heard(&filter, 0).await,
+            "GET /chat HTTP/1.1\r\nHost: allowed.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        );
+        // What the sandbox sends from now on reaches the site, and the site's answer comes back.
+        for frame in [&b"first frame"[..], b"second"] {
+            stream.write_all(frame).await.unwrap();
+            let mut echo = vec![0u8; frame.len()];
+            tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echo))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(echo, frame);
+        }
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_websocket_the_site_refuses_carries_no_second_request() {
+        let filter = running_with(&quick(0), |_| None, websocket_upstream(false).await).await;
+        let mut stream = TcpStream::connect(filter.http).await.unwrap();
+        stream.write_all(WEBSOCKET).await.unwrap();
+        let mut back = vec![0u8; b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno".len()];
+        stream.read_exact(&mut back).await.unwrap();
+        assert!(back.ends_with(b"\r\n\r\nno"));
+        // The site kept the connection, and the sandbox tries another of its names on it.
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: evil.test\r\n\r\n")
+            .await
+            .unwrap();
+        let heard = heard(&filter, 0).await;
+        assert!(heard.starts_with("GET /chat HTTP/1.1\r\n"), "{heard}");
+        assert!(!heard.contains("evil.test"), "{heard}");
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_that_leaves_before_the_answer_frees_the_connection() {
+        // A site that never answers: it only notes when whoever asked is gone.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let gone = Arc::new(Mutex::new(Vec::new()));
+        let kept = gone.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let kept = kept.clone();
+                tokio::spawn(async move {
+                    let mut all = Vec::new();
+                    let _ = stream.read_to_end(&mut all).await;
+                    lock(&kept).push(all);
+                });
+            }
+        });
+        let filter = running_with(&quick(0), |_| None, (address, gone)).await;
+        let mut stream = TcpStream::connect(filter.http).await.unwrap();
+        stream.write_all(&get("allowed.test")).await.unwrap();
+        // Until the request is with the site, so that leaving is what ends it.
+        while lock(&filter.filter.state)
+            .connections
+            .get(SANDBOX)
+            .copied()
+            .unwrap_or(0)
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(stream);
+        // The site hears of it at once, not after ten minutes without a byte.
+        assert!(heard(&filter, 0).await.starts_with("GET / HTTP/1.1\r\n"));
+        for _ in 0..200 {
+            if lock(&filter.filter.state)
+                .connections
+                .get(SANDBOX)
+                .copied()
+                .unwrap_or(0)
+                == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            lock(&filter.filter.state)
+                .connections
+                .get(SANDBOX)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
         std::fs::remove_dir_all(&filter.dir).unwrap();
     }
 
@@ -2672,11 +2895,14 @@ fe800000000000000211223344556677 02 40 20 80     eth0
                 .blocked(&guest, &host, 80, Why::NotListed, i < MOST_QUESTIONS)
                 .await;
         }
+        // What the sandbox really reaches is still logged after all those tries.
+        let back = exchange(filter.http, &get("allowed.test")).await;
+        assert!(back.ends_with(b"\r\n\r\nok"), "{}", String::from_utf8_lossy(&back));
         {
             let state = lock(&filter.filter.state);
             let logged = &state.logged[SANDBOX];
-            assert_eq!(logged.entries.len(), MOST_LOGGED_PER_SANDBOX);
-            assert!(logged.overflowed);
+            assert_eq!(logged.count, [MOST_LOGGED_PER_SANDBOX, 1]);
+            assert_eq!(logged.overflowed, [true, false]);
             assert_eq!(state.folded[SANDBOX].len(), MOST_FOLDED_PER_SANDBOX);
             assert_eq!(state.attempts.len(), KEPT_ATTEMPTS);
         }
@@ -2684,10 +2910,18 @@ fe800000000000000211223344556677 02 40 20 80     eth0
             .into_iter()
             .filter(|event| event["event"] == "site")
             .collect();
-        // At most MOST_LOGGED_PER_SANDBOX normal entries + 1 overflow marker.
-        assert_eq!(site_events.len(), MOST_LOGGED_PER_SANDBOX + 1);
-        assert_eq!(site_events.last().unwrap()["host"], "(overflow)");
-        assert_eq!(site_events.last().unwrap()["why"], "overflow");
+        // The blocked tries up to the cap, one line that says more came, and the site reached.
+        assert_eq!(site_events.len(), MOST_LOGGED_PER_SANDBOX + 2);
+        let said_more = &site_events[MOST_LOGGED_PER_SANDBOX];
+        assert_eq!(
+            (&said_more["host"], &said_more["why"]),
+            (&json!("(overflow)"), &json!("overflow"))
+        );
+        let reached = site_events.last().unwrap();
+        assert_eq!(
+            (&reached["host"], &reached["verdict"]),
+            (&json!("allowed.test"), &json!("allowed"))
+        );
 
         // Also check answered bound & pruning when guest disappears.
         {
