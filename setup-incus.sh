@@ -223,16 +223,56 @@ check_names=("$host_full")
 [[ $host_short == "$host_full" ]] || check_names+=("$host_short")
 for host_label in "${check_names[@]}"; do
   [[ -n $host_label ]] || continue
-  resolved=$(incus exec smoke-sites -- getent hosts "$host_label") || {
-    echo "FAILED: smoke-sites could not resolve host name '$host_label'"
-    exit 1
-  }
-  if ! grep -q '^10\.43\.84\.1 ' <<<"$resolved" || grep -qv '^10\.43\.84\.1 ' <<<"$resolved"; then
-    echo "FAILED: smoke-sites resolved host name '$host_label' to '$resolved' instead of 10.43.84.1"
+  # Inside Debian 13, dotless hostnames either fail to resolve (NXDOMAIN on *.incus) or must
+  # resolve only to the bridge itself — never to /etc/hosts entries like 127.0.1.1.
+  if resolved=$(incus exec smoke-sites -- getent hosts "$host_label" 2>/dev/null); then
+    if [[ -n $resolved ]] && { ! grep -q '^10\.43\.84\.1 ' <<<"$resolved" || grep -qv '^10\.43\.84\.1 ' <<<"$resolved"; }; then
+      echo "FAILED: smoke-sites resolved host name '$host_label' to '$resolved' instead of 10.43.84.1"
+      exit 1
+    fi
+  fi
+  # Also query heronbr1's dnsmasq directly so dotless names from /etc/hosts are checked too.
+  if command -v dig >/dev/null 2>&1; then
+    direct=$(dig +short @10.43.84.1 "$host_label" A)
+  else
+    direct=$(python3 - "$host_label" <<'PY'
+import socket, sys
+name = sys.argv[1]
+q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+for part in name.encode("ascii").split(b"."):
+    q += bytes([len(part)]) + part
+q += b"\x00\x00\x01\x00\x01"
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(2)
+s.sendto(q, ("10.43.84.1", 53))
+r, _ = s.recvfrom(512)
+i = 12
+while i < len(r) and r[i] != 0:
+    i += 1 + r[i]
+i += 5
+ips = []
+for _ in range(int.from_bytes(r[6:8], "big")):
+    if r[i] & 0xC0 == 0xC0:
+        i += 2
+    else:
+        while i < len(r) and r[i] != 0:
+            i += 1 + r[i]
+        i += 1
+    rtype, _, _, rdlen = int.from_bytes(r[i:i+2], "big"), r[i+2:i+4], r[i+4:i+8], int.from_bytes(r[i+8:i+10], "big")
+    i += 10
+    if rtype == 1 and rdlen == 4:
+        ips.append(".".join(str(b) for b in r[i:i+4]))
+    i += rdlen
+print("\n".join(ips))
+PY
+)
+  fi
+  if [[ $direct != "10.43.84.1" ]]; then
+    echo "FAILED: heronbr1 DNS resolved '$host_label' to '${direct:-nothing}' instead of 10.43.84.1"
     exit 1
   fi
 done
-echo "DNS-HOST-OK: ${check_names[*]} -> 10.43.84.1"
+echo "DNS-HOST-OK: ${check_names[*]} does not leak /etc/hosts"
 other_resolver=$(incus network get incusbr0 ipv4.address | cut -d/ -f1)
 for way_out in 1.1.1.1/443 "$other_resolver/53"; do
   if incus exec smoke-sites -- timeout 5 bash -c "exec 3<>/dev/tcp/$way_out" 2>/dev/null; then
