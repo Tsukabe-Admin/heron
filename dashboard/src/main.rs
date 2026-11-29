@@ -4,7 +4,8 @@
 //! It works whether or not an agent or an MCP server is running. Looking changes nothing;
 //! things are done on purpose, from a thing's view: answering an agent's question, giving an
 //! agent a task (`--worker` is the program that keeps such an agent), ending a program, and
-//! having Ollama let go of a model. While the window is open it tells the desktop when an
+//! having Ollama let go of a model or load one again so that it goes onto a graphics card.
+//! While the window is open it tells the desktop when an
 //! agent starts to wait for you, and keeps the PC from sleeping while something is in use;
 //! switches at its foot turn either off.
 //!
@@ -17,6 +18,7 @@
 //! over the last minute, for the panel's longer spans, unless the window does that itself: the
 //! user timer `heron-sample.timer` runs it each minute.
 
+mod accepted;
 mod app;
 mod awake;
 mod change;
@@ -83,7 +85,7 @@ fn main() -> iced::Result {
     let mode = look::Mode::at_start();
     iced::application(
         move || {
-            let app = app::App::new(open.clone(), mode).remembering(folds::Folds::load());
+            let app = app::App::new(open.clone(), mode).remembering(folds::Folds::load(), accepted::Accepted::load());
             let mut app = app
                 .acting(switches::Switches::load())
                 .reading_history(app::Sources::of_this_pc());

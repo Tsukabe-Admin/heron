@@ -86,14 +86,15 @@ pub fn model(name: &str) -> String {
     name.strip_prefix("GeForce ").unwrap_or(name).to_owned()
 }
 
-/// What `nvidia-smi` is asked about each card: its number, its memory, how busy it is, how
-/// warm, its power and fan, why its clocks are held back, and its model. The model is last,
-/// since it is the one field that could hold a comma. Why its clocks are held back is asked by
-/// its old name, `clocks_throttle_reasons.active`: newer drivers know it as
-/// `clocks_event_reasons.active` too and give the same, but older ones refuse the whole query
-/// over a name they do not know.
-const QUERY: &str = "--query-gpu=index,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,\
-                     power.limit,fan.speed,clocks_throttle_reasons.active,name";
+/// What `nvidia-smi` is asked about each card: its number, its memory (what is in use, what it
+/// has, and what is free, which is less than the rest by what the driver keeps for itself),
+/// how busy it is, how warm, its power and fan, why its clocks are held back, and its model.
+/// The model is last, since it is the one field that could hold a comma. Why its clocks are
+/// held back is asked by its old name, `clocks_throttle_reasons.active`: newer drivers know it
+/// as `clocks_event_reasons.active` too and give the same, but older ones refuse the whole
+/// query over a name they do not know.
+const QUERY: &str = "--query-gpu=index,memory.used,memory.total,memory.free,utilization.gpu,temperature.gpu,\
+                     power.draw,power.limit,fan.speed,clocks_throttle_reasons.active,name";
 
 /// What `nvidia-smi` is asked every two seconds while the window is open: it keeps running
 /// and prints a line per card each time, which costs far less than starting it each time.
@@ -111,22 +112,25 @@ pub struct Now {
     pub index: u32,
     pub used_mib: u64,
     pub total_mib: u64,
+    pub free_mib: u64,
     pub busy_percent: u8,
     pub health: Health,
     /// As `model` says it.
     pub model: String,
 }
 
-/// One line of `QUERY`: "0, 2884, 11264, 28, 43.62, 73.14, 250.00, 52, 0x0000000000000001,
-/// NVIDIA GeForce RTX 2080 Ti". A card that cannot tell its memory or how busy it is gives no
-/// reading; one that cannot tell its warmth, power or fan ("[N/A]") gives one without them.
+/// One line of `QUERY`: "0, 2884, 11264, 7928, 28, 43.62, 73.14, 250.00, 52,
+/// 0x0000000000000001, NVIDIA GeForce RTX 2080 Ti". A card that cannot tell its memory or how
+/// busy it is gives no reading; one that cannot tell its warmth, power or fan ("[N/A]") gives
+/// one without them.
 pub fn now(line: &str) -> Option<Now> {
     // Each field in its turn: what a struct is built of is worked out in the order it is written.
-    let mut fields = line.splitn(10, ',').map(str::trim);
+    let mut fields = line.splitn(11, ',').map(str::trim);
     Some(Now {
         index: fields.next()?.parse().ok()?,
         used_mib: fields.next()?.parse().ok()?,
         total_mib: fields.next()?.parse().ok()?,
+        free_mib: fields.next()?.parse().ok()?,
         busy_percent: fields.next()?.parse::<u8>().ok()?.min(100),
         health: Health {
             celsius: reading(fields.next()?),
@@ -297,13 +301,15 @@ mod tests {
 
     #[test]
     fn a_line_of_the_running_query_is_one_card_at_one_moment() {
-        // As this PC's driver (620.70) prints it: the temperature with two decimals.
+        // As this PC's driver (620.70) prints it: the temperature with two decimals. What is
+        // free is less than what is left of the total: the driver keeps 430 MiB for itself.
         assert_eq!(
-            now("1, 876, 11264, 7, 29.97, 19.40, 150.00, 52, 0x0000000000000001, NVIDIA GeForce RTX 2080 Ti"),
+            now("1, 876, 11264, 9958, 7, 29.97, 19.40, 150.00, 52, 0x0000000000000001, NVIDIA GeForce RTX 2080 Ti"),
             Some(Now {
                 index: 1,
                 used_mib: 876,
                 total_mib: 11264,
+                free_mib: 9958,
                 busy_percent: 7,
                 health: Health {
                     celsius: Some(30),
@@ -317,22 +323,23 @@ mod tests {
         );
         // A model with a comma in it stays whole.
         assert_eq!(
-            now("0, 1, 2, 3, 40, 50, 60, 70, 0x0, Card, Rev. B").map(|card| card.model),
+            now("0, 1, 2, 1, 3, 40, 50, 60, 70, 0x0, Card, Rev. B").map(|card| card.model),
             Some("Card, Rev. B".to_owned())
         );
         // What it prints when a card cannot be asked.
         assert_eq!(
-            now("0, [N/A], 11264, [N/A], [N/A], [N/A], [N/A], [N/A], [N/A], NVIDIA GeForce RTX 2080 Ti"),
+            now("0, [N/A], 11264, [N/A], [N/A], [N/A], [N/A], [N/A], [N/A], [N/A], NVIDIA GeForce RTX 2080 Ti"),
             None
         );
         // A line cut short says nothing.
-        assert_eq!(now("0, 2884, 11264, 28, NVIDIA GeForce RTX 2080 Ti"), None);
+        assert_eq!(now("0, 2884, 11264, 7928, 28, NVIDIA GeForce RTX 2080 Ti"), None);
     }
 
     #[test]
     fn what_a_card_does_not_tell_is_left_out_and_the_rest_is_read() {
         // A card cooled by the case's fans, which cannot measure its power either.
-        let quiet = now("0, 512, 8192, 3, 41, [N/A], [Not Supported], [N/A], 0x0000000000000000, Tesla T4").unwrap();
+        let quiet =
+            now("0, 512, 8192, 7400, 3, 41, [N/A], [Not Supported], [N/A], 0x0000000000000000, Tesla T4").unwrap();
         assert_eq!(
             quiet.health,
             Health {
@@ -344,7 +351,7 @@ mod tests {
         assert_eq!(quiet.health.words(usize::MAX), "41 °C");
         assert_eq!(quiet.health.warning(usize::MAX), None);
         // Nothing told at all.
-        let blind = now("0, 512, 8192, 3, [N/A], [N/A], [N/A], [N/A], [N/A], Tesla T4").unwrap();
+        let blind = now("0, 512, 8192, 7400, 3, [N/A], [N/A], [N/A], [N/A], [N/A], Tesla T4").unwrap();
         assert_eq!(blind.health, Health::default());
         assert_eq!(blind.health.words(usize::MAX), "");
     }
@@ -353,14 +360,14 @@ mod tests {
     fn a_hot_card_or_one_that_slows_itself_down_is_warned_of_in_the_words_that_fit() {
         let at = |line: &str| now(line).unwrap().health;
         // At full work, held at its power limit (0x4): that is no reason to warn.
-        let busy = at("0, 9000, 11264, 100, 83.9, 249.6, 250.00, 78, 0x0000000000000004, NVIDIA GeForce RTX 2080 Ti");
+        let busy = at("0, 9000, 11264, 1800, 100, 83.9, 249.6, 250.00, 78, 0x0000000000000004, RTX 2080 Ti");
         assert_eq!(busy.warning(usize::MAX), None);
         assert_eq!(busy.words(usize::MAX), "84 °C, 250 of 250 W, fan at 78%");
         // Under a dial: fewer words, as many as fit.
         assert_eq!(busy.words(16), "84 °C, 250 W");
         assert_eq!(busy.words(8), "84 °C");
         // Past the temperature it is made to hold.
-        let hot = at("0, 9000, 11264, 100, 86.20, 241.08, 250.00, 100, 0x0000000000000004, NVIDIA GeForce RTX 2080 Ti");
+        let hot = at("0, 9000, 11264, 1800, 100, 86.20, 241.08, 250.00, 100, 0x0000000000000004, RTX 2080 Ti");
         assert_eq!(hot.warning(16).as_deref(), Some("86 °C, too hot"));
         assert_eq!(hot.warning(8).as_deref(), Some("86 °C"));
         assert_eq!(
@@ -369,7 +376,7 @@ mod tests {
             "the warning names the temperature"
         );
         // Slowed down by heat (0x20 and 0x40 with the power limit), and hot.
-        let braked = at("0, 9000, 11264, 100, 91, 180, 250, 100, 0x0000000000000064, NVIDIA GeForce RTX 2080 Ti");
+        let braked = at("0, 9000, 11264, 1800, 100, 91, 180, 250, 100, 0x0000000000000064, RTX 2080 Ti");
         assert!(braked.slowed);
         assert_eq!(braked.warning(16).as_deref(), Some("91 °C, too hot"));
         assert_eq!(
@@ -377,7 +384,7 @@ mod tests {
             Some("91 °C, too hot, slowed down to protect itself")
         );
         // Its hardware brakes it (0x8) while it is cool: the power supply asked it to.
-        let cool = at("1, 900, 11264, 40, 52, 90, 150, 40, 0x0000000000000008, NVIDIA GeForce RTX 2080 Ti");
+        let cool = at("1, 900, 11264, 9900, 40, 52, 90, 150, 40, 0x0000000000000008, RTX 2080 Ti");
         assert_eq!(cool.warning(16).as_deref(), Some("slowed down"));
         assert_eq!(
             cool.warning(3).as_deref(),

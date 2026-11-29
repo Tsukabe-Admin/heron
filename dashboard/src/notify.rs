@@ -16,6 +16,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use crate::{
+    accepted::{Accepted, Spill},
     form::Form,
     look,
     model::{Ask, Detail, Gauge, HOT, Item, Meter, Prompt, SourceState},
@@ -78,8 +79,16 @@ pub struct Watch {
 impl Watch {
     /// What has happened since the last look at the wall, which now holds `items` and `meters`,
     /// at `now` in seconds since 1970. The first look only learns how things are. What a source
-    /// in `sources` could not say this time (Ollama's models, the cards' programs) is not news.
-    pub fn news(&mut self, items: &[Item], meters: &[Meter], sources: &[SourceState], now: u64) -> Vec<Notice> {
+    /// in `sources` could not say this time (Ollama's models, the cards' programs) is not news,
+    /// nor is a model in the PC's memory that the user accepted there (`accepted`).
+    pub fn news(
+        &mut self,
+        items: &[Item],
+        meters: &[Meter],
+        sources: &[SourceState],
+        accepted: &Accepted,
+        now: u64,
+    ) -> Vec<Notice> {
         let first = !self.looked;
         if first {
             self.looked = true;
@@ -171,41 +180,50 @@ impl Watch {
                 .iter()
                 .any(|source| source.name == name && source.missing.is_some())
         };
-        self.watch_models(items, first, unknown("ollama"), unknown("graphics cards"), &mut news);
+        let unknown = (unknown("ollama"), unknown("graphics cards"));
+        self.watch_models(items, accepted, first, unknown, &mut news);
         self.watch_cards(meters, first, &mut news);
         news
     }
 
-    /// Model runtimes that stopped running, and models that spilled into the PC's memory. On a
-    /// look where Ollama did not say which models it holds (`models_unknown`), what spilled is
-    /// kept as it was; on one where the cards did not say which programs compute on them
-    /// (`cards_unknown`), the runtimes found only that way are, so that none is told of twice.
+    /// Model runtimes that stopped running, and models that spilled into the PC's memory, but
+    /// for those the user accepted there, until one has clearly more there than was accepted.
+    /// On a look where Ollama did not say which models it holds (`models_unknown`), what
+    /// spilled is kept as it was; on one where the cards did not say which programs compute on
+    /// them (`cards_unknown`), the runtimes found only that way are, so that none is told of
+    /// twice.
     fn watch_models(
         &mut self,
         items: &[Item],
+        accepted: &Accepted,
         first: bool,
-        models_unknown: bool,
-        cards_unknown: bool,
+        (models_unknown, cards_unknown): (bool, bool),
         news: &mut Vec<Notice>,
     ) {
         let mut running_now = HashMap::new();
         let mut spilled_now = HashSet::new();
         for item in items {
-            let Detail::Model { loaded, .. } = &item.detail else {
+            let Detail::Model { runtime, loaded, .. } = &item.detail else {
                 continue;
             };
             if item.running {
                 running_now.insert(item.id.clone(), item.name.clone());
                 for model in loaded {
-                    if let Some(warning) = model.spill_warning() {
+                    let spill = accepted.spill(runtime, model).filter(|spill| spill.warns());
+                    if let Some(spill) = spill {
                         let key = (item.id.clone(), model.name.clone());
                         spilled_now.insert(key.clone());
                         if !first && !self.spilled.contains(&key) {
                             news.push(Notice {
                                 item: item.id.clone(),
                                 slot: format!("{}:spill:{}", item.id, model.name),
-                                title: format!("{} spilled into this PC's memory", model.name),
-                                body: warning,
+                                title: match spill {
+                                    Spill::Worse { .. } => {
+                                        format!("{} has more in this PC's memory than you accepted", model.name)
+                                    }
+                                    _ => format!("{} spilled into this PC's memory", model.name),
+                                },
+                                body: spill.words(),
                             });
                         }
                     }
@@ -491,20 +509,20 @@ mod tests {
             agent("busy", true, Some(4), None),
             agent("idle", false, Some(5), None),
         ];
-        assert!(watch.news(&wall, &[], &[], 1000).is_empty());
+        assert!(watch.news(&wall, &[], &[], &Accepted::default(), 1000).is_empty());
         // The same again: still nothing.
-        assert!(watch.news(&wall, &[], &[], 1002).is_empty());
+        assert!(watch.news(&wall, &[], &[], &Accepted::default(), 1002).is_empty());
     }
 
     #[test]
     fn an_agent_that_stops_working_or_asks_is_told_of_once() {
         let mut watch = Watch::default();
         let at_work = [agent("tern", true, Some(3), None), agent("loose", true, None, None)];
-        assert!(watch.news(&at_work, &[], &[], 1000).is_empty());
+        assert!(watch.news(&at_work, &[], &[], &Accepted::default(), 1000).is_empty());
 
         // The one in a tab waits for you; the one with no tab only went quiet.
         let quiet = [agent("tern", false, Some(3), None), agent("loose", false, None, None)];
-        let news = watch.news(&quiet, &[], &[], 1002);
+        let news = watch.news(&quiet, &[], &[], &Accepted::default(), 1002);
         assert_eq!(
             news,
             [Notice {
@@ -515,7 +533,7 @@ mod tests {
             }]
         );
         assert!(
-            watch.news(&quiet, &[], &[], 1004).is_empty(),
+            watch.news(&quiet, &[], &[], &Accepted::default(), 1004).is_empty(),
             "no repeat on the next look"
         );
 
@@ -525,14 +543,14 @@ mod tests {
             1005,
             "Delete the cache?\nIt holds 2 GB.",
         )];
-        let news = watch.news(&asks, &[], &[], 1006);
+        let news = watch.news(&asks, &[], &[], &Accepted::default(), 1006);
         assert_eq!(news.len(), 1);
         assert_eq!(news[0].title, "tern agent asks you something");
         assert_eq!(news[0].body, "Delete the cache?");
-        assert!(watch.news(&asks, &[], &[], 1008).is_empty());
+        assert!(watch.news(&asks, &[], &[], &Accepted::default(), 1008).is_empty());
         // It drops off the wall for a look and comes back with the same question.
-        assert!(watch.news(&[], &[], &[], 1010).is_empty());
-        assert!(watch.news(&asks, &[], &[], 1012).is_empty());
+        assert!(watch.news(&[], &[], &[], &Accepted::default(), 1010).is_empty());
+        assert!(watch.news(&asks, &[], &[], &Accepted::default(), 1012).is_empty());
     }
 
     /// A sandbox that tries several sites between two looks makes one notice, not one a site.
@@ -577,19 +595,25 @@ mod tests {
             ending: None,
         };
         let mut watch = Watch::default();
-        assert!(watch.news(&[sandbox(Vec::new())], &[], &[], 1000).is_empty());
+        let nobody = Accepted::default();
+        assert!(watch.news(&[sandbox(Vec::new())], &[], &[], &nobody, 1000).is_empty());
         let three = sandbox(vec![ask(1001, "a.org"), ask(1002, "b.org"), ask(1003, "c.org")]);
-        let news = watch.news(std::slice::from_ref(&three), &[], &[], 1004);
+        let news = watch.news(std::slice::from_ref(&three), &[], &[], &Accepted::default(), 1004);
         assert_eq!(news.len(), 1, "{news:?}");
         assert_eq!(news[0].body, "Wants to reach a.org");
-        assert!(watch.news(&[three], &[], &[], 1006).is_empty(), "none again");
+        assert!(watch.news(&[three], &[], &[], &nobody, 1006).is_empty(), "none again");
     }
 
     #[test]
     fn an_agent_heron_started_says_it_has_finished_or_ended_by_itself() {
         let mut watch = Watch::default();
         let started = agent("worker:ab12", true, None, Some(worker(None, None)));
-        assert!(watch.news(std::slice::from_ref(&started), &[], &[], 1000).is_empty());
+        let nobody = Accepted::default();
+        assert!(
+            watch
+                .news(std::slice::from_ref(&started), &[], &[], &nobody, 1000)
+                .is_empty()
+        );
 
         let finished = agent(
             "worker:ab12",
@@ -597,13 +621,17 @@ mod tests {
             None,
             Some(worker(Some("\n**Done:** the notes are tidy.\nTwo were merged."), None)),
         );
-        let news = watch.news(&[finished], &[], &[], 1002);
+        let news = watch.news(&[finished], &[], &[], &Accepted::default(), 1002);
         assert_eq!(news.len(), 1);
         assert_eq!(news[0].title, "worker:ab12 agent has finished");
         assert_eq!(news[0].body, "Done: the notes are tidy.");
 
         // Told to go on; then OMP fails.
-        assert!(watch.news(std::slice::from_ref(&started), &[], &[], 1004).is_empty());
+        assert!(
+            watch
+                .news(std::slice::from_ref(&started), &[], &[], &nobody, 1004)
+                .is_empty()
+        );
         let mut failed = agent(
             "worker:ab12",
             false,
@@ -611,7 +639,7 @@ mod tests {
             Some(worker(None, Some("OMP ended by itself (exit status: 1)"))),
         );
         failed.running = false;
-        let news = watch.news(&[failed], &[], &[], 1006);
+        let news = watch.news(&[failed], &[], &[], &Accepted::default(), 1006);
         assert_eq!(news.len(), 1);
         assert_eq!(news[0].title, "worker:ab12 agent ended by itself");
         assert_eq!(news[0].body, "OMP ended by itself (exit status: 1)");
@@ -655,9 +683,20 @@ mod tests {
         let runtime = |spilled| named("model:ollama", "Ollama", spilled);
         let mut watch = Watch::default();
         // First look: healthy baseline.
-        assert!(watch.news(&[runtime(None)], &[card(4000, 60)], &[], 1000).is_empty());
+        let nobody = Accepted::default();
+        assert!(
+            watch
+                .news(&[runtime(None)], &[card(4000, 60)], &[], &nobody, 1000)
+                .is_empty()
+        );
         // Card fills up to 96%, heats to 87 °C, and a model spills: three warnings once.
-        let news = watch.news(&[runtime(Some(40))], &[card(10_850, 87)], &[], 1002);
+        let news = watch.news(
+            &[runtime(Some(40))],
+            &[card(10_850, 87)],
+            &[],
+            &Accepted::default(),
+            1002,
+        );
         assert_eq!(news.len(), 3, "{news:?}");
         assert!(
             news.iter()
@@ -676,22 +715,104 @@ mod tests {
         // Next look at the same values (and dipping slightly within hysteresis): no repeats.
         assert!(
             watch
-                .news(&[runtime(Some(40))], &[card(10_500, 84)], &[], 1004)
+                .news(&[runtime(Some(40))], &[card(10_500, 84)], &[], &nobody, 1004)
                 .is_empty()
         );
         // Drops past hysteresis, then returns: warns again. And Ollama stops running.
-        assert!(watch.news(&[runtime(None)], &[card(8000, 70)], &[], 1006).is_empty());
-        let news = watch.news(&[], &[card(10_850, 88)], &[], 1008);
+        assert!(
+            watch
+                .news(&[runtime(None)], &[card(8000, 70)], &[], &nobody, 1006)
+                .is_empty()
+        );
+        let news = watch.news(&[], &[card(10_850, 88)], &[], &Accepted::default(), 1008);
         assert_eq!(news.len(), 3, "{news:?}");
         assert!(news.iter().any(|n| n.title == "Ollama stopped running"));
 
         // Two runtimes that leave the wall each keep a notification of their own.
         let two = [named("process:7", "vLLM", None), named("process:8", "llama.cpp", None)];
         let mut watch = Watch::default();
-        assert!(watch.news(&two, &[], &[], 1000).is_empty());
-        let news = watch.news(&[], &[], &[], 1002);
+        assert!(watch.news(&two, &[], &[], &nobody, 1000).is_empty());
+        let news = watch.news(&[], &[], &[], &Accepted::default(), 1002);
         assert_eq!(news.len(), 2, "{news:?}");
         assert_ne!(news[0].slot, news[1].slot);
+    }
+
+    /// Two models spill at once. The one accepted in the PC's memory is no news, now or after
+    /// Ollama starts again as another process; the other is. Far more of it there than was
+    /// accepted is news once, and so is taking the acceptance back.
+    #[test]
+    fn a_model_accepted_in_the_pcs_memory_is_no_news_until_it_gets_worse() {
+        use crate::model::Loaded;
+        let ollama = |pid: u32, bge: u32, phi4: Option<u32>| Item {
+            id: format!("process:{pid}"),
+            source: Source::Process,
+            kind: Kind::Model,
+            isolation: Isolation::Process,
+            name: "Ollama".to_owned(),
+            running: true,
+            started_by: "systemd".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: "running".to_owned(),
+            active: false,
+            since: None,
+            detail: Detail::Model {
+                runtime: "ollama".to_owned(),
+                pid,
+                loaded: [("bge-m3", Some(bge)), ("phi4:14b", phi4)]
+                    .into_iter()
+                    .map(|(name, in_ram_percent)| Loaded {
+                        name: name.to_owned(),
+                        in_ram_percent,
+                        ..Loaded::default()
+                    })
+                    .collect(),
+            },
+            ending: None,
+        };
+        let mut accepted = Accepted::default();
+        accepted.accept("ollama", "bge-m3", 20).unwrap();
+        let mut watch = Watch::default();
+        assert!(
+            watch
+                .news(&[ollama(99, 0, Some(0))], &[], &[], &accepted, 1000)
+                .is_empty()
+        );
+        let news = watch.news(&[ollama(99, 20, Some(48))], &[], &[], &accepted, 1002);
+        let titles: Vec<&str> = news.iter().map(|notice| notice.title.as_str()).collect();
+        assert_eq!(titles, ["phi4:14b spilled into this PC's memory"]);
+        // Ollama starts again and loads both as before: a new process, so the other model is
+        // told of anew, and the accepted one still is not.
+        let news = watch.news(&[ollama(100, 25, Some(48))], &[], &[], &accepted, 1004);
+        let about: Vec<&str> = news.iter().map(|notice| notice.title.as_str()).collect();
+        assert_eq!(
+            about,
+            ["phi4:14b spilled into this PC's memory", "Ollama stopped running"]
+        );
+        // Loaded again with nearly all of it in the PC's memory: more than was accepted.
+        let news = watch.news(&[ollama(100, 93, Some(48))], &[], &[], &accepted, 1006);
+        assert_eq!(news.len(), 1, "{news:?}");
+        assert_eq!(news[0].title, "bge-m3 has more in this PC's memory than you accepted");
+        assert_eq!(
+            news[0].body,
+            "93% of it is in the PC's memory, more than the 20% you accepted: it runs slower"
+        );
+        assert!(
+            watch
+                .news(&[ollama(100, 93, Some(48))], &[], &[], &accepted, 1008)
+                .is_empty()
+        );
+        // Accepted as it is now: quiet. Taken back: it warns like any other.
+        accepted.accept("ollama", "bge-m3", 93).unwrap();
+        assert!(
+            watch
+                .news(&[ollama(100, 93, Some(48))], &[], &[], &accepted, 1010)
+                .is_empty()
+        );
+        accepted.warn_again("ollama", "bge-m3").unwrap();
+        let news = watch.news(&[ollama(100, 93, Some(48))], &[], &[], &accepted, 1012);
+        let titles: Vec<&str> = news.iter().map(|notice| notice.title.as_str()).collect();
+        assert_eq!(titles, ["bge-m3 spilled into this PC's memory"]);
     }
 
     /// A look where Ollama or the cards did not answer says nothing of what they would have
@@ -737,20 +858,44 @@ mod tests {
         let mut watch = Watch::default();
         assert!(
             watch
-                .news(&[ollama(None), computing.clone()], &[], &[], 1000)
+                .news(&[ollama(None), computing.clone()], &[], &[], &Accepted::default(), 1000)
                 .is_empty()
         );
-        let news = watch.news(&[ollama(Some(40)), computing.clone()], &[], &[], 1002);
+        let news = watch.news(
+            &[ollama(Some(40)), computing.clone()],
+            &[],
+            &[],
+            &Accepted::default(),
+            1002,
+        );
         assert_eq!(news.len(), 1, "{news:?}");
         // Ollama does not answer: it shows no models. Then it answers with the same spill.
-        let news = watch.news(&[ollama(None), computing.clone()], &[], &[silent("ollama")], 1004);
+        let news = watch.news(
+            &[ollama(None), computing.clone()],
+            &[],
+            &[silent("ollama")],
+            &Accepted::default(),
+            1004,
+        );
         assert!(news.is_empty(), "{news:?}");
-        let news = watch.news(&[ollama(Some(40)), computing.clone()], &[], &[], 1006);
+        let news = watch.news(
+            &[ollama(Some(40)), computing.clone()],
+            &[],
+            &[],
+            &Accepted::default(),
+            1006,
+        );
         assert!(news.is_empty(), "the same spill was told of again: {news:?}");
         // The cards do not answer: what computes only on them drops off the wall for a look.
-        let news = watch.news(&[ollama(Some(40))], &[], &[silent("graphics cards")], 1008);
+        let news = watch.news(
+            &[ollama(Some(40))],
+            &[],
+            &[silent("graphics cards")],
+            &Accepted::default(),
+            1008,
+        );
         assert!(news.is_empty(), "{news:?}");
-        let news = watch.news(&[ollama(Some(40)), computing], &[], &[], 1010);
+        let news = watch.news(&[ollama(Some(40)), computing], &[], &[], &Accepted::default(), 1010);
         assert!(news.is_empty(), "{news:?}");
     }
 

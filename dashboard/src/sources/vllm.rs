@@ -33,7 +33,7 @@ pub fn report(address: SocketAddr, family: &[u32], held: &[gpu::Held]) -> Result
     }
     Ok(Report {
         loaded,
-        installed: Vec::new(),
+        ..Report::default()
     })
 }
 

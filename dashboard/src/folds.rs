@@ -1,7 +1,10 @@
 //! Which cards are folded, so that only their dash and name show. Remembered between starts in
 //! `~/.config/heron/folded`, one key a line, like the mode in `~/.config/heron/look`.
 
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     look,
@@ -62,18 +65,21 @@ impl Folds {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        if let Some(folder) = file.parent() {
-            fs::create_dir_all(folder)?;
-        }
-        // Written whole beside it, then put in its place: the file is never half written. Each
-        // window writes its own, so two never write into one.
-        let fresh = file.with_extension(format!("{}.new", std::process::id()));
-        fs::write(
-            &fresh,
-            self.keys.iter().map(|key| format!("{key}\n")).collect::<String>(),
-        )?;
-        fs::rename(&fresh, file)
+        let keys = self.keys.iter().map(|key| format!("{key}\n"));
+        write_whole(file, &keys.collect::<String>())
     }
+}
+
+/// Puts `text` in `file`, making its folder first. Written whole beside it, then put in its
+/// place: the file is never half written. Each window writes its own, so two never write into
+/// one.
+pub fn write_whole(file: &Path, text: &str) -> io::Result<()> {
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let fresh = file.with_extension(format!("{}.new", std::process::id()));
+    fs::write(&fresh, text)?;
+    fs::rename(&fresh, file)
 }
 
 fn keys_in(text: &str) -> Vec<String> {

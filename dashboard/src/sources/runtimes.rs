@@ -6,7 +6,8 @@
 //! is open. Where it listens is read from how it was started (`--port 8080`), else from the
 //! sockets its processes listen on (only the user's own processes tell), else its own default.
 //! Nothing here loads or unloads a model, and LM Studio is only asked while its server already
-//! runs: its `lms` command would start LM Studio.
+//! runs: its `lms` command would start LM Studio. While a runtime's view is open, what other
+//! programs hold on the graphics cards is read too: it says why a model would not fit there.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -15,7 +16,7 @@ use serde::Serialize;
 
 use crate::{
     model::{Loaded, OnCard},
-    sources::{gpu, llama_server, llama_swap, lm_studio, ollama, procs, vllm},
+    sources::{gpu, holders, llama_server, llama_swap, lm_studio, ollama, procs, vllm},
 };
 
 /// A program the window knows how to ask about its models.
@@ -68,6 +69,18 @@ pub struct Report {
     pub loaded: Vec<Loaded>,
     /// The models it has and does not hold, in its own order.
     pub installed: Vec<Installed>,
+    /// What programs other than the runtime hold on the graphics cards: the first card first,
+    /// the most on it first.
+    pub others: Vec<Other>,
+}
+
+/// What a program other than the runtime holds on one graphics card.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct Other {
+    pub card: u32,
+    /// The program's name, as the card that opens from a dial names it.
+    pub name: String,
+    pub mib: u64,
 }
 
 /// A model a runtime has and does not hold in memory.
@@ -84,7 +97,7 @@ pub fn look(runtime: Runtime, pid: u32) -> Result<Report> {
     let command = procs::command(pid);
     // Without the card tool the models are still listed; only where each sits is not known.
     let held = gpu::held_on_every_card().unwrap_or_default();
-    match runtime {
+    let mut report = match runtime {
         Runtime::Ollama => {
             let address = procs::listening(&[pid])
                 .into_iter()
@@ -97,7 +110,7 @@ pub fn look(runtime: Runtime, pid: u32) -> Result<Report> {
             model.cards = cards_of(&family, &held);
             Ok(Report {
                 loaded: vec![model],
-                installed: Vec::new(),
+                ..Report::default()
             })
         }
         Runtime::LlamaSwap => {
@@ -109,7 +122,27 @@ pub fn look(runtime: Runtime, pid: u32) -> Result<Report> {
         }
         Runtime::LmStudio => lm_studio::report(&procs::listening(&family), &family, &held),
         Runtime::Vllm => vllm::report(address(&command, pid, vllm::PORT), &family, &held),
-    }
+    }?;
+    report.others = others(&family, &held, holders::name_of);
+    Ok(report)
+}
+
+/// What the processes outside `family` hold on each graphics card, each called what `name`
+/// says: the first card first, the most on it first.
+fn others(family: &[u32], held: &[gpu::Held], name: impl Fn(u32) -> String) -> Vec<Other> {
+    let mut others: Vec<Other> = held
+        .iter()
+        .filter(|held| !family.contains(&held.pid))
+        .map(|held| Other {
+            card: held.card,
+            name: name(held.pid),
+            mib: held.mib,
+        })
+        .collect();
+    others.sort_by(|one, other| {
+        (one.card, std::cmp::Reverse(one.mib), &one.name).cmp(&(other.card, std::cmp::Reverse(other.mib), &other.name))
+    });
+    others
 }
 
 /// What the processes `pids` hold on each graphics card, the first card first.

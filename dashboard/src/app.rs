@@ -44,6 +44,7 @@ use iced::{
 use serde_json::{Map, Value, json};
 
 use crate::{
+    accepted::{Accepted, Spill},
     awake::Awake,
     change::{self, DockerChange, Edit},
     changes, copy, end,
@@ -55,12 +56,15 @@ use crate::{
     holding,
     look::{self, FIELD_PAD, Mode, ON_VIEW, ON_VIEW_SOFT, Press, Square, Tone, cut, fact, name, title, typed},
     lookout::{self, Update},
-    model::{Ask, Detail, Ending, Gauge, Health, Isolation, Item, Kind, Meter, NetworkUse, Prompt, Sight, Trace},
+    model::{
+        self, Ask, Detail, Ending, Gauge, Health, Isolation, Item, Kind, Loaded, Meter, NetworkUse, Prompt, Sight,
+        Trace,
+    },
     notify::{self, Notice, Watch},
     past, prose,
     samples::{self, Series, Span, Spread},
     sight,
-    sources::{ollama, omp, tern, workers},
+    sources::{ollama, omp, runtimes::Other, tern, workers},
     status,
     switches::{Switch, Switches},
     view::{self, Seen, Want},
@@ -116,6 +120,14 @@ const HISTORY: &str = "History";
 const AWAKE: &str = "Keeping the PC awake";
 /// The button that has Ollama let go of a model.
 const UNLOAD: &str = "Unload";
+/// The button that has Ollama load a model again, where it would then go onto a graphics card;
+/// the one that accepts a model in the PC's memory as it is; and the one that takes that back.
+const RELOAD: &str = "Load it again";
+const ACCEPT: &str = "Accept it";
+const WARN_AGAIN: &str = "Warn again";
+/// Why loading a model of llama.cpp's again would not move it onto the card.
+const STARTED_SO: &str = "It was started with this much of it kept off the card (-ngl on its command line): loading \
+                          it again would change nothing.";
 /// How far what is in use shows at each step of its blink: down to a fifth and back up in
 /// 1.6 seconds (the user picked this slow fade over on and off). A step every 200 ms is five
 /// redraws a second, well under the three flashes a second a blink must stay below.
@@ -280,6 +292,25 @@ pub enum Message {
         item: String,
         model: String,
     },
+    /// Has Ollama let go of a model and load it again as it was, reading `context` tokens at
+    /// once and kept until `unloads_at`: with room on a graphics card now, it goes there.
+    Reload {
+        item: String,
+        model: String,
+        context: u64,
+        unloads_at: Option<u64>,
+    },
+    /// Accepts `percent` of a model in the PC's memory: the window warns of it no longer.
+    Accept {
+        runtime: String,
+        model: String,
+        percent: u32,
+    },
+    /// Takes that back: the window warns of the model again.
+    WarnAgain {
+        runtime: String,
+        model: String,
+    },
     /// The next step of the blink of what is in use.
     Blink,
     /// Folds a card away to its dash and name, or opens it again, by the card's fold key.
@@ -415,9 +446,11 @@ pub struct App {
     mode: Mode,
     /// The switches at the foot of the wall beside the mode's.
     switches: Switches,
-    /// How Ollama is told to let go of a model: `ollama::unload`. Tests put their own here, so
-    /// that the real Ollama keeps its models.
+    /// How Ollama is told to let go of a model, and to load one again: `ollama::unload` and
+    /// `ollama::load`, once the window acts for real. Tests put their own here, so that the
+    /// real Ollama keeps its models.
     unloader: fn(&str) -> anyhow::Result<()>,
+    loader: fn(&str, u64, Option<u64>) -> anyhow::Result<u32>,
     /// Whether the window is in front of you: notifications wait while it is.
     focused: bool,
     /// What the agents were doing at the last look, which tells what is news.
@@ -438,6 +471,8 @@ pub struct App {
     blink: u32,
     /// Which cards are folded.
     folds: Folds,
+    /// Which models the user accepted in the PC's memory.
+    accepted: Accepted,
     /// What is typed into the limits of the open view, by limit. A limit not typed into shows
     /// what it is now and is not changed.
     typed_limits: HashMap<Limit, String>,
@@ -614,7 +649,8 @@ impl App {
             shell_opener: change::open_shell,
             mode,
             switches: Switches::default(),
-            unloader: ollama::unload,
+            unloader: |_| Ok(()),
+            loader: |_, _, _| Ok(0),
             focused: false,
             watch: Watch::default(),
             notifier: |_| Ok(false),
@@ -624,6 +660,7 @@ impl App {
             awake: Awake::default(),
             blink: 0,
             folds: Folds::default(),
+            accepted: Accepted::default(),
             typed_limits: HashMap::new(),
             changing: None,
             inspecting: None,
@@ -658,23 +695,27 @@ impl App {
         }
     }
 
-    /// The same window, folding the cards `folds` says and remembering what is folded next
-    /// where `folds` keeps it. Without this, folds are kept only while the window is open:
-    /// tests use that, so they never write the user's settings.
-    pub fn remembering(mut self, folds: Folds) -> Self {
+    /// The same window, folding the cards `folds` says and warning of no model `accepted` says
+    /// the user accepted in the PC's memory, and remembering what is folded or accepted next
+    /// where they keep it. Without this, both are kept only while the window is open: tests
+    /// use that, so they never write the user's settings.
+    pub fn remembering(mut self, folds: Folds, accepted: Accepted) -> Self {
         self.folds = folds;
+        self.accepted = accepted;
         self
     }
 
     /// The same window, telling the desktop when an agent starts to wait for you and keeping the
     /// PC awake while something is in use, as far as `switches` let it, and remembering the
-    /// switches where `switches` keeps them; and reading the records of agents' copies. Without
-    /// this it does none of it for real, and keeps its switches only while it is open: tests use
-    /// that, so that they never show a notification, hold a lock, write the user's settings or
-    /// read the user's copies.
+    /// switches where `switches` keeps them; reading the records of agents' copies; and having
+    /// Ollama unload and load models. Without this it does none of it for real, and keeps its
+    /// switches only while it is open: tests use that, so that they never show a notification,
+    /// hold a lock, write the user's settings, read the user's copies or touch the user's Ollama.
     pub fn acting(mut self, switches: Switches) -> Self {
         self.switches = switches;
         self.notifier = notify::show;
+        self.unloader = ollama::unload;
+        self.loader = ollama::load;
         self.awake = Awake::real();
         self.status_file = status::path();
         self.sweeper = copy::sweep;
@@ -758,6 +799,41 @@ impl App {
                     }),
                     move |result| Message::Done(item, result),
                 )
+            }
+            // No question either: the model is the same after it, only where it lies is not.
+            Message::Reload {
+                item,
+                model,
+                context,
+                unloads_at,
+            } => {
+                self.outcome = Some((item.clone(), format!("Loading {model} again…")));
+                let (unloader, loader) = (self.unloader, self.loader);
+                // Kept as long as it had left, and a minute at the least.
+                let keep = unloads_at.map(|at| at.saturating_sub(self.now_secs()).max(60));
+                Task::perform(
+                    background(move || reload(unloader, loader, &model, context, keep)),
+                    move |result| Message::Done(item, result),
+                )
+            }
+            Message::Accept {
+                runtime,
+                model,
+                percent,
+            } => {
+                // It is accepted either way; only the next start would not know.
+                if let Err(error) = self.accepted.accept(&runtime, &model, percent) {
+                    eprintln!("heron: could not remember that {model} is accepted: {error}");
+                }
+                self.publish_status();
+                Task::none()
+            }
+            Message::WarnAgain { runtime, model } => {
+                if let Err(error) = self.accepted.warn_again(&runtime, &model) {
+                    eprintln!("heron: could not remember to warn of {model} again: {error}");
+                }
+                self.publish_status();
+                Task::none()
             }
             Message::Watch(Update::Sight(sight)) => {
                 let first = self.sight.is_none();
@@ -1766,7 +1842,9 @@ impl App {
         let (items, meters, sources) = self.sight.as_ref().map_or((&[][..], &[][..], &[][..]), |sight| {
             (&sight.items[..], &sight.meters[..], &sight.sources[..])
         });
-        let news = self.watch.news(items, meters, sources, heron_core::incus::now());
+        let news = self
+            .watch
+            .news(items, meters, sources, &self.accepted, heron_core::incus::now());
         let open_id = match &self.open {
             Some(Open::Thing(id)) => Some(id.as_str()),
             _ => None,
@@ -1832,7 +1910,7 @@ impl App {
             return;
         };
         let at = heron_core::incus::now();
-        let now = status::Now::from_sight(sight, self.blinking(), at);
+        let now = status::Now::from_sight(sight, &self.accepted, self.blinking(), at);
         let unchanged = self
             .last_status
             .as_ref()
@@ -2376,14 +2454,25 @@ impl App {
             if !uses.is_empty() {
                 facts = facts.push(plates(uses, square));
             }
-            if let Detail::Model { loaded, .. } = &item.detail
-                && let Some(percent) = loaded.iter().filter_map(|model| model.spilled()).max()
-            {
-                let words = match percent {
-                    100.. => "all in RAM: slower".to_owned(),
-                    percent => format!("{percent}% in RAM: slower"),
-                };
-                facts = facts.push(warned(words));
+            // A model in the PC's memory: the most of one that warns on a yellow plate, and the
+            // most of one accepted there on a plate like those of what the runtime uses. Each
+            // has a line of its own: beside the numbers there is no room left on a card.
+            let spills: Vec<Spill> = match &item.detail {
+                Detail::Model { runtime, loaded, .. } => loaded
+                    .iter()
+                    .filter_map(|model| self.accepted.spill(runtime, model))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let most = |warns: bool| {
+                let of_a_kind = spills.iter().filter(|spill| spill.warns() == warns);
+                of_a_kind.max_by_key(|spill| spill.percent())
+            };
+            if let Some(spill) = most(true) {
+                facts = facts.push(warned(spill.brief()));
+            }
+            if let Some(spill) = most(false) {
+                facts = facts.push(plates(vec![spill.brief()], square));
             }
         } else if unseen {
             facts = facts.push(plates(vec!["new".to_owned()], square));
@@ -2753,24 +2842,24 @@ impl App {
         self.seen.get(&Want::Runtime { runtime, pid })
     }
 
-    /// The models a model runtime holds in memory, each in a hollow: its name, where it sits, a
-    /// yellow plate when part of it spilled into the PC's memory, how much it reads at once and
-    /// how long it is kept, how busy and how fast the runtime is with it. What the runtime said
-    /// to its view is fresher and says more than what the wall has, `loaded`; until it has
-    /// answered, the wall's stands.
+    /// The models a model runtime holds in memory, each in a hollow: its name, where it sits,
+    /// what is to be said and done when part of it spilled into the PC's memory (`spill_lines`),
+    /// how much it reads at once and how long it is kept, how busy and how fast the runtime is
+    /// with it. What the runtime said to its view is fresher and says more than what the wall
+    /// has, `loaded`; until it has answered, the wall's stands.
     fn runtime_models<'a>(
         &'a self,
         mut page: Column<'a, Message>,
         item: &'a Item,
         runtime: &'a str,
         pid: u32,
-        loaded: &'a [crate::model::Loaded],
+        loaded: &'a [Loaded],
         inside: f32,
     ) -> Column<'a, Message> {
-        let (loaded, why) = match self.runtime_said(runtime, pid) {
-            Some(Seen::Runtime(report)) => (report.loaded.as_slice(), None),
-            Some(Seen::Nothing(why)) => (loaded, Some(why.as_str())),
-            _ => (loaded, None),
+        let (loaded, others, why) = match self.runtime_said(runtime, pid) {
+            Some(Seen::Runtime(report)) => (report.loaded.as_slice(), report.others.as_slice(), None),
+            Some(Seen::Nothing(why)) => (loaded, &[][..], Some(why.as_str())),
+            _ => (loaded, &[][..], None),
         };
         page = page.push(heading("Models in memory"));
         if loaded.is_empty() {
@@ -2807,8 +2896,8 @@ impl App {
             if let Some(place) = model.place() {
                 lines = lines.push(fact(place, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
             }
-            if let Some(warning) = model.spill_warning() {
-                lines = lines.push(warned(warning));
+            if let Some(spill) = self.accepted.spill(runtime, model) {
+                lines = self.spill_lines(lines, item, runtime, model, spill, others);
             }
             let reads = (model.context > 0).then(|| format!("reads {} tokens at once", model.context));
             let kept = model
@@ -2826,6 +2915,62 @@ impl App {
         page.push(models)
     }
 
+    /// Under a model part of which lies in the PC's memory. First that, on a yellow plate, or
+    /// as a plain fact once the user accepted it. Then what would move it onto a graphics card,
+    /// only where that would work: Ollama loads it again when it would fit there now; when it
+    /// would not, the view says what holds each card, and for llama.cpp that it was started so.
+    /// Then its buttons: "Load it again" where that helps, and "Accept it" or "Warn again".
+    fn spill_lines<'a>(
+        &self,
+        mut lines: Column<'a, Message>,
+        item: &Item,
+        runtime: &str,
+        model: &Loaded,
+        spill: Spill,
+        others: &[Other],
+    ) -> Column<'a, Message> {
+        let soft = |words: String| fact(words, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph);
+        lines = lines.push(match spill.warns() {
+            true => warned(spill.words()),
+            false => soft(spill.words()).into(),
+        });
+        let meters = self.sight.as_ref().map_or(&[][..], |sight| sight.meters.as_slice());
+        let mut deeds = Row::new().spacing(BETWEEN);
+        match cure(runtime, model, meters, others) {
+            Cure::Reload(cards) => {
+                lines = lines.push(soft(format!("It would fit on {cards} now.")));
+                deeds = deeds.push(press(
+                    RELOAD,
+                    Press::Plain,
+                    Message::Reload {
+                        item: item.id.clone(),
+                        model: model.name.clone(),
+                        context: model.context,
+                        unloads_at: model.unloads_at,
+                    },
+                ));
+            }
+            // What is accepted is left in peace: why it stays there is said while it warns.
+            Cure::Full(why) if spill.warns() => lines = lines.extend(why.into_iter().map(|words| soft(words).into())),
+            Cure::Started if spill.warns() => lines = lines.push(soft(STARTED_SO.to_owned())),
+            Cure::Full(_) | Cure::Started | Cure::Unknown => {}
+        }
+        let (runtime, model) = (runtime.to_owned(), model.name.clone());
+        deeds = deeds.push(match spill {
+            Spill::Accepted { .. } => press(WARN_AGAIN, Press::Plain, Message::WarnAgain { runtime, model }),
+            Spill::Warns { percent } | Spill::Worse { percent, .. } => press(
+                ACCEPT,
+                Press::Plain,
+                Message::Accept {
+                    runtime,
+                    model,
+                    percent,
+                },
+            ),
+        });
+        lines.push(container(deeds).padding(Padding::ZERO.top(look::S8).bottom(look::S4)))
+    }
+
     /// The models a runtime has and does not hold, under a note that what each needs is an
     /// estimate: each with the size of its file and whether it would fit on the graphics cards,
     /// or in the PC's memory, as they are free now. Nothing while the runtime has told of none.
@@ -2837,17 +2982,22 @@ impl App {
             return page;
         }
         let meters = self.sight.as_ref().map_or(&[][..], |sight| sight.meters.as_slice());
-        let free = |meter: &Meter| meter.total_mib.saturating_sub(meter.used_mib);
         let cards: Vec<(u32, u64)> = meters
             .iter()
             .filter_map(|meter| match meter.gauge {
-                Gauge::Card(index) => Some((index, free(meter))),
+                Gauge::Card(index) => Some((index, meter.free_mib)),
                 Gauge::Ram => None,
             })
             .collect();
-        let ram = meters.iter().find(|meter| meter.gauge == Gauge::Ram).map(free);
-        let why = "What each needs is an estimate: its file and a fifth more, for what it keeps of what it \
-                   reads (its KV cache) and room to work.";
+        let ram = meters
+            .iter()
+            .find(|meter| meter.gauge == Gauge::Ram)
+            .map(|meter| meter.free_mib);
+        let why = format!(
+            "What each needs is an estimate: its file and a fifth more, for what it keeps of what it reads (its KV \
+             cache) and room to work. A card has room for it only beside the {} llama.cpp leaves free.",
+            look::memory(model::CARD_MARGIN)
+        );
         let size_room = look::takes("99.9 GB".len(), look::SMALL) + BETWEEN;
         let mut list = column![fact(why, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph)].spacing(look::S8);
         for model in &report.installed {
@@ -2859,7 +3009,7 @@ impl App {
             .clip(true);
             let size = fact(model.mib.map(look::memory).unwrap_or_default(), ON_VIEW_SOFT);
             let verdict = match model.mib {
-                Some(mib) => crate::model::fit(mib, &cards, ram),
+                Some(mib) => model::fit(mib, &cards, ram),
                 None => "its size is not told, so whether it fits is not known".to_owned(),
             };
             list = list.push(column![
@@ -4916,6 +5066,96 @@ fn background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> i
     }
 }
 
+/// Has Ollama let go of `model` and load it again as it was, and says how that went: where
+/// the model lies after it is what Ollama says, not what was hoped for.
+fn reload(
+    unloader: fn(&str) -> anyhow::Result<()>,
+    loader: fn(&str, u64, Option<u64>) -> anyhow::Result<u32>,
+    model: &str,
+    context: u64,
+    keep_secs: Option<u64>,
+) -> Result<String, String> {
+    unloader(model).map_err(|error| format!("{model} could not be unloaded: {error:#}"))?;
+    match loader(model, context, keep_secs) {
+        Ok(0) => Ok(format!("{model} is loaded again, all of it on a graphics card.")),
+        Ok(percent) => Err(format!(
+            "{model} is loaded again, but {percent}% of it is in the PC's memory still: the cards filled up meanwhile."
+        )),
+        Err(error) => Err(format!(
+            "{model} is unloaded, but could not be loaded again: {error:#}. The next request to it loads it."
+        )),
+    }
+}
+
+/// What would move a model that spilled into the PC's memory onto a graphics card.
+enum Cure {
+    /// Loading it again: it would fit on these now, "card 1" or "cards 0 and 1 together".
+    Reload(String),
+    /// Nothing right now: the cards are too full. Why, a line each.
+    Full(Vec<String>),
+    /// Nothing from here: it was started with part of it kept off the card.
+    Started,
+    /// Not known: no card tells its memory, or the runtime not how much the model takes.
+    Unknown,
+}
+
+/// What would move `model`, which `runtime` holds, onto a graphics card, as the cards in
+/// `meters` are free now. What the model takes in all, as its runtime counts it, must fit
+/// beside what llama.cpp leaves free on each card (`model::room`). `others`: what other
+/// programs hold on the cards.
+fn cure(runtime: &str, model: &Loaded, meters: &[Meter], others: &[Other]) -> Cure {
+    // Ollama puts as much of a model on the cards as fits there when it loads it. llama.cpp
+    // and llama-swap are told how much on their command line, and do the same every time.
+    if runtime != "ollama" {
+        return Cure::Started;
+    }
+    let cards: Vec<(u32, u64)> = meters
+        .iter()
+        .filter_map(|meter| match meter.gauge {
+            Gauge::Card(index) => Some((index, meter.free_mib)),
+            Gauge::Ram => None,
+        })
+        .collect();
+    if cards.is_empty() || model.memory_mib == 0 {
+        return Cure::Unknown;
+    }
+    // What the model itself holds on a card comes free as it is unloaded.
+    let own = |card: u32| -> u64 {
+        let on_it = model.cards.iter().filter(|on| on.card == card);
+        on_it.map(|on| on.mib).sum()
+    };
+    let freed: Vec<(u32, u64)> = cards.iter().map(|&(card, free)| (card, free + own(card))).collect();
+    if let Some(room) = model::room(model.memory_mib, &freed) {
+        let mut on: Vec<u32> = room.into_iter().map(|(card, _)| card).collect();
+        on.sort_unstable();
+        let on: Vec<String> = on.iter().map(u32::to_string).collect();
+        return match on.split_last() {
+            Some((last, [])) => Cure::Reload(format!("card {last}")),
+            Some((last, first)) => Cure::Reload(format!("cards {} and {last} together", first.join(", "))),
+            None => Cure::Unknown,
+        };
+    }
+    let mut why = vec![format!(
+        "It would not fit on a graphics card now: it needs about {}, beside the {} llama.cpp leaves free on each.",
+        look::memory(model.memory_mib),
+        look::memory(model::CARD_MARGIN)
+    )];
+    for (card, free) in cards {
+        // The two that hold the most of it say enough.
+        let held: Vec<String> = others
+            .iter()
+            .filter(|other| other.card == card)
+            .take(2)
+            .map(|other| format!("{} holds {}", other.name, look::memory(other.mib)))
+            .collect();
+        why.push(match held.is_empty() {
+            true => format!("Card {card} has {} free.", look::memory(free)),
+            false => format!("Card {card} has {} free: {}.", look::memory(free), held.join(" and ")),
+        });
+    }
+    Cure::Full(why)
+}
+
 /// A whole number of 1 or more, typed into the limit called `what`.
 fn whole(text: &str, what: &str) -> Result<u32, String> {
     match text.parse() {
@@ -6722,6 +6962,7 @@ mod tests {
                     mib: None,
                 },
             ],
+            ..Report::default()
         };
         let asked = Want::Runtime {
             runtime: Runtime::LlamaSwap,
@@ -6738,13 +6979,20 @@ mod tests {
             "Could be loaded",
             "phi4-14b",
             "8.4 GB",
-            "needs about 10.1 GB: fits on card 1, 10.2 GB free",
+            "needs about 10.1 GB: needs both cards, 18.2 GB free on them",
             "its size is not told, so whether it fits is not known",
             "What each needs is an estimate: its file and a fifth more, for what it keeps of what it reads (its KV \
-             cache) and room to work.",
+             cache) and room to work. A card has room for it only beside the 1.0 GB llama.cpp leaves free.",
+            // llama-swap's models lie where its command line puts them: accepting is all there is.
+            STARTED_SO,
+            ACCEPT,
         ] {
             assert!(shows(&app, words), "the view does not show {words:?}");
         }
+        assert!(
+            !shows(&app, RELOAD),
+            "loading again is offered where it changes nothing"
+        );
         // What the runtime said replaces what the wall knew.
         assert!(!shows(&app, "bge-m3-vault"));
 
@@ -6765,6 +7013,203 @@ mod tests {
         };
         let _ = app.update(Message::View((asked, Seen::Nothing(why.to_owned()))));
         assert!(shows(&app, why));
+    }
+
+    /// A model Ollama holds with `percent` of it in the PC's memory, kept for 44 more minutes.
+    fn spilled(name: &str, memory_mib: u64, percent: u32) -> Loaded {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        Loaded {
+            name: name.to_owned(),
+            memory_mib,
+            gpu_mib: memory_mib * u64::from(100 - percent) / 100,
+            context: 8192,
+            unloads_at: Some(now + 2640),
+            in_ram_percent: Some(percent),
+            ..Loaded::default()
+        }
+    }
+
+    /// Ollama holding `loaded`.
+    fn ollama_holding(loaded: Vec<Loaded>) -> Item {
+        Item {
+            detail: Detail::Model {
+                runtime: "ollama".to_owned(),
+                pid: 1611,
+                loaded,
+            },
+            ..ollama("ollama")
+        }
+    }
+
+    #[test]
+    fn a_runtimes_card_warns_of_a_spilled_model_until_it_is_accepted() {
+        let mut app = App::new(None, Mode::LightGrey);
+        let both = vec![spilled("bge-m3", 1234, 93), spilled("phi4:14b", 9357, 48)];
+        let _ = app.update(sight_of(vec![ollama_holding(both)]));
+        // The one with the most of it there.
+        assert!(shows(&app, "93% in RAM: slower"));
+        let accept = |model: &str, percent| Message::Accept {
+            runtime: "ollama".to_owned(),
+            model: model.to_owned(),
+            percent,
+        };
+        let _ = app.update(accept("bge-m3", 93));
+        // Still said, as a fact among what Ollama uses; and the other model still warns.
+        assert!(shows(&app, "93% in RAM"));
+        assert!(!shows(&app, "93% in RAM: slower"));
+        assert!(shows(&app, "48% in RAM: slower"));
+        let _ = app.update(accept("phi4:14b", 48));
+        assert!(shows(&app, "93% in RAM"));
+        assert!(!shows(&app, "48% in RAM: slower"));
+        // Taken back, it warns as before.
+        let _ = app.update(Message::WarnAgain {
+            runtime: "ollama".to_owned(),
+            model: "bge-m3".to_owned(),
+        });
+        assert!(shows(&app, "93% in RAM: slower"));
+    }
+
+    #[test]
+    fn a_spilled_model_is_loaded_again_where_it_would_fit_or_accepted_from_its_view() {
+        use crate::{
+            model::OnCard,
+            sources::runtimes::{Report, Runtime},
+        };
+        // The real Ollama keeps its models: what would be asked of it is only kept here.
+        static ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn kept(words: String) {
+            ASKED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(words);
+        }
+        fn unloaded(model: &str) -> anyhow::Result<()> {
+            kept(format!("unload {model}"));
+            Ok(())
+        }
+        fn loaded(model: &str, context: u64, keep_secs: Option<u64>) -> anyhow::Result<u32> {
+            let as_before = keep_secs.is_some_and(|secs| (2600..=2640).contains(&secs));
+            kept(format!("load {model}, reading {context}, kept as before: {as_before}"));
+            Ok(0)
+        }
+        // The wall with the cards this free, as they say themselves.
+        let seen = |loaded: Vec<Loaded>, free: [u64; 2]| {
+            let card = |index: u32, free: u64| Meter {
+                free_mib: free,
+                ..Meter::new(Gauge::Card(index), "RTX 2080 Ti", 10_813 - free, 11_264)
+            };
+            Message::Watch(Update::Sight(Sight {
+                items: vec![ollama_holding(loaded)],
+                meters: vec![
+                    Meter::new(Gauge::Ram, "RAM", 11_878, 30_983),
+                    card(0, free[0]),
+                    card(1, free[1]),
+                ],
+                ..Sight::default()
+            }))
+        };
+        let bge = || spilled("bge-m3", 1234, 93);
+        let warning = "93% of it is in the PC's memory: it runs slower";
+        let accepted = "93% of it is in the PC's memory, which you accepted";
+
+        let mut app = viewing(ollama_holding(vec![bge()]));
+        app.unloader = unloaded;
+        app.loader = loaded;
+        // Before the cards have told how free they are, loading again is not offered.
+        assert!(shows(&app, warning) && !shows(&app, RELOAD));
+        let _ = app.update(seen(vec![bge()], [8477, 9235]));
+        assert!(shows(&app, "It would fit on card 1 now."));
+        let reload = clicks(&app, RELOAD);
+        assert!(matches!(
+            &reload[..],
+            [Message::Reload { item, model, context: 8192, unloads_at: Some(_) }]
+                if item == "process:1611" && model == "bge-m3"
+        ));
+        let work = app.update(reload.into_iter().next().unwrap());
+        assert!(shows(&app, "Loading bge-m3 again…"));
+        feed(&mut app, outputs(work));
+        let asked = ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        assert_eq!(
+            asked,
+            ["unload bge-m3", "load bge-m3, reading 8192, kept as before: true"]
+        );
+        assert!(shows(&app, "bge-m3 is loaded again, all of it on a graphics card."));
+
+        // Accepted: said as a plain fact, with the way back, and loading again still offered.
+        let accept = clicks(&app, ACCEPT);
+        assert!(matches!(
+            &accept[..],
+            [Message::Accept { runtime, model, percent: 93 }] if runtime == "ollama" && model == "bge-m3"
+        ));
+        feed(&mut app, accept);
+        assert!(shows(&app, accepted) && !shows(&app, warning) && !shows(&app, ACCEPT));
+        assert!(shows(&app, RELOAD));
+        // Another model that spills meanwhile warns, and so does this one once it has clearly
+        // more in the PC's memory than was accepted.
+        let _ = app.update(seen(vec![bge(), spilled("phi4:14b", 9357, 48)], [8477, 9235]));
+        assert!(shows(&app, accepted));
+        assert!(shows(&app, "48% of it is in the PC's memory: it runs slower"));
+        assert!(shows(&app, "It would fit on cards 0 and 1 together now."));
+        let _ = app.update(Message::Accept {
+            runtime: "ollama".to_owned(),
+            model: "bge-m3".to_owned(),
+            percent: 20,
+        });
+        let _ = app.update(seen(vec![bge()], [8477, 9235]));
+        assert!(shows(
+            &app,
+            "93% of it is in the PC's memory, more than the 20% you accepted: it runs slower"
+        ));
+        let accept = clicks(&app, ACCEPT);
+        feed(&mut app, accept);
+        assert!(shows(&app, accepted));
+        let again = clicks(&app, WARN_AGAIN);
+        assert!(matches!(
+            &again[..],
+            [Message::WarnAgain { runtime, model }] if runtime == "ollama" && model == "bge-m3"
+        ));
+        feed(&mut app, again);
+        assert!(shows(&app, warning) && shows(&app, ACCEPT));
+
+        // The cards as full as on 2026-11-28, when it spilled: no button that does nothing, but
+        // what holds each card. What the model itself holds there would come free, and is not
+        // enough.
+        let _ = app.update(seen(vec![bge()], [1299, 1298]));
+        let other = |card, name: &str, mib| Other {
+            card,
+            name: name.to_owned(),
+            mib,
+        };
+        let report = Report {
+            loaded: vec![Loaded {
+                cards: vec![OnCard { card: 0, mib: 324 }, OnCard { card: 1, mib: 306 }],
+                ..bge()
+            }],
+            others: vec![
+                other(0, "python", 7490),
+                other(0, "tern", 428),
+                other(0, "coolercontrol", 178),
+                other(1, "python", 8242),
+                other(1, "python", 1284),
+            ],
+            ..Report::default()
+        };
+        let asked = Want::Runtime {
+            runtime: Runtime::Ollama,
+            pid: 1611,
+        };
+        let _ = app.update(Message::View((asked, Seen::Runtime(report))));
+        for words in [
+            warning,
+            "It would not fit on a graphics card now: it needs about 1.2 GB, beside the 1.0 GB llama.cpp leaves \
+             free on each.",
+            "Card 0 has 1.3 GB free: python holds 7.3 GB and tern holds 428 MB.",
+            "Card 1 has 1.3 GB free: python holds 8.0 GB and python holds 1.3 GB.",
+            ACCEPT,
+        ] {
+            assert!(shows(&app, words), "the view does not show {words:?}");
+        }
+        assert!(!shows(&app, RELOAD), "loading again is offered where it would not help");
     }
 
     #[test]

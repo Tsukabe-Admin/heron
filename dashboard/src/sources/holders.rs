@@ -130,6 +130,14 @@ pub fn card(index: u32) -> Result<Vec<Holder>> {
     Ok(holders)
 }
 
+/// What a process is called, here and in the rest of the window: the kernel's short name for
+/// it, whole (the card names processes by their file).
+pub fn name_of(pid: u32) -> String {
+    let command = procs::command_line(pid).unwrap_or_default();
+    let name = procs::read(pid).map_or_else(|| format!("process {pid}"), |proc| proc.name);
+    whole_name(&name, &command)
+}
+
 /// The kernel keeps 15 letters of a program's name: "xdg-desktop-por". When the file the
 /// program was started from begins with them, its whole name is that file's.
 fn whole_name(short: &str, command: &str) -> String {

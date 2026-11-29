@@ -1,6 +1,6 @@
 //! Ollama: which language models it holds in memory right now, on which graphics card and
 //! whether part of one spilled into the PC's memory, which models it has that it could load,
-//! and letting go of one.
+//! letting go of one, and loading one again.
 //!
 //! Asked over its own local web address. `ollama ps` shows the same but only as a table.
 //! Ollama does not tell how fast it answers until it has answered, so the window says nothing
@@ -27,6 +27,8 @@ pub const PORT: u16 = 11434;
 const WHO: &str = "Ollama";
 /// How long Ollama may take to let go of a model: it first finishes what it is answering with it.
 const UNLOAD_PATIENCE: Duration = Duration::from_secs(30);
+/// How long Ollama may take to load a model: a big one read from a cold disk takes minutes.
+const LOAD_PATIENCE: Duration = Duration::from_secs(300);
 
 /// The models the Ollama at its usual address holds, for the wall.
 pub fn loaded() -> Result<Vec<Loaded>> {
@@ -37,6 +39,31 @@ pub fn loaded() -> Result<Vec<Loaded>> {
 /// too. Nothing is lost: the next request for it loads it again.
 pub fn unload(model: &str) -> Result<()> {
     http::ask(WHO, usual(), &unloading(model), UNLOAD_PATIENCE).map(drop)
+}
+
+/// Has Ollama load `model`, reading `context` tokens at once (0: as many as it chooses) and
+/// kept for `keep_secs` (`None`: as long as it chooses), and says how much of it, in percent,
+/// then lies in the PC's memory rather than on a graphics card. Asked for the same context as
+/// before, the model's own users find it as they left it: Ollama loads a model anew for a
+/// request that asks for another.
+pub fn load(model: &str, context: u64, keep_secs: Option<u64>) -> Result<u32> {
+    let address = usual();
+    let ask = |path| http::ask(WHO, address, &loading(path, model, context, keep_secs), LOAD_PATIENCE);
+    // A model that writes is loaded by a generation with nothing to say. One that only embeds
+    // refuses that ("400 … does not support generate"), and is loaded by embedding nothing.
+    if let Err(refused) = ask("/api/generate") {
+        if !format!("{refused:#}").contains(" 400 ") {
+            return Err(refused);
+        }
+        ask("/api/embed")?;
+    }
+    let held = loaded()?;
+    let name = short(model);
+    let now = held
+        .iter()
+        .find(|held| held.name == name)
+        .with_context(|| format!("Ollama loaded {model} and let go of it again"))?;
+    Ok(now.spilled().unwrap_or(0))
 }
 
 /// The models the Ollama at its usual address has that can call tools, which an agent needs:
@@ -109,6 +136,20 @@ fn unloading(model: &str) -> String {
     http::post("/api/generate", &serde_json::json!({ "model": model, "keep_alive": 0 }))
 }
 
+/// The request to `path` that loads `model` and asks for nothing else: `/api/generate` with no
+/// prompt, or `/api/embed` with nothing to embed.
+fn loading(path: &str, model: &str, context: u64, keep_secs: Option<u64>) -> String {
+    let mut body = serde_json::json!({ "model": model });
+    if context > 0 {
+        body["options"] = serde_json::json!({ "num_ctx": context });
+    }
+    // Kept for no time at all would unload it again.
+    if let Some(secs) = keep_secs {
+        body["keep_alive"] = secs.max(1).into();
+    }
+    http::post(path, &body)
+}
+
 /// What the Ollama at `address`, whose processes are `family` (itself first), holds and has.
 /// Each model it holds runs in a process of its own, a runner started with the model's file:
 /// what that runner holds on each card is where the model sits.
@@ -142,7 +183,11 @@ pub fn report(address: SocketAddr, family: &[u32], held: &[gpu::Held]) -> Result
         .into_iter()
         .filter(|model| !loaded.iter().any(|held| held.name == model.name))
         .collect();
-    Ok(Report { loaded, installed })
+    Ok(Report {
+        loaded,
+        installed,
+        ..Report::default()
+    })
 }
 
 /// The file Ollama loads `model` from, as `/api/show` names it in the model's Modelfile. Asking
@@ -301,13 +346,34 @@ mod tests {
             "context_length":4096,"expires_at":"2026-11-21T03:17:48Z"}]}"#;
         let phi4 = &parse(body).unwrap()[0];
         assert_eq!(phi4.spilled(), Some(48));
-        assert_eq!(
-            phi4.spill_warning().as_deref(),
-            Some("48% of it is in the PC's memory: it runs slower")
-        );
         // On a PC without a card it runs on the processor alone.
         let none = r#"{"models":[{"name":"qwen3:8b","size":5000000000,"size_vram":0}]}"#;
         assert_eq!(parse(none).unwrap()[0].spilled(), Some(100));
+    }
+
+    /// As this PC's Ollama (0.40.12) took them on 2026-11-28: bge-m3 came back with 8,192
+    /// tokens and the time it had left, and vault-brain's next request did not load it anew.
+    #[test]
+    fn a_model_is_loaded_as_it_was_and_asked_for_nothing_else() {
+        let body = |request: String| -> serde_json::Value {
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            serde_json::from_str(body).unwrap()
+        };
+        let asked = loading("/api/embed", "bge-m3", 8192, Some(2640));
+        assert!(asked.starts_with("POST /api/embed "));
+        assert_eq!(
+            body(asked),
+            serde_json::json!({ "model": "bge-m3", "options": { "num_ctx": 8192 }, "keep_alive": 2640 })
+        );
+        // What Ollama did not tell is left to it; and a model is never loaded only to be dropped.
+        assert_eq!(
+            body(loading("/api/generate", "qwen3:8b", 0, None)),
+            serde_json::json!({ "model": "qwen3:8b" })
+        );
+        assert_eq!(
+            body(loading("/api/generate", "qwen3:8b", 0, Some(0))),
+            serde_json::json!({ "model": "qwen3:8b", "keep_alive": 1 })
+        );
     }
 
     #[test]

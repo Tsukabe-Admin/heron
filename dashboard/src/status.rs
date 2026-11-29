@@ -22,6 +22,7 @@ use heron_core::asks::{Kind as AskKind, Question};
 use serde::Serialize;
 
 use crate::{
+    accepted::Accepted,
     model::{Detail, Gauge, Meter, Sight},
     sight,
     sources::{
@@ -53,7 +54,8 @@ pub struct Now {
     pub asks: usize,
     /// Agents waiting for what you tell them next (not at work, no open question).
     pub waiting: usize,
-    /// Active hardware or model warnings (card too hot, card memory >= 95%, model spilled).
+    /// Active hardware or model warnings (card too hot, card memory >= 95%, model spilled and
+    /// not accepted there).
     pub warnings: usize,
     /// Each graphics card's memory and warmth.
     pub cards: Vec<CardStatus>,
@@ -71,8 +73,9 @@ pub struct CardStatus {
 }
 
 impl Now {
-    /// What the window sees right now.
-    pub fn from_sight(sight: &Sight, in_use: bool, at: u64) -> Self {
+    /// What the window sees right now. A model the user accepted in the PC's memory is no
+    /// warning: `accepted` says which.
+    pub fn from_sight(sight: &Sight, accepted: &Accepted, in_use: bool, at: u64) -> Self {
         let mut agents = 0;
         let mut asks = 0;
         let mut waiting = 0;
@@ -95,8 +98,12 @@ impl Now {
                 Detail::Incus { asks: open_asks, .. } if !open_asks.is_empty() => {
                     asks += 1;
                 }
-                Detail::Model { loaded, .. } if item.running => {
-                    spilled_warnings += loaded.iter().filter(|model| model.spilled().is_some()).count();
+                Detail::Model { runtime, loaded, .. } if item.running => {
+                    spilled_warnings += loaded
+                        .iter()
+                        .filter_map(|model| accepted.spill(runtime, model))
+                        .filter(|spill| spill.warns())
+                        .count();
                 }
                 _ => {}
             }
@@ -432,11 +439,18 @@ mod tests {
             detail: Detail::Model {
                 runtime: "ollama".to_owned(),
                 pid: 10,
-                loaded: vec![Loaded {
-                    name: "qwen".to_owned(),
-                    in_ram_percent: Some(40),
-                    ..Loaded::default()
-                }],
+                loaded: vec![
+                    Loaded {
+                        name: "qwen".to_owned(),
+                        in_ram_percent: Some(40),
+                        ..Loaded::default()
+                    },
+                    Loaded {
+                        name: "bge-m3".to_owned(),
+                        in_ram_percent: Some(93),
+                        ..Loaded::default()
+                    },
+                ],
             },
             ending: None,
         };
@@ -445,8 +459,24 @@ mod tests {
             meters: vec![Meter::new(Gauge::Ram, "RAM", 8000, 32000), card0],
             ..Sight::default()
         };
-        let now = Now::from_sight(&sight, false, 1234);
+        // A hot and full card, and two spilled models.
+        let mut accepted = Accepted::default();
+        let now = Now::from_sight(&sight, &accepted, false, 1234);
+        assert_eq!((now.agents, now.asks, now.waiting, now.warnings), (2, 1, 1, 3));
+        // One of them accepted: it is still in the PC's memory, and counts no longer. The
+        // other still does.
+        accepted.accept("ollama", "bge-m3", 93).unwrap();
+        let now = Now::from_sight(&sight, &accepted, false, 1234);
         assert_eq!((now.agents, now.asks, now.waiting, now.warnings), (2, 1, 1, 2));
+        // Accepted when far less of it was there: it counts again.
+        accepted.accept("ollama", "bge-m3", 20).unwrap();
+        assert_eq!(Now::from_sight(&sight, &accepted, false, 1234).warnings, 3);
+        accepted.accept("ollama", "bge-m3", 93).unwrap();
+        accepted.accept("ollama", "qwen", 40).unwrap();
+        assert_eq!(Now::from_sight(&sight, &accepted, false, 1234).warnings, 1);
+        accepted.warn_again("ollama", "qwen").unwrap();
+        let now = Now::from_sight(&sight, &accepted, false, 1234);
+        assert_eq!(now.warnings, 2);
         assert_eq!(now.cards.len(), 1);
         assert!(now.cards[0].hot && now.cards[0].full);
 
@@ -575,6 +605,7 @@ mod tests {
                 items: vec![sandbox],
                 ..Sight::default()
             },
+            &Accepted::default(),
             false,
             10,
         );

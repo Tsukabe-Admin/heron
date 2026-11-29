@@ -629,6 +629,7 @@ impl Lookout {
                 .cloned()
                 .chain(self.cards.values().map(|(card, _)| Meter {
                     health: Some(card.health),
+                    free_mib: card.free_mib,
                     ..Meter::new(Gauge::Card(card.index), &card.model, card.used_mib, card.total_mib)
                 }))
                 .collect(),
@@ -777,6 +778,7 @@ mod tests {
             index: 0,
             used_mib: 3080,
             total_mib: 11264,
+            free_mib: 7734,
             busy_percent: 97,
             health: Default::default(),
             model: "RTX 2080 Ti".to_owned(),
@@ -808,6 +810,7 @@ mod tests {
             index: 0,
             used_mib: 3080,
             total_mib: 11264,
+            free_mib: 7734,
             busy_percent: 97,
             health: Default::default(),
             model: "RTX 2080 Ti".to_owned(),

@@ -304,14 +304,6 @@ impl Loaded {
         self.in_ram_percent.filter(|percent| *percent > 0)
     }
 
-    /// The warning about a model that spilled: "48% of it is in the PC's memory: it runs slower".
-    pub fn spill_warning(&self) -> Option<String> {
-        self.spilled().map(|percent| match percent {
-            100.. => "All of it is in the PC's memory: it runs slower".to_owned(),
-            percent => format!("{percent}% of it is in the PC's memory: it runs slower"),
-        })
-    }
-
     /// Where it sits, in words: "9.1 GB in memory, 4.7 GB of it on card 1", "657 MB in memory,
     /// all of it on card 1", or where the runtime does not say how much it takes in all, what
     /// its process holds: "860 MB on card 1", "4.1 GB on card 0 and 3.2 GB on card 1". `None`
@@ -396,42 +388,60 @@ pub fn rate(per_second: f64) -> Option<u32> {
 /// context needs more.
 pub const ROOM_TO_WORK: u64 = 5;
 
-/// Whether a model whose file is `file_mib` would fit, and where, in words: "needs about 10.1
-/// GB: fits on card 1, 10.2 GB free". What it needs is an estimate (`ROOM_TO_WORK`), which the
-/// view says once above all of them. `free`: each graphics card's index and the memory free on
-/// it; `ram_free`: what the PC's own memory has free.
-pub fn fit(file_mib: u64, free: &[(u32, u64)], ram_free: Option<u64>) -> String {
-    let need = file_mib + file_mib / ROOM_TO_WORK;
+/// What llama.cpp leaves free on every graphics card it puts a model on, in MiB: its "free
+/// memory target", 1024 unless it is started with another. Ollama runs models with llama.cpp
+/// and keeps that. Seen here on 2026-11-27: bge-m3 needed 657 MiB of a card that had 1,080
+/// free, and "cannot meet free memory target of 1024 MiB" kept every layer of it in the PC's
+/// memory.
+pub const CARD_MARGIN: u64 = 1024;
+
+/// The fewest graphics cards that would hold `need_mib` together with `CARD_MARGIN` left free
+/// on each, the roomiest first, each with what it has free now; `None` when all of them
+/// together would not. `free`: each card's index and the memory free on it.
+pub fn room(need_mib: u64, free: &[(u32, u64)]) -> Option<Vec<(u32, u64)>> {
     let mut cards = free.to_vec();
     cards.sort_by_key(|&(index, mib)| (std::cmp::Reverse(mib), index));
-    let on_cards: u64 = cards.iter().map(|(_, mib)| mib).sum();
-    // The fewest cards that hold it together, the roomiest first.
-    let mut together = 0;
+    let mut holds = 0;
     let mut taken = 0;
     for (_, mib) in &cards {
-        if together >= need {
+        if holds >= need_mib {
             break;
         }
-        together += mib;
+        holds += mib.saturating_sub(CARD_MARGIN);
         taken += 1;
     }
-    let verdict = match cards.first() {
-        Some(&(index, mib)) if mib >= need => format!("fits on card {index}, {} free", look::memory(mib)),
-        _ if together >= need && taken == 2 && cards.len() == 2 => {
-            format!("needs both cards, {} free on them", look::memory(together))
-        }
-        _ if together >= need && taken > 1 => {
-            format!("needs {taken} cards together, {} free on them", look::memory(together))
-        }
-        _ => match ram_free {
-            Some(ram) if cards.is_empty() && ram >= need => {
-                "no graphics card is seen, so it would run in the PC's memory, slowly".to_owned()
+    cards.truncate(taken);
+    (taken > 0 && holds >= need_mib).then_some(cards)
+}
+
+/// Whether a model whose file is `file_mib` would fit, and where, in words: "needs about 1.3
+/// GB: fits on card 1, 10.2 GB free". What it needs is an estimate (`ROOM_TO_WORK`), and a card
+/// has room for it only beside what llama.cpp leaves free (`CARD_MARGIN`); the view says both
+/// once above all of them. `free`: each graphics card's index and the memory free on it;
+/// `ram_free`: what the PC's own memory has free.
+pub fn fit(file_mib: u64, free: &[(u32, u64)], ram_free: Option<u64>) -> String {
+    let need = file_mib + file_mib / ROOM_TO_WORK;
+    let verdict = match room(need, free).as_deref() {
+        Some([(index, mib)]) => format!("fits on card {index}, {} free", look::memory(*mib)),
+        Some(cards) => {
+            let together = look::memory(cards.iter().map(|(_, mib)| mib).sum());
+            match (cards.len(), free.len()) {
+                (2, 2) => format!("needs both cards, {together} free on them"),
+                (taken, _) => format!("needs {taken} cards together, {together} free on them"),
             }
-            Some(ram) if on_cards + ram >= need => {
-                "too big for the cards, so part of it would be in the PC's memory and run slower".to_owned()
+        }
+        None => {
+            let on_cards: u64 = free.iter().map(|(_, mib)| mib.saturating_sub(CARD_MARGIN)).sum();
+            match ram_free {
+                Some(ram) if free.is_empty() && ram >= need => {
+                    "no graphics card is seen, so it would run in the PC's memory, slowly".to_owned()
+                }
+                Some(ram) if on_cards + ram >= need => {
+                    "too big for the cards, so part of it would be in the PC's memory and run slower".to_owned()
+                }
+                _ => "too big for the memory free now".to_owned(),
             }
-            _ => "too big for the memory free now".to_owned(),
-        },
+        }
     };
     format!("needs about {}: {verdict}", look::memory(need))
 }
@@ -460,6 +470,9 @@ pub struct Meter {
     pub name: String,
     pub used_mib: u64,
     pub total_mib: u64,
+    /// How much of it is free. A graphics card says so itself: less than what is left of its
+    /// total, by what its driver keeps for itself (about 450 MB of an RTX 2080 Ti).
+    pub free_mib: u64,
     /// How a graphics card fares; `None` for the PC's memory.
     pub health: Option<Health>,
 }
@@ -475,6 +488,7 @@ impl Meter {
             name: name.into(),
             used_mib: shown(used_mib),
             total_mib,
+            free_mib: total_mib.saturating_sub(used_mib),
             health: None,
         }
     }
@@ -780,19 +794,24 @@ mod tests {
         // This PC: card 0 with 8.1 GB free, card 1 with 10.2 GB, 19 GB of RAM free.
         let cards = [(0, 8251), (1, 10396)];
         let ram = Some(19_456);
-        // phi4 14B, an 8.4 GB file: a fifth more is 10.1 GB, which only card 1 has.
+        // phi4 14B, an 8.4 GB file: a fifth more is 10.1 GB. Card 1 has that free, but not
+        // beside the 1 GB llama.cpp leaves free on it.
         assert_eq!(
             fit(8633, &cards, ram),
-            "needs about 10.1 GB: fits on card 1, 10.2 GB free"
+            "needs about 10.1 GB: needs both cards, 18.2 GB free on them"
         );
         assert_eq!(
             fit(1104, &cards, ram),
             "needs about 1.3 GB: fits on card 1, 10.2 GB free"
         );
-        // A 13.7 GB file needs both cards.
+        // An 11.7 GB file needs both cards; a 13.7 GB one is too big for what they may hold.
+        assert_eq!(
+            fit(12_000, &cards, ram),
+            "needs about 14.1 GB: needs both cards, 18.2 GB free on them"
+        );
         assert_eq!(
             fit(14_000, &cards, ram),
-            "needs about 16.4 GB: needs both cards, 18.2 GB free on them"
+            "needs about 16.4 GB: too big for the cards, so part of it would be in the PC's memory and run slower"
         );
         // qwen3.8 27B, a 16.5 GB file, does not fit on both.
         assert_eq!(
@@ -809,8 +828,27 @@ mod tests {
         );
         // Three cards: the two roomiest hold it.
         assert_eq!(
-            fit(14_000, &[(0, 6000), (1, 9000), (2, 9000)], None),
-            "needs about 16.4 GB: needs 2 cards together, 17.6 GB free on them"
+            fit(12_000, &[(0, 6000), (1, 9000), (2, 9000)], None),
+            "needs about 14.1 GB: needs 2 cards together, 17.6 GB free on them"
         );
+        assert_eq!(
+            fit(14_000, &[(0, 6000), (1, 9000), (2, 9000)], None),
+            "needs about 16.4 GB: needs 3 cards together, 23.4 GB free on them"
+        );
+    }
+
+    /// The night of 2026-11-27 and the hand test of the 28th, in llama.cpp's own numbers.
+    #[test]
+    fn a_card_has_room_only_beside_what_llama_cpp_leaves_free() {
+        // bge-m3 needs 657 MiB of a card: 1,080 free was not enough, 1,681 is the least that is.
+        assert_eq!(room(657, &[(1, 1080)]), None);
+        assert_eq!(room(657, &[(1, 1680)]), None);
+        assert_eq!(room(657, &[(1, 1681)]), Some(vec![(1, 1681)]));
+        // With 1.3 GB free on each card it went to both, most of it into the PC's memory.
+        assert_eq!(room(657, &[(0, 1299), (1, 1298)]), None);
+        // The roomiest card alone, where one is enough; the fewest together, where not.
+        assert_eq!(room(657, &[(0, 8477), (1, 9235)]), Some(vec![(1, 9235)]));
+        assert_eq!(room(9000, &[(0, 8477), (1, 9235)]), Some(vec![(1, 9235), (0, 8477)]));
+        assert_eq!(room(657, &[]), None);
     }
 }

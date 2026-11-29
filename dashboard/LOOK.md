@@ -75,7 +75,8 @@ in both.
     what it may use, asks first, in words that say what is lost and what follows, and waits for
     "Yes, end it", "Yes, stop it", "Yes, delete it", "Yes, restore it" or "Yes, change it"; "No"
     leaves everything as it was. What loses nothing (pause, resume, start, take a snapshot, copy
-    a file out) is done at once. An agent's request to do something (run a command, change
+    a file out, unload a model or load it again, accept a warning) is done at once. An agent's
+    request to do something (run a command, change
     files) is a question with flat buttons only, one for each answer it takes ("Yes", "Yes, for
     the rest of this session", "No") and "Do not answer": no answer is pushed on the user. An
     answer that grants more than the one request says all it grants and for how long ("Yes, and
@@ -108,10 +109,25 @@ in both.
     it sits ("657 MB in memory, all of it on card 1"), what it reads at once, and how busy and
     fast the runtime is with it where the runtime tells (never guessed); when part of it
     spilled into the PC's memory a yellow plate warns: "48% of it is in the PC's memory: it
-    runs slower". After the cards, "Could be loaded": one hollow with the models the runtime
-    has and does not hold, under a line saying that what each needs is an estimate (its file
-    and a fifth more), each with its size and where it would fit ("needs about 10.1 GB: fits
-    on card 1, 10.2 GB free"). Each thing done in a sandbox lies in a hollow of its own, like
+    runs slower". Under the plate, in the softer ink, what would move it onto a card, and only
+    where that would work. For Ollama, when what the model takes fits beside the 1 GB llama.cpp
+    leaves free on a card: "It would fit on card 1 now.", and a flat button "Load it again".
+    When it would not fit, no button but what holds each card: "Card 0 has 1.3 GB free: python
+    holds 7.3 GB and tern holds 428 MB." For llama.cpp and llama-swap, that it was started so
+    (`-ngl` on its command line). Then a flat button "Accept it", for that model on that
+    runtime: the plate becomes a plain line in the softer ink ("93% of it is in the PC's
+    memory, which you accepted") and the button "Warn again", which takes it back. On the
+    runtime's card the yellow plate ("93% in RAM: slower") then becomes a plate of the card's
+    own colour under what it uses ("93% in RAM"); the desktop is not told of it, and it is no
+    warning in `now.json`. What is accepted is kept in `~/.config/heron/accepted` and holds
+    while the model is unloaded and loaded again; it warns again once more than 10 points more
+    of the model lie in the PC's memory than were accepted ("90% of it is in the PC's memory,
+    more than the 20% you accepted: it runs slower"). After the cards, "Could be loaded": one
+    hollow with the models the runtime has and does not hold, under a line saying that what
+    each needs is an estimate (its file and a fifth more) and that a card has room for it only
+    beside the 1 GB llama.cpp leaves free, each with its size and where it would fit ("needs
+    about 1.3 GB: fits on card 1, 10.2 GB free"). Each thing done in a sandbox lies in a hollow
+    of its own, like
     a block of code: when, where, how it ended, the command typed, why it was refused; in the
     log a click on it opens that sandbox, and its floor lightens under the pointer. What a
     console or a log printed lies in a code box: the well, a step deeper than a hollow and less

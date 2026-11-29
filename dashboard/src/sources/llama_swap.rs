@@ -94,7 +94,11 @@ pub fn report(
             name,
         })
         .collect();
-    Ok(Report { loaded, installed })
+    Ok(Report {
+        loaded,
+        installed,
+        ..Report::default()
+    })
 }
 
 /// What `/running` answers: `{"running": [{"model": …, "state": …, "cmd": …, "proxy": …}]}`.
