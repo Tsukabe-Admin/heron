@@ -1,14 +1,16 @@
-//! Every past session of the agents on this PC, OMP's and Claude Code's: what each was asked,
-//! what it did, how it ended and what it cost. The two programs keep a file per session
-//! (`~/.omp/agent/sessions`, `~/.claude/projects`); those files are read into an index
-//! (`Index`), a SQLite file in `~/.cache/heron` that lists, searches and adds up sessions in
-//! milliseconds. After the first time, only what was added to a file is read again. A
-//! session's steps are read from its own file when it is opened (`Timeline`).
+//! Every past session of the agents on this PC — OMP's, Claude Code's and Antigravity's: what
+//! each was asked, what it did, how it ended and what it cost. The three programs keep a file per
+//! session (`~/.omp/agent/sessions`, `~/.claude/projects`, `~/.gemini/antigravity*/brain`); those
+//! files are read into an index (`Index`), a SQLite file in `~/.cache/heron` that lists, searches
+//! and adds up sessions in milliseconds. After the first time, only what was added to a file is
+//! read again. A session's steps are read from its own file when it is opened (`Timeline`).
 //!
 //! Nothing here writes to the agents' files or stores. Opening OMP's SQLite stores read-only
 //! can leave SQLite's two empty side files (`-wal`, `-shm`) beside a store OMP has closed;
-//! they change nothing in it. The index is a cache: deleting it costs one rebuild.
+//! they change nothing in it. Antigravity's summary store is opened with `immutable=1` when
+//! closed so no side files are created. The index is a cache: deleting it costs one rebuild.
 
+mod antigravity;
 mod claude;
 #[cfg(test)]
 pub(crate) mod fixtures;
@@ -41,16 +43,18 @@ pub use {
 pub enum Harness {
     Omp,
     Claude,
+    Antigravity,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 2] = [Harness::Omp, Harness::Claude];
+    pub const ALL: [Harness; 3] = [Harness::Omp, Harness::Claude, Harness::Antigravity];
 
     /// The word it is kept under in the index.
     pub fn key(self) -> &'static str {
         match self {
             Harness::Omp => "omp",
             Harness::Claude => "claude",
+            Harness::Antigravity => "antigravity",
         }
     }
 
@@ -58,11 +62,18 @@ impl Harness {
         Self::ALL.into_iter().find(|harness| harness.key() == key)
     }
 
+    /// Maps an agent's wall harness key (`"omp"`, `"claude"`, `"antigravity"`, `"agy"`) to the
+    /// History program that reads its sessions.
+    pub fn from_agent_harness(key: &str) -> Option<Self> {
+        Self::from_key(key).or_else(|| (key == "agy").then_some(Self::Antigravity))
+    }
+
     /// What one line of a session file says, added to `out`. Returns the line's time.
     fn events<'a>(self, line: &'a [u8], out: &mut Vec<Event<'a>>) -> Option<i64> {
         match self {
             Harness::Omp => omp::events(line, out),
             Harness::Claude => claude::events(line, out),
+            Harness::Antigravity => antigravity::events(line, out),
         }
     }
 }
@@ -72,6 +83,7 @@ impl fmt::Display for Harness {
         formatter.write_str(match self {
             Harness::Omp => "OMP",
             Harness::Claude => "Claude Code",
+            Harness::Antigravity => "Antigravity",
         })
     }
 }
@@ -123,7 +135,7 @@ pub struct Session {
 impl Session {
     /// The command that takes the session up again, to be run in its folder. OMP goes on
     /// with what was left unfinished (`--restore`) when the session did not end normally.
-    /// `None` for a Claude Code helper, which has no session of its own to go back to.
+    /// `None` for a helper, or for an Antigravity Desktop conversation (resumed in the app).
     pub fn resume(&self) -> Option<Vec<String>> {
         match self.harness {
             Harness::Omp => {
@@ -140,6 +152,12 @@ impl Session {
             }
             Harness::Claude if self.started_by == StartedBy::Agent => None,
             Harness::Claude => Some(vec!["claude".into(), "--resume".into(), self.id.clone()]),
+            Harness::Antigravity
+                if self.started_by != StartedBy::Agent && antigravity::is_cli_session(&self.source) =>
+            {
+                Some(vec!["agy".into(), "--resume".into(), self.id.clone()])
+            }
+            Harness::Antigravity => None,
         }
     }
 
@@ -431,6 +449,8 @@ pub struct Places {
     pub omp_agent: Option<PathBuf>,
     /// Claude Code's sessions: `~/.claude/projects`.
     pub claude_projects: Option<PathBuf>,
+    /// Antigravity Desktop and CLI data directories (`~/.gemini/antigravity`, `~/.gemini/antigravity-cli`).
+    pub antigravity_dirs: Vec<PathBuf>,
     /// The reports of the agents Heron started, which name their session files.
     pub heron_workers: Option<PathBuf>,
 }
@@ -442,11 +462,13 @@ impl Places {
             return Places::default();
         };
         let omp = home.join(".omp/agent");
+        let gemini = home.join(".gemini");
         Places {
             omp_sessions: Some(omp.join("sessions")),
             omp_history: Some(omp.join("history.db")),
             omp_agent: Some(omp.join("agent.db")),
             claude_projects: Some(home.join(".claude/projects")),
+            antigravity_dirs: vec![gemini.join("antigravity"), gemini.join("antigravity-cli")],
             heron_workers: crate::worker::dir().ok(),
         }
     }
@@ -681,15 +703,19 @@ fn describe(arguments: &Value) -> String {
             count => format!("{count} agents"),
         };
     }
-    const TELLING: [&str; 12] = [
+    const TELLING: [&str; 16] = [
         "command",
+        "CommandLine",
         "cmd",
         "path",
+        "Path",
         "file_path",
         "filePath",
         "pattern",
         "url",
         "query",
+        "Query",
+        "Role",
         "description",
         "prompt",
         "task",
@@ -713,6 +739,10 @@ fn agents_in(name: &str, arguments: &Value) -> Vec<String> {
     }
     if matches!(name, "Agent" | "Task") {
         let named = arguments.get("subagent_type").or_else(|| arguments.get("description"));
+        return named.and_then(Value::as_str).map(str::to_owned).into_iter().collect();
+    }
+    if name == "invoke_subagent" {
+        let named = arguments.get("Role").or_else(|| arguments.get("TypeName"));
         return named.and_then(Value::as_str).map(str::to_owned).into_iter().collect();
     }
     Vec::new()
@@ -933,5 +963,35 @@ mod tests {
             argument_words(&serde_json::json!({"a": "one", "b": ["two", 3]}), 100),
             "one two "
         );
+        assert_eq!(
+            describe(&serde_json::json!({"Content": "big", "Path": "/home/me/a.rs"})),
+            "/home/me/a.rs"
+        );
+        assert_eq!(
+            agents_in("invoke_subagent", &serde_json::json!({"Role": "Codebase Researcher"})),
+            ["Codebase Researcher"]
+        );
+    }
+
+    #[test]
+    fn antigravity_cli_resumes_with_agy_while_desktop_and_helpers_do_not() {
+        let mut desktop = session(Harness::Antigravity, Ending::Normally, StartedBy::You);
+        desktop.source =
+            PathBuf::from("/home/me/.gemini/antigravity/brain/abc/.system_generated/logs/transcript.jsonl");
+        assert_eq!(desktop.resume(), None);
+
+        let mut cli = session(Harness::Antigravity, Ending::Normally, StartedBy::You);
+        cli.source =
+            PathBuf::from("/home/me/.gemini/antigravity-cli/brain/c0ffee/.system_generated/logs/transcript.jsonl");
+        assert_eq!(cli.resume().unwrap(), ["agy", "--resume", "c0ffee"]);
+
+        let mut cli_helper = cli.clone();
+        cli_helper.started_by = StartedBy::Agent;
+        assert_eq!(cli_helper.resume(), None);
+
+        assert_eq!(Harness::from_agent_harness("agy"), Some(Harness::Antigravity));
+        assert_eq!(Harness::from_agent_harness("antigravity"), Some(Harness::Antigravity));
+        assert_eq!(Harness::from_agent_harness("omp"), Some(Harness::Omp));
+        assert_eq!(Harness::from_agent_harness("codex"), None);
     }
 }

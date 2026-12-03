@@ -42,6 +42,7 @@ mod samples;
 mod sight;
 mod sources;
 mod status;
+mod studio;
 mod switches;
 mod view;
 mod worker;
@@ -78,6 +79,7 @@ fn main() -> iced::Result {
             (Some(app::Open::History), Some(app::Start::Search(words.join(" "))))
         }
         ["--history", file] => (Some(app::Open::History), Some(app::Start::Session(file.into()))),
+        ["--studio"] => (Some(app::Open::Studio), None),
         ["--task"] => (Some(app::Open::NewTask), None),
         [name, ..] => (Some(app::Open::Thing(name.to_owned())), None),
         [] => (None, None),

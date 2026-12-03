@@ -29,7 +29,7 @@ use crate::{
     samples::{self, Recorder, Store},
     sight::{self, Facts, Load},
     sources::{
-        asks, docker, feed, gpu, ollama, omp,
+        antigravity, asks, docker, feed, gpu, ollama, omp,
         procs::{self, Scanner},
         tern, workers,
     },
@@ -71,11 +71,13 @@ enum Src {
     Ollama,
     Cards,
     Workers,
+    /// Antigravity desktop conversations, read from its local summary store.
+    Antigravity,
     /// Heron's own questions, in a folder whose changes tell when to look again.
     Asks,
 }
 
-const ALL: [Src; 8] = [
+const ALL: [Src; 9] = [
     Src::Processes,
     Src::Tern,
     Src::Incus,
@@ -83,6 +85,7 @@ const ALL: [Src; 8] = [
     Src::Ollama,
     Src::Cards,
     Src::Workers,
+    Src::Antigravity,
     Src::Asks,
 ];
 
@@ -96,6 +99,7 @@ pub fn look_again() {
     if let Some(poke) = POKE.lock().ok().as_deref().and_then(Option::as_ref) {
         let _ = poke.send(Src::Processes);
         let _ = poke.send(Src::Workers);
+        let _ = poke.send(Src::Antigravity);
         let _ = poke.send(Src::Ollama);
         let _ = poke.send(Src::Asks);
     }
@@ -165,12 +169,18 @@ fn run(sender: &mpsc::UnboundedSender<Update>) {
     let mut news: HashSet<Src> = ALL.into();
     let mut shown = None;
     let mut workers_at = workers::changed_at();
+    let mut antigravity_at = antigravity::changed_at();
     let mut asks_at = asks::changed_at();
     while !sender.is_closed() {
         let changed = workers::changed_at();
         if changed != workers_at {
             workers_at = changed;
             news.insert(Src::Workers);
+        }
+        let agy_changed = antigravity::changed_at();
+        if agy_changed != antigravity_at {
+            antigravity_at = agy_changed;
+            news.insert(Src::Antigravity);
         }
         let asked = asks::changed_at();
         if asked != asks_at {
@@ -251,6 +261,8 @@ struct Lookout {
     sessions_at: HashMap<String, SystemTime>,
     /// When each Tern agent's session file was last looked at for an open question.
     questions_at: HashMap<String, SystemTime>,
+    /// When each Antigravity conversation's transcript was last read (mtime, length).
+    antigravity_at: HashMap<String, (SystemTime, u64)>,
     kinds: gpu::Kinds,
     /// What the graphics cards were last asked about: the model runtimes and their models.
     cards_for: (Vec<u32>, Vec<String>),
@@ -289,6 +301,7 @@ impl Lookout {
             deeds_at: HashMap::new(),
             sessions_at: HashMap::new(),
             questions_at: HashMap::new(),
+            antigravity_at: HashMap::new(),
             kinds: gpu::Kinds::default(),
             cards_for: Default::default(),
             memory: None,
@@ -312,6 +325,9 @@ impl Lookout {
         }
         if self.sessions_changed() {
             news.insert(Src::Tern);
+        }
+        if self.antigravity_transcripts_changed() {
+            news.insert(Src::Antigravity);
         }
         let mut asked = false;
         for source in ALL {
@@ -375,6 +391,16 @@ impl Lookout {
         changed
     }
 
+    /// Whether any watched Antigravity conversation has appended to its transcript since our
+    /// last read. Does not update `antigravity_at`; `read_antigravity` updates it once parsed.
+    fn antigravity_transcripts_changed(&self) -> bool {
+        self.facts
+            .antigravity
+            .iter()
+            .filter_map(|conv| conv.session_file.as_ref())
+            .any(|session| file_stamp(session).is_some_and(|stamp| self.antigravity_at.get(session) != Some(&stamp)))
+    }
+
     fn period(&self, source: Src) -> Duration {
         let facts = &self.facts;
         match source {
@@ -389,7 +415,7 @@ impl Lookout {
             Src::Docker if facts.containers.is_ok() => SELDOM,
             // A keeper that dies says nothing: the process table is looked at as often. Nor
             // does a server or a site filter that dies with a question open.
-            Src::Workers | Src::Asks => GLANCE,
+            Src::Workers | Src::Antigravity | Src::Asks => GLANCE,
             _ => NOW_AND_THEN,
         }
     }
@@ -402,8 +428,12 @@ impl Lookout {
         let said = |error: anyhow::Error| format!("{error:#}");
         match source {
             Src::Processes => {
+                let agy_was_running = sight::antigravity_running(&self.facts.procs);
                 self.facts.procs = self.scanner.look();
                 self.read_deeds();
+                if sight::antigravity_running(&self.facts.procs) != agy_was_running {
+                    self.asked.remove(&Src::Antigravity);
+                }
                 // A model runtime that came or went changes what is on the cards.
                 let runtimes = sight::runtime_roots(&self.facts.procs, &[]);
                 if runtimes != self.cards_for.0 {
@@ -432,6 +462,18 @@ impl Lookout {
             Src::Workers => {
                 self.facts.workers = workers::reports();
                 self.read_deeds();
+            }
+            Src::Antigravity => {
+                if sight::antigravity_running(&self.facts.procs) {
+                    // Keep the previous snapshot on transient SQLite lock/busy errors so live
+                    // Antigravity cards and completion notifications are never wiped out.
+                    if let Ok(convs) = antigravity::conversations(antigravity::now_secs()) {
+                        self.facts.antigravity = convs;
+                    }
+                } else {
+                    self.facts.antigravity = Vec::new();
+                }
+                self.read_antigravity();
             }
             Src::Asks => self.facts.rule_asks = asks::questions(),
             Src::Docker => self.facts.containers = docker::containers().map_err(said),
@@ -592,6 +634,31 @@ impl Lookout {
         }
     }
 
+    /// Reads the latest deed and any open question from each active Antigravity conversation's
+    /// transcript, only when the transcript's timestamp or size changed.
+    fn read_antigravity(&mut self) {
+        for session in self
+            .facts
+            .antigravity
+            .iter()
+            .filter_map(|conv| conv.session_file.as_ref())
+        {
+            let Some(stamp) = file_stamp(session) else {
+                continue;
+            };
+            if self.antigravity_at.insert(session.clone(), stamp) != Some(stamp) {
+                match antigravity::latest(session, 1).pop() {
+                    Some(deed) => self.facts.deeds.insert(session.clone(), deed),
+                    None => self.facts.deeds.remove(session),
+                };
+                match antigravity::open_question(session) {
+                    Some(ask) => self.facts.questions.insert(session.clone(), ask),
+                    None => self.facts.questions.remove(session),
+                };
+            }
+        }
+    }
+
     fn count_budget(&mut self) {
         let allowed = allowances(self.facts.instances.as_deref().unwrap_or(&[]));
         if self.budget_for.as_ref() == Some(&allowed) {
@@ -710,6 +777,12 @@ fn incus_loads(
         incus_cpu.retain(|id, _| load.contains_key(id));
     }
     load
+}
+
+/// Modification time and byte length of `path`, used to notice appends within the same second.
+fn file_stamp(path: &str) -> Option<(SystemTime, u64)> {
+    let about = fs::metadata(path).ok()?;
+    Some((about.modified().ok()?, about.len()))
 }
 
 /// Adds `value` to `history`, and lets the oldest go once it holds five minutes.

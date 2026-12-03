@@ -16,7 +16,7 @@ use crate::{
         two_digits,
     },
     sources::{
-        asks,
+        antigravity, asks,
         docker::{self, Container},
         gpu,
         omp::Deed,
@@ -28,7 +28,7 @@ use crate::{
 
 /// Programs that are an agent's own harness. A session of one is an agent when it runs in
 /// a terminal; their background helpers do not.
-const HARNESSES: [&str; 4] = ["omp", "claude", "codex", "opencode"];
+const HARNESSES: [&str; 5] = ["omp", "claude", "codex", "opencode", "agy"];
 /// Programs that run language models, and what to call them. Anything else that only
 /// computes on a graphics card is taken for one as well. `vllm` is `vllm serve`; llama-swap
 /// starts the servers of its models, so it is one runtime with them.
@@ -69,6 +69,8 @@ pub struct Facts {
     pub questions: HashMap<String, Ask>,
     /// The agents Heron started, as their keepers report them.
     pub workers: Vec<Report>,
+    /// Live or recently active conversations of the Antigravity desktop app.
+    pub antigravity: Vec<antigravity::Conversation>,
     /// Heron's own questions: what its sandbox server and its site filter ask.
     pub rule_asks: Vec<Question>,
 }
@@ -89,6 +91,7 @@ impl Default for Facts {
             deeds: HashMap::new(),
             questions: HashMap::new(),
             workers: Vec::new(),
+            antigravity: Vec::new(),
             rule_asks: Vec::new(),
         }
     }
@@ -136,6 +139,20 @@ pub fn runtime_roots(procs: &Procs, gpu: &[gpu::App]) -> Vec<u32> {
 
 pub(crate) fn is_agent(proc: &Proc) -> bool {
     proc.has_terminal && HARNESSES.contains(&proc.name.as_str())
+}
+
+/// Whether the Antigravity desktop application (or its standalone desktop language server) is
+/// running on this PC.
+pub(crate) fn antigravity_running(procs: &Procs) -> bool {
+    procs.all().any(|proc| {
+        proc.name == "antigravity"
+            || (proc.name == "language_server"
+                && procs
+                    .about(proc.pid)
+                    .command
+                    .iter()
+                    .any(|arg| arg == "antigravity" || arg.contains("/Antigravity/")))
+    })
 }
 
 pub fn assemble(facts: &Facts) -> Vec<Item> {
@@ -303,6 +320,59 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
             },
             ending: Some(Ending::Worker { id: report.id.clone() }),
         });
+    }
+
+    // Antigravity desktop conversations: shown read-only while the desktop app runs.
+    if antigravity_running(procs) {
+        for conv in &facts.antigravity {
+            let deed = conv.session_file.as_ref().and_then(|file| facts.deeds.get(file));
+            let question = conv.session_file.as_ref().and_then(|file| facts.questions.get(file));
+            let active = question.is_none() && conv.active;
+            let title = plain(&conv.title);
+            let name = if !title.is_empty() {
+                title
+            } else {
+                match &conv.folder {
+                    Some(folder) => format!("Antigravity in {}", last_part(folder)),
+                    None => "Antigravity".to_owned(),
+                }
+            };
+            items.push(Item {
+                id: format!("antigravity:{}", conv.id),
+                source: Source::Process,
+                kind: Kind::Agent,
+                isolation: Isolation::Process,
+                name,
+                running: true,
+                started_by: "Antigravity".to_owned(),
+                owner: None,
+                uses: Uses {
+                    network: Some(NetworkUse::Full),
+                    ..Uses::default()
+                },
+                now: match (question, active) {
+                    (Some(_), _) => "asks you something".to_owned(),
+                    (None, true) => "working".to_owned(),
+                    (None, false) => "waiting for you".to_owned(),
+                },
+                active,
+                since: question
+                    .map(|ask| ask.at)
+                    .or((conv.last_modified > 0).then_some(conv.last_modified)),
+                detail: Detail::Agent {
+                    harness: "antigravity".to_owned(),
+                    pid: 0,
+                    folder: conv.folder.clone(),
+                    pane: None,
+                    session_file: conv.session_file.clone(),
+                    last_deed: deed.map(|deed| format!("{} {}", deed.tool, deed.what)),
+                    helpers: Vec::new(),
+                    asks: question.cloned().into_iter().collect(),
+                    worker: None,
+                },
+                ending: None,
+            });
+        }
     }
     let agents: Vec<(u32, Option<u64>, String, String)> = items
         .iter()
@@ -713,6 +783,7 @@ mod tests {
             deeds: HashMap::new(),
             questions: HashMap::new(),
             workers: Vec::new(),
+            antigravity: Vec::new(),
             rule_asks: Vec::new(),
         }
     }
@@ -1089,5 +1160,83 @@ mod tests {
         let orphan = named(&items, "s2");
         assert_eq!(orphan.owner, None);
         assert_eq!(orphan.started_by, "a session of omp that has ended");
+    }
+
+    #[test]
+    fn antigravity_cli_and_desktop_conversations_appear_as_agents() {
+        let mut facts = Facts {
+            procs: Procs::told(vec![
+                (
+                    100,
+                    1,
+                    "agy",
+                    true,
+                    About {
+                        folder: Some("/home/u/heron".to_owned()),
+                        ..About::default()
+                    },
+                ),
+                (200, 1, "antigravity", false, About::default()),
+            ]),
+            antigravity: vec![
+                antigravity::Conversation {
+                    id: "conv-work".to_owned(),
+                    title: "Adding Antigrav Support".to_owned(),
+                    folder: Some("/home/u/heron".to_owned()),
+                    session_file: Some("/b/conv-work/.system_generated/logs/transcript.jsonl".to_owned()),
+                    active: true,
+                    last_modified: 500,
+                },
+                antigravity::Conversation {
+                    id: "conv-wait".to_owned(),
+                    title: String::new(),
+                    folder: Some("/home/u/notes".to_owned()),
+                    session_file: None,
+                    active: false,
+                    last_modified: 400,
+                },
+            ],
+            ..Facts::default()
+        };
+        facts.deeds.insert(
+            "/b/conv-work/.system_generated/logs/transcript.jsonl".to_owned(),
+            Deed {
+                at: 500,
+                tool: "bash".to_owned(),
+                what: "cargo test".to_owned(),
+                took_ms: None,
+            },
+        );
+        let items = assemble(&facts);
+        let cli = named(&items, "agy in heron");
+        assert_eq!(cli.kind, Kind::Agent);
+        assert!(matches!(&cli.detail, Detail::Agent { harness, .. } if harness == "agy"));
+
+        let working = named(&items, "Adding Antigrav Support");
+        assert_eq!(
+            (
+                working.active,
+                working.now.as_str(),
+                working.started_by.as_str(),
+                &working.ending
+            ),
+            (true, "working", "Antigravity", &None)
+        );
+        assert!(working.knows_waiting());
+        assert!(matches!(
+            &working.detail,
+            Detail::Agent {
+                harness,
+                last_deed: Some(deed),
+                ..
+            } if harness == "antigravity" && deed == "bash cargo test"
+        ));
+
+        let waiting = named(&items, "Antigravity in notes");
+        assert_eq!((waiting.active, waiting.now.as_str()), (false, "waiting for you"));
+
+        // When the Antigravity desktop app is not running, desktop conversations stay off the wall.
+        facts.procs = Procs::told(vec![]);
+        assert!(assemble(&facts).is_empty());
     }
 }

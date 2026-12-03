@@ -113,8 +113,8 @@ same "Docker containers that run" "$(items '.items[] | select(.source == "docker
   "$(docker ps --format '{{.Names}}' | sort)"
 same "models Ollama has loaded" "$(items '.items[] | select(.detail.runtime == "ollama") | .detail.loaded[].name')" \
   "$(ollama ps 2>/dev/null | awk 'NR > 1 { sub(/:latest$/, "", $1); print $1 }' | sort)"
-same "agents, by process" "$(items '.items[] | select(.kind == "agent" and .detail.worker == null) | .detail.pid')" \
-  "$(ps -eo pid=,tty=,comm= | awk '$2 != "?" && ($3 == "omp" || $3 == "claude" || $3 == "codex" || $3 == "opencode") { print $1 }' | sort)"
+same "agents, by process" "$(items '.items[] | select(.kind == "agent" and .detail.worker == null and .detail.harness != "antigravity") | .detail.pid')" \
+  "$(ps -eo pid=,tty=,comm= | awk '$2 != "?" && ($3 == "omp" || $3 == "claude" || $3 == "codex" || $3 == "opencode" || $3 == "agy") { print $1 }' | sort)"
 tern_titles=$(tern ls --json)
 same "agents' names, by Tern pane" \
   "$(items '.items[] | select(.kind == "agent" and .detail.pane != null) | "\(.detail.pane) \(.name)"')" \

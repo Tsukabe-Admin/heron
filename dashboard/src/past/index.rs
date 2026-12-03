@@ -33,9 +33,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params, ty
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Call, Ending, Event, Harness, Places, Priced, Session, Snippet, Spend, StartedBy, Usage, WordKind, argument_words,
-    claude, cut, first_line, local_date, month_start, ms_of, omp, plans::Plan, plans::Plans, stable_hash, time_of,
-    timeline,
+    Call, Ending, Event, Harness, Places, Priced, Session, Snippet, Spend, StartedBy, Usage, WordKind, antigravity,
+    argument_words, claude, cut, first_line, local_date, month_start, ms_of, omp, plans::Plan, plans::Plans,
+    stable_hash, time_of, timeline,
 };
 
 /// The shape of the tables. A file with another number was made by another version of
@@ -134,6 +134,8 @@ const HITS_KEPT: usize = 50;
 const SNIPPETS: usize = 3;
 /// How long a read of one of OMP's stores waits while OMP holds it.
 const STORE_WAIT: Duration = Duration::from_secs(2);
+/// How long anything done to the index waits while another connection holds it.
+const INDEX_WAIT: Duration = Duration::from_secs(10);
 /// How many times a refresh reads again the files with copies of requests no file counts.
 const RECOUNTS: usize = 4;
 
@@ -285,7 +287,7 @@ impl Index {
         let Ok(db) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
             return Self::open(path);
         };
-        if db.busy_timeout(Duration::from_secs(10)).is_err() {
+        if db.busy_timeout(INDEX_WAIT).is_err() {
             drop(db);
             return Self::open(path);
         }
@@ -311,10 +313,15 @@ impl Index {
             .with_context(|| format!("could not open {}", path.display()))?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         let mut db = Connection::open(path).with_context(|| format!("could not open {}", path.display()))?;
-        db.busy_timeout(Duration::from_secs(10))?;
+        db.busy_timeout(INDEX_WAIT)?;
         db.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A refresh takes the write lock when its transaction begins, where SQLite waits for
+        // it. One that began by reading would ask for the lock at its first write, and there
+        // SQLite does not wait: it says "database is locked" at once when another connection
+        // holds the lock, as one that is being opened does for a moment, just below.
+        db.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
+        let tx = db.transaction()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version != SCHEMA {
             let names = |virtual_tables: bool| -> rusqlite::Result<Vec<String>> {
@@ -356,6 +363,19 @@ impl Index {
         {
             walked.push(Harness::Claude.key());
         }
+        if !places.antigravity_dirs.is_empty() {
+            let mut seen_ids = HashSet::new();
+            let mut all_ok = true;
+            for base in &places.antigravity_dirs {
+                let brain = base.join("brain");
+                if brain.exists() && walk_antigravity(&brain, &mut seen_ids, &mut files).is_err() {
+                    all_ok = false;
+                }
+            }
+            if all_ok {
+                walked.push(Harness::Antigravity.key());
+            }
+        }
         let known = self.known()?;
         let mut seen = HashSet::new();
         let mut work = Vec::new();
@@ -385,6 +405,7 @@ impl Index {
             })
             .sum();
         let mut new_omp = false;
+        let mut ag_touched = false;
         let mut claude_touched = HashSet::new();
         // Whether a file that counted requests was read again or is gone: a copy of one of them
         // may count nowhere now.
@@ -397,6 +418,7 @@ impl Index {
             if let Some(key) = read.session {
                 changed.sessions.push(key);
                 new_omp |= harness == Harness::Omp && read.new;
+                ag_touched |= harness == Harness::Antigravity;
                 if harness == Harness::Claude {
                     claude_touched.insert(key);
                 }
@@ -435,6 +457,9 @@ impl Index {
         }
         if let Some(workers) = &places.heron_workers {
             self.mark_started_by_heron(workers, new, &mut changed)?;
+        }
+        for base in &places.antigravity_dirs {
+            self.sync_antigravity_metadata(base, ag_touched, &mut changed)?;
         }
         changed.sessions.sort_unstable();
         changed.sessions.dedup();
@@ -749,7 +774,7 @@ impl Index {
     fn known(&self) -> Result<HashMap<String, Known>> {
         let mut statement = self.db.prepare_cached(
             "SELECT path, harness, inode, size, mtime_ns, offset, head_hash, session FROM source
-             WHERE harness IN ('omp', 'claude')",
+             WHERE harness IN ('omp', 'claude', 'antigravity')",
         )?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -880,8 +905,9 @@ impl Index {
         }
         if !appending {
             // Read from the start: the title and recap are those of the file as it is now.
-            // OMP's recaps come from its own store, not from the file.
-            batch.title = true;
+            // OMP's recaps come from its own store, and Antigravity's titles come from
+            // `conversation_summaries.db`, not from the transcript file.
+            batch.title = harness != Harness::Antigravity;
             batch.recap |= harness == Harness::Claude;
         }
         write_batch(&tx, key, &facts, batch)?;
@@ -1008,6 +1034,110 @@ impl Index {
             }
         }
         write_source(&tx, &text, "workers", (0, stamp.0, stamp.1), 0, 0, None, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Syncs titles, workspace folders, subagent parent links, and idle completion status
+    /// from an Antigravity directory's `conversation_summaries.db` strictly read-only.
+    fn sync_antigravity_metadata(&mut self, base: &Path, touched: bool, changed: &mut Changed) -> Result<()> {
+        let db_path = base.join("conversation_summaries.db");
+        let Some(stamp) = stamp(&[db_path.clone(), sidecar(&db_path, "-wal")]) else {
+            return Ok(());
+        };
+        let text = db_path.to_string_lossy().into_owned();
+        if !touched && self.stamp_of(&text)? == Some(stamp) {
+            return Ok(());
+        }
+        let metadata = match antigravity::read_metadata(base) {
+            Ok(meta) => meta,
+            Err(error) => {
+                eprintln!("heron: could not read Antigravity's summaries: {error:#}");
+                return Ok(());
+            }
+        };
+        struct Row {
+            key: i64,
+            title: Option<String>,
+            folder: String,
+            parent: Option<String>,
+            agent: Option<String>,
+            started_by: String,
+            ended: String,
+        }
+        let tx = self.db.transaction()?;
+        {
+            let mut find = tx.prepare_cached(
+                "SELECT key, title, folder, parent_source, agent_name, started_by, ended
+                 FROM session WHERE harness = 'antigravity' AND source = ?1",
+            )?;
+            let mut update = tx.prepare_cached(
+                "UPDATE session
+                 SET title = ?2, folder = ?3, parent_source = ?4, agent_name = ?5,
+                     started_by = ?6, ended = ?7
+                 WHERE key = ?1",
+            )?;
+            for (id, meta) in &metadata {
+                let source = antigravity::transcript_in(base, id);
+                let source_str = source.to_string_lossy();
+                let current = find
+                    .query_row([source_str.as_ref()], |row| {
+                        Ok(Row {
+                            key: row.get(0)?,
+                            title: row.get(1)?,
+                            folder: row.get(2)?,
+                            parent: row.get(3)?,
+                            agent: row.get(4)?,
+                            started_by: row.get(5)?,
+                            ended: row.get(6)?,
+                        })
+                    })
+                    .optional()?;
+                let Some(cur) = current else {
+                    continue;
+                };
+                let new_title = meta.title.clone().or_else(|| cur.title.clone());
+                let new_folder = meta.folder.clone().unwrap_or_else(|| cur.folder.clone());
+                let new_parent = meta
+                    .parent_id
+                    .as_deref()
+                    .map(|pid| antigravity::transcript_in(base, pid).to_string_lossy().into_owned())
+                    .or_else(|| cur.parent.clone());
+                let new_agent = meta.agent_name.clone().or_else(|| cur.agent.clone());
+                let new_started_by = if new_parent.is_some() && cur.started_by == "you" {
+                    "agent".to_owned()
+                } else {
+                    cur.started_by.clone()
+                };
+                let new_ended = if meta.ended_normally && cur.ended == "open" {
+                    "normally".to_owned()
+                } else {
+                    cur.ended.clone()
+                };
+                if new_title != cur.title
+                    || new_folder != cur.folder
+                    || new_parent != cur.parent
+                    || new_agent != cur.agent
+                    || new_started_by != cur.started_by
+                    || new_ended != cur.ended
+                {
+                    update.execute(params![
+                        cur.key,
+                        new_title,
+                        new_folder,
+                        new_parent,
+                        new_agent,
+                        new_started_by,
+                        new_ended
+                    ])?;
+                    if new_title != cur.title {
+                        replace_word(&tx, cur.key, TITLE_WORD, WordKind::Title, new_title.as_deref())?;
+                    }
+                    changed.sessions.push(cur.key);
+                }
+            }
+        }
+        write_source(&tx, &text, "antigravity_meta", (0, stamp.0, stamp.1), 0, 0, None, None)?;
         tx.commit()?;
         Ok(())
     }
@@ -1171,6 +1301,8 @@ impl Facts {
                     facts.title_strong = true;
                 }
             }
+        } else if harness == Harness::Antigravity {
+            facts.id = antigravity::id_of(path).unwrap_or_default();
         } else if let Some(session) = omp::folder_session(path) {
             // A file in a session's folder is its helper or its advisor, whether or not its
             // header names the session.
@@ -1272,7 +1404,12 @@ impl Facts {
                 let kind = if ok { WordKind::Output } else { WordKind::Failed };
                 self.word(batch, kind, offset, at, &text);
             }
-            Event::Spend(spend) => self.spend(spend, batch, claims)?,
+            Event::Spend(mut spend) => {
+                if spend.at == 0 {
+                    spend.at = at;
+                }
+                self.spend(spend, batch, claims)?;
+            }
             Event::Context(tokens) => self.context = Some(tokens),
             Event::Exit(ending) => {
                 if self.ended != ending {
@@ -1427,14 +1564,24 @@ fn write_session(tx: &Transaction, source: &str, harness: Harness, facts: &Facts
                               recorded_cost, forked_from)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
          ON CONFLICT (source) DO UPDATE SET
-            harness = excluded.harness, id = excluded.id, parent_source = excluded.parent_source,
-            agent_name = excluded.agent_name, title = excluded.title, asked = excluded.asked,
+            harness = excluded.harness, id = excluded.id,
+            parent_source = CASE WHEN excluded.harness = 'antigravity' THEN coalesce(excluded.parent_source, parent_source)
+                                 ELSE excluded.parent_source END,
+            agent_name = CASE WHEN excluded.harness = 'antigravity' THEN coalesce(excluded.agent_name, agent_name)
+                              ELSE excluded.agent_name END,
+            title = CASE WHEN excluded.harness = 'antigravity' THEN coalesce(excluded.title, title)
+                         ELSE excluded.title END,
+            asked = excluded.asked,
             recap = CASE WHEN excluded.harness = 'claude' THEN excluded.recap ELSE recap END,
-            folder = excluded.folder, started = excluded.started,
+            folder = CASE WHEN excluded.harness = 'antigravity' AND excluded.folder = '' THEN folder
+                          ELSE excluded.folder END,
+            started = excluded.started,
             last = excluded.last, ended = excluded.ended, ended_why = excluded.ended_why, models = excluded.models,
             steps = excluded.steps, tool_calls = excluded.tool_calls, failed = excluded.failed,
             context = excluded.context,
-            started_by = CASE WHEN started_by = 'heron' THEN started_by ELSE excluded.started_by END,
+            started_by = CASE WHEN started_by = 'heron' THEN started_by
+                              WHEN excluded.harness = 'antigravity' AND started_by = 'agent' THEN started_by
+                              ELSE excluded.started_by END,
             recorded_cost = excluded.recorded_cost, forked_from = excluded.forked_from
          RETURNING key",
     )?;
@@ -1705,6 +1852,35 @@ fn walk_claude(root: &Path, files: &mut Vec<(PathBuf, Harness)>) -> std::io::Res
             } else if kind.is_dir() {
                 helpers(&entry.path().join("subagents"), files);
             }
+        }
+    }
+    Ok(())
+}
+
+/// Antigravity's session transcripts: `<base>/brain/<id>/.system_generated/logs/transcript.jsonl`.
+/// Deduplicates by conversation ID across multiple roots (Desktop and CLI).
+fn walk_antigravity(
+    brain: &Path,
+    seen_ids: &mut HashSet<String>,
+    files: &mut Vec<(PathBuf, Harness)>,
+) -> std::io::Result<()> {
+    for entry in fs::read_dir(brain)? {
+        let Ok(entry) = entry else { continue };
+        let Ok(kind) = entry.file_type() else { continue };
+        if !kind.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if id.is_empty() || id.starts_with('.') {
+            continue;
+        }
+        let transcript = entry
+            .path()
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        if transcript.is_file() && seen_ids.insert(id) {
+            files.push((transcript, Harness::Antigravity));
         }
     }
     Ok(())
@@ -2580,5 +2756,157 @@ mod tests {
         assert_eq!(fts_query("\0"), None);
         assert!(!index.search("dial\0", &Filter::default()).unwrap().is_empty());
         assert!(index.search("\0", &Filter::default()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn antigravity_transcripts_and_summaries_index_with_helpers_without_creating_wal() {
+        let mut fixture = Fixture::new();
+        let ag_base = fixture.root.join(".gemini/antigravity");
+        let main_logs = ag_base.join("brain/conv-main/.system_generated/logs");
+        let sub_logs = ag_base.join("brain/conv-sub/.system_generated/logs");
+        fs::create_dir_all(&main_logs).unwrap();
+        fs::create_dir_all(&sub_logs).unwrap();
+
+        let main_transcript = main_logs.join("transcript.jsonl");
+        let sub_transcript = sub_logs.join("transcript.jsonl");
+        fixtures::write(
+            &main_transcript,
+            &[
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T14:00:00Z","content":"<USER_REQUEST>\nAudit the renderer\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>"}"#.into(),
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T14:00:05Z","model":"gemini-4-neon-xhigh","input_tokens":100000,"cache_read_tokens":200000,"output_tokens":2000,"thinking":"Inspecting canvas layers.","content":"Checking layers now.","tool_calls":[{"name":"read_file","args":{"Path":"\"/home/me/heron/src/scene.rs\""}}]}"#.into(),
+                r#"{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"2026-12-01T14:00:06Z","content":"scene contents"}"#.into(),
+            ],
+        );
+        fixtures::write(
+            &sub_transcript,
+            &[
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T14:00:10Z","content":"Find all clips"}"#.into(),
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T14:00:12Z","model":"gemini-3.8-flash-low","input_tokens":40000,"cache_read_tokens":10000,"output_tokens":1000,"content":"Found two clips."}"#.into(),
+            ],
+        );
+
+        // Create a closed WAL-mode `conversation_summaries.db` (no -wal/-shm left on disk).
+        let db_path = ag_base.join("conversation_summaries.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    workspace_uris TEXT NOT NULL,
+                    parent_conversation_id TEXT NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    not_fully_idle INTEGER NOT NULL,
+                    killed INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    "conv-main",
+                    "Renderer Clip Audit",
+                    r#"["file:///home/me/heron"]"#,
+                    "",
+                    "",
+                    "CASCADE_RUN_STATUS_IDLE",
+                    0,
+                    0
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    "conv-sub",
+                    "Clip Search",
+                    r#"["file:///home/me/heron"]"#,
+                    "conv-main",
+                    "Codebase Researcher",
+                    "CASCADE_RUN_STATUS_IDLE",
+                    0,
+                    0
+                ],
+            )
+            .unwrap();
+        }
+        assert!(!sidecar(&db_path, "-wal").exists());
+
+        fixture.places.antigravity_dirs.push(ag_base.clone());
+        let (mut index, _) = refreshed(&fixture);
+
+        // Must never create orphan `-wal` / `-shm` beside a closed Antigravity summary DB.
+        assert!(!sidecar(&db_path, "-wal").exists());
+        assert!(!sidecar(&db_path, "-shm").exists());
+
+        let ag_sessions = index
+            .sessions(&Filter {
+                harness: Some(Harness::Antigravity),
+                ..Filter::default()
+            })
+            .unwrap();
+        assert_eq!(
+            ag_sessions.len(),
+            1,
+            "helper must roll up under parent: {ag_sessions:?}"
+        );
+        let main = &ag_sessions[0];
+        assert_eq!(main.id, "conv-main");
+        assert_eq!(main.title.as_deref(), Some("Renderer Clip Audit"));
+        assert_eq!(main.folder, "/home/me/heron");
+        assert_eq!(main.asked, "Audit the renderer");
+        assert_eq!(main.ended, Ending::Normally);
+        assert_eq!(main.models, ["gemini-4-neon-xhigh"]);
+        assert_eq!(main.helpers, 1);
+        assert_eq!(main.context, Some(300_000));
+        // Main: 100k in ($0.30) + 2k out ($0.03) + 200k cache ($0.03) = $0.36.
+        // Helper: 40k in ($0.03) + 1k out ($0.00375) + 10k cache ($0.00075) = $0.0345.
+        assert!(close(main.usage.cost, 0.36), "{:?}", main.usage);
+        assert!(close(main.with_helpers.cost, 0.3945), "{:?}", main.with_helpers);
+        assert_eq!(main.with_helpers.input, 140_000);
+        assert_eq!(main.with_helpers.output, 3_000);
+
+        let helpers = index.helpers(main.key).unwrap();
+        assert_eq!(helpers.len(), 1);
+        assert_eq!(helpers[0].agent_name.as_deref(), Some("Codebase Researcher"));
+        assert_eq!(helpers[0].started_by, StartedBy::Agent);
+
+        // Provider is separated as "antigravity" and Day grouping includes Harness::Antigravity.
+        let from = time_of(iso_ms_of("2026-12-01T00:00:00Z"));
+        let to = time_of(iso_ms_of("2026-12-02T00:00:00Z"));
+        let providers = index.usage(Group::Provider, from, to).unwrap();
+        assert!(
+            providers
+                .iter()
+                .any(|p| p.name == "antigravity" && close(p.usage.cost, 0.3945))
+        );
+        let days = index.usage(Group::Day, from, to).unwrap();
+        assert!(days.iter().any(|d| d.harness == Some(Harness::Antigravity)));
+
+        // Incremental append to the transcript must preserve DB-synced title and folder.
+        fixtures::append(
+            &main_transcript,
+            "{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T14:01:00Z\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":10000,\"cache_read_tokens\":0,\"output_tokens\":500,\"content\":\"All done.\"}\n",
+        );
+        index.refresh(&fixture.places, &mut |_| {}).unwrap();
+        let after = index.session_at(&main_transcript).unwrap().unwrap();
+        assert_eq!(after.title.as_deref(), Some("Renderer Clip Audit"));
+        assert_eq!(after.folder, "/home/me/heron");
+        assert_eq!(after.usage.input, 110_000);
+
+        // Timeline attaches turn usage to the first real step and unfolds tool args cleanly.
+        let timeline = crate::past::Timeline::read(Harness::Antigravity, &main_transcript).unwrap();
+        assert_eq!(timeline.steps[1].kind, crate::past::Kind::Thought);
+        assert!(timeline.steps[1].usage.is_some());
+        let tool_step = timeline
+            .steps
+            .iter()
+            .find(|s| matches!(s.kind, crate::past::Kind::Tool(_)))
+            .unwrap();
+        let unfolded = crate::past::unfold(Harness::Antigravity, &main_transcript, tool_step).unwrap();
+        assert!(unfolded.text.contains("/home/me/heron/src/scene.rs"), "{unfolded:?}");
+        assert_eq!(unfolded.output.as_deref(), Some("scene contents"));
     }
 }

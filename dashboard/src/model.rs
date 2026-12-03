@@ -66,6 +66,18 @@ pub struct Item {
     pub ending: Option<Ending>,
 }
 
+impl Item {
+    /// Whether Heron knows this agent has finished its turn and waits for the user, rather than
+    /// merely having a quiet processor.
+    pub fn knows_waiting(&self) -> bool {
+        match &self.detail {
+            Detail::Agent { worker: Some(_), .. } | Detail::Agent { pane: Some(_), .. } => true,
+            Detail::Agent { harness, .. } => harness == "antigravity",
+            _ => false,
+        }
+    }
+}
+
 /// How the window ends a thing.
 #[derive(Serialize, Clone, PartialEq, Eq, Hash, Debug)]
 #[serde(tag = "how", rename_all = "kebab-case")]
@@ -231,7 +243,7 @@ pub struct Uses {
 #[serde(tag = "what", rename_all = "kebab-case")]
 pub enum Detail {
     Agent {
-        /// `omp`, `claude`, `codex`, `opencode`.
+        /// `omp`, `claude`, `codex`, `opencode`, `agy`, `antigravity`.
         harness: String,
         pid: u32,
         folder: Option<String>,

@@ -10,10 +10,13 @@ in both.
 
 ## Rules
 
-1. **A thing is a card, and a card stands off the wall.** It has round corners, two shadows
-   under it (a wide soft one and a tight one) and a line of light along its top. Space
-   separates cards; there are no frames and no lines between things, but one: a hairline in
-   the colour of a groove above the key at the foot, where the cards scroll away under it.
+1. **A thing is a raised hardware card, standing off the wall.** It has tight hardware corners
+   (`4 px`), a crisp `1 px` chassis bevel edge, two shadows under it (a wide soft one and a tight
+   one), and a line of light along its top. Active (`at work`) and asking (`asks you`) cards wear
+   crisp `8 px` CCTV corner reticle ticks echoing Heron Studio, and agent/local-model cards show
+   their `20×16` Studio pixel mascot in a small recessed portrait beside their dash. Space
+   separates cards; there are no dividers between columns, and one hairline in the colour of a
+   groove above the key at the foot, where the cards scroll away under it.
 2. **A colour says one thing, everywhere on the wall.** The key at the foot of the wall says it
    in words, always, so that nobody has to remember it. The one place where colours name
    something else is the panel at the top (rule 13), which names its colours itself.
@@ -41,11 +44,12 @@ in both.
 5. **Three text sizes at most.** Large is for the name of a part of the wall and the name a
    view is about. Body is for names of things. Small is for facts, for the words on a button,
    and for the first fact of a card, which says what the thing is doing in a heavier weight.
-6. **Three typefaces, each with one job.** Fredoka, round like the logo's name, for names,
-   titles and the words on buttons. Nunito, round as well and easier to read small, for
-   facts. JetBrains Mono only for what is typed into a shell: commands, paths and file names.
-   All three are a step heavier than a book's text, so that small words stay readable on
-   every colour. The lettering of the logo's name stays in the logo.
+6. **Two crisp typefaces, each with a clear job.** Nunito ExtraBold for names, titles, card
+   status lines and buttons, paired with Nunito SemiBold for facts — clean and geometric to match
+   Heron Studio's workstation voice. JetBrains Mono Medium for what is typed into a shell:
+   commands, paths, file names and numeric tables. All weights are a step heavier than book text
+   so small words stay readable on every colour. The lettering of the logo's name stays in the
+   logo.
 7. **Things line up.** In every card the dash and the hollow sit on one left edge, the name
    on a second; headings, cards, the top line and the key share the wall's left edge.
 8. **A dash stands before every name**: the dash of the logo's name. Filled for what runs, an
@@ -91,7 +95,7 @@ in both.
     something in Tern: answer it there first."). Heron looks again once the words are pasted,
     and presses Enter only when still no question shows; else it leaves them there and says to
     answer in Tern, then press Enter there. A program is called by its own name: "OMP", "Claude
-    Code", "Codex", "opencode".
+    Code", "Codex", "opencode", "Antigravity", "Antigravity CLI".
 12. **A field is a hollow, and so are a card's facts.** A field lies a step darker than its
     view, with round corners and no frame; the text cursor says which field is being typed
     into. Under a card's name its facts lie in a hollow pressed into the card: the card's
@@ -132,26 +136,31 @@ in both.
     log a click on it opens that sandbox, and its floor lightens under the pointer. What a
     console or a log printed lies in a code box: the well, a step deeper than a hollow and less
     round (6), in JetBrains Mono.
-13. **The panel at the top is the PC's own instruments**, in the manner of GlassWire: a navy
-    card like a view, in two groups, each under its heading, and under both the span its
-    waves reach back over. "How busy", with its legend at the right of the heading (each
-    colour with its newest value): how busy the processor and each graphics card were, as
-    waves of tinted glass that overlap. Each wave is a smooth line through its samples (a
-    monotone curve, which never swings past a sample); under it a body in its colour, 40 % at
-    the line fading to 4 % at the floor, clear enough to see the other waves through; a
-    white sheen just under the line; the line itself as the glass's bright rim; a bead on
-    the newest value. Faint lines at no work, a quarter, a half and three quarters, and the
-    time under them. "Memory in use": a dial for each memory, a ring three quarters round,
-    filled as far as the memory is in use, with only the gigabytes and "GB" inside it, and
-    under it what it is, which one, and its total: "RAM", "this PC", "of 30.3 GB"; "RTX 2080
-    Ti", "card 0", "of 11.0 GB". The legend names a card in full, "RTX 2080 Ti (card 0)",
-    where the waves leave room for it, and "Card 0" where they do not. A wave and a dial in
-    the same colour are of the same thing: pink the processor and the PC's memory, mint card
-    0, yellow card 1. Under a card's dial a line says how warm it is and what it draws, "45 °C,
-    76 W"; past 85 °C, when the card slows itself down to protect itself, or at 95 % of its
-    memory, that line is a yellow plate instead ("87 °C", "96% full"). At the right of
-    "Memory in use", "Keeping the PC awake" while Heron holds the PC from sleeping (rule 10's
-    "in use").
+13. **The panel at the top is the PC's own instruments**, styled as a 1980s Japanese studio
+    rack unit: a raised navy panel with a crisp `1 px` cool bevel, in two groups, each under its
+    heading, and under both the span its columns reach back over. "How busy", with its legend at
+    the right of the heading (each colour with its newest value): how busy the processor and each
+    graphics card were, rendered inside a recessed `WELL` oscilloscope screen as **separate
+    horizontal Pixel LED lanes** (one recessed `DEEP` track per device — `CPU`, `Card 0`, `Card 1`
+    — so traces never overlap or muddy each other: a colour bar and device tag on the left,
+    stacked `4×2 px` LED bricks on a `6×3 px` pitch over a pixel-dotted 50% midline with a dim
+    `1 px` baseline tick for live `0%` readings and a paper-white peak cap on the newest column,
+    and a right-aligned `%` readout). A lane of how busy something was that stayed under a
+    quarter, or under a half, for all that it shows is drawn that much closer: its full height
+    then stands for a quarter (a half), so that a quiet device still shows what it does, and
+    it says so under its tag in the view's ink, "to 25%". A lane of how full a memory was is
+    never drawn closer, and neither is one too low for that second line (a short window's). "Memory
+    in use": a **segmented LED dial** for each memory — 20 crisp radial LED blocks spanning 270°
+    (open at the foot), filled as far as the memory is in use with a paper-white tip tick, with
+    only the gigabytes and "GB" inside it, and under it what it is, which one, and its total:
+    "RAM", "this PC", "of 30.3 GB"; "RTX 2080 Ti", "card 0", "of 11.0 GB". The legend names a
+    card in full, "RTX 2080 Ti (card 0)", where the columns leave room for it, and "Card 0" where
+    they do not. A trace and a dial in the same colour are of the same thing: pink the processor
+    and the PC's memory, mint card 0, yellow card 1. Under a card's dial a line says how warm it
+    is and what it draws, "45 °C, 76 W"; past 85 °C, when the card slows itself down to protect
+    itself, or at 95 % of its memory, that line is a yellow plate instead ("87 °C", "96% full").
+    At the right of "Memory in use", "Keeping the PC awake" while Heron holds the PC from
+    sleeping (rule 10's "in use").
 
     **The span** is four choices built like History's (rule 21), "5 min", "1 h", "24 h" and
     "7 days"; the one picked lies pressed in. The window opens on "5 min", the live view: a
@@ -168,19 +177,20 @@ in both.
     place says so in the softer ink. In a window under 700 pixels tall the panel is lower:
     the waves lose their time labels (the heading says the span instead, "How busy, 24 h")
     and the dials their totals, so that the cards still show under it.
-14. **Corners are rounder the larger a thing is**: 16 for the view, 12 for a card, 8 for a
-    button, a field or a card's hollow, 6 for a plate in a hollow. What lies inside another
+14. **Tight hardware corners, sharper inside**: 6 for a view sheet, 4 for a card or panel, 3 for
+    a button, a field or a card's hollow, 2 for a plate in a hollow. What lies inside another
     thing is never rounder than it.
 15. **Words are plain and in sentence case.** Times are "12 min" and "2 h", not timestamps.
-16. **Two modes, and only the wall changes.** Light grey: the wall `#e4e6e2`, ink `#1f2421`,
-    white cards for what is not running. Dark: the wall `#181c1a`, the logo's paper
-    `#eeefec` as ink, cards for what is not running a step lighter than the wall
-    (`#262b28`). The colours of rule 2 and the navy view are the same in both. On the dark
-    wall raised things are lighter than the wall, shadows are black and stronger, and the
-    light along a card's top shows more than its shadow. The switches are at the foot of the
-    wall, at the right: "Notify me" and "Keep awake", then the mode; pressed in when on. The
-    window opens in the mode picked last (kept in `~/.config/heron/look`; switches turned off
-    in `~/.config/heron/switched-off`); before anything is picked, in the one the desktop prefers.
+16. **Two modes, and only the wall changes.** Day (Light grey): warm 1980s studio putty wall
+    `#e4e2d8`, ink `#1f2421`, warm paper cards `#f5f4ec` for what is not running. Night (Dark):
+    midnight studio slate wall `#161a20`, the logo's paper `#eeefec` as ink, elevated slate cards
+    `#242933` for what is not running. The colours of rule 2 and the navy view are the same in
+    both. On the dark wall raised things are lighter than the wall, shadows are black and
+    stronger, and the light along a card's top shows more than its shadow. The switches are at
+    the foot of the wall, at the right: "Notify me" and "Keep awake", then the mode; pressed in
+    when on. The window opens in the mode picked last (kept in `~/.config/heron/look`; switches
+    turned off in `~/.config/heron/switched-off`); before anything is picked, in the one the
+    desktop prefers.
 17. **Every distance is a step of four pixels**: 4, 8, 12, 16, 20, 24, 28 or 32, named once
     in `src/look.rs` (`S4` … `S32`) and used everywhere by name. Small lines of text are 20
     tall, so stacked lines keep the rhythm with no gap between them; a button is 32 tall.
@@ -220,15 +230,15 @@ in both.
     with the red dash when it ended by itself (a signal, an error, or never closed); the
     session that is open is navy. Its steps lie each in a hollow of their own, newest at the
     foot, unfolded by a click. Inside Usage, colours name programs, and a legend says which:
-    pink OMP, mint Claude Code. Each day is a bar of tinted glass, a piece per program
-    stacked on the last, 55 % of its colour at the top fading to 25 % at the floor, its top
-    edge the glass's bright rim; faint lines at a quarter, a half and three quarters of the
-    highest day. A list of models, folders or sessions is built like the rows of rule 19: a
-    name, a bar as long as its share of the list, the amount; a session's bar is in its
+    pink OMP, mint Claude Code, yellow Antigravity. Each day is a stack of **stepped LED bricks**
+    (`3 px` lit + `1 px` dark gap, bright cap brick on top) inside a recessed `WELL` screen, one
+    colour per program stacked on the last over pixel-dotted quarter lines. A list of models,
+    folders or sessions is built like the rows of rule 19: a name, a **segmented LED share bar**
+    (`look::bar`) as long as its share of the list, and the amount; a session's bar is in its
     program's colour, a model's or a folder's in the view's softer ink. A plan's limit is a
-    dial like the panel's, in the softer ink, and yellow when OMP warns that it is near (rule
-    2's yellow). Money is said as what it would cost "at API prices", and as paid only for a
-    provider the plans file (`~/.config/heron/plans`) says is paid per token; a plan's own
+    segmented LED dial like the panel's, in the softer ink, and yellow when OMP warns that it is
+    near (rule 2's yellow). Money is said as what it would cost "at API prices", and as paid only
+    for a provider the plans file (`~/.config/heron/plans`) says is paid per token; a plan's own
     price stands beside this month's sum, never added to it.
 
 22. **Changes is a view over the whole window**, like History: a files list on the left and one
@@ -257,6 +267,36 @@ in both.
     has 8 open." A sandbox's card says "3 sites" on a plate when it may reach only named sites,
     and its story lists each site it reached or was kept from, once: "reached pypi.org
     (https)", "blocked example.org (https): not on its list".
+
+24. **Studio is a toggled view over the whole window**, opened from the `Studio` button beside
+    `History` or with `heron --studio`. It stays off until opened (so the wall costs no extra
+    ticks or CPU while Studio is closed). Inside Studio, an 80s Japanese anime studio pixel-art
+    stage follows the window's light/dark mode as Day/Night lighting, shows each live agent as
+    its mascot sprite with idle breakroom routines, overlays a three-mode CCTV tracker (`Active
+    only`, `All`, `Off`) with a focus lens, and displays the locked agent's live
+    thinking summary or open question in a navy RPG typewriter dialogue box at the foot. Like a
+    virtual machine's screen, the pixel stage has colours of its own.
+
+    **The room is drawn at a whole-number scale**, three times its 320×180 in the window Heron
+    opens with, so that every pixel of a sprite is exactly as large as the next; a few rows
+    of empty floor and bare wall are cut where that does not quite fit. Only a canvas too
+    small for twice the room's size gets it stretched to fit, uneven pixels and all. Where
+    everything stands is written once, in `src/studio/room.rs`, for the drawing and the
+    walking alike: sprites keep to walkways that are clear of the furniture, a waking agent
+    included, and a visitor stands in front of a neighbour's desk, never on it. A sprite
+    turns to face the way it walks, and its walk is drawn every 60 ms. What stands on the
+    floor is drawn from the back of the room to the front by where its feet are, so that
+    whatever is behind something is hidden by it.
+
+    **The lens is the room drawn again**, around the agent the camera follows and twice as
+    large as the room; its header prints that number as it comes out of the two scales in
+    use, "FOCUS LOCK 2.0x". It lies in the free corner right of the front row, and moves to
+    the other corner only when its own subject walks through that one. A label never lies on
+    another label, on a tracked box, on an agent that stands or sits, on the lens or on the
+    camera's own corner texts, and the leader and the lines to the sandbox rack and the GPU
+    station find their way round all of those and round the desks. In the dialogue box the
+    mascot's colour and the colour of what the agent is doing are squares beside words in the
+    view's ink (rule 3), as in the panel's legends.
 
 ## Not allowed
 
@@ -374,12 +414,15 @@ uses": the views of rule 12 and the Markdown of rule 20.
 the weakest contrast, and the number of text sizes. It fails when one is broken. A shadow
 does not confuse it: a ground with some of the shadow's colour mixed in is still that
 ground. A view of a virtual machine shows that machine's screen, which has colours of its
-own: such a picture is measured with `--screen`. The pictures are taken of the real window
-with init-native's `tools/shot.py`, in the light grey mode, and the dark ones as
-`*-dark.png`. A state that needs clicks (a question, a refusal) is drawn by Iced's own
-simulator from real data at twice the size, and halved, four pixels into one, before it is
-measured, since the measurer counts in the window's own pixels. The ones it last passed on
-are in `pictures/`.
+own: such a picture is measured with `--screen`, and so is Studio (rule 24). The pictures are
+taken of the real window with init-native's `tools/shot.py`, in the light grey mode, and the
+dark ones as `*-dark.png`. A state that needs clicks (a question, a refusal) is drawn by
+Iced's own simulator from real data at twice the size, and halved, four pixels into one,
+before it is measured, since the measurer counts in the window's own pixels. Studio's states
+do not come on cue from real agents: `HERON_PICTURES=<folder> cargo test -p heron
+studio::pictures -- --ignored` stages pretend ones through the real simulation and draws the
+real view at the window's own size (`pictures/studio/`). The ones it last passed on are in
+`pictures/`.
 
 Eleven tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
 ink on every ground it is used on, in both modes, at rest, under the pointer, pressed and in
@@ -391,7 +434,12 @@ that the fold control folds a card without opening its view, and one that a dial
 card and that the card closes by Close or a click beside it, but not by a click on it; in
 `src/app/history_view.rs`, one that a session an agent on the wall writes is listed under
 "Now" in that agent's colour, and in navy once it is open; in `src/graph.rs`, one that no
-piece of a wave swings past its two samples.
+piece of a wave swings past its two samples, and one that a quiet lane is drawn closer and a
+busy one in full. Rule 24 has its own in `src/studio/`: one in `sim.rs` walks every routine
+from all six desks, the way back and a wake-up at every step, and fails if a sprite's box
+ever enters a furniture box or leaves the floor; `room.rs` holds every walkway against the
+furniture; `scene.rs` that the scale is a whole number and only spare rows are cut;
+`overlay.rs` that a label takes a free place and a line goes round a desk.
 On the navy panel, mint and pink are only ever drawn, never written, and the measurer leaves
 them out, also where they blend into the navy at a ring's soft edge; a window too short to
 show whole lines at its foot is measured without them. While a card stands open over the

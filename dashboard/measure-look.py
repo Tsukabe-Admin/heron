@@ -54,12 +54,12 @@ PALETTE = {
     "deep": (0x13, 0x22, 0x47),  # a removed line in a diff
     "rise": (0x3D, 0x55, 0x90),  # changed words on an added line in a diff
     "dial lit": (0x28, 0x40, 0x7A),  # a dial of the panel under the pointer
-    # Light grey: the wall, and the card of what is not running (and the button beside the main one).
-    "light grey": (0xE4, 0xE6, 0xE2),
-    "white": (0xFA, 0xFB, 0xF8),
-    # Dark: the same two.
-    "night": (0x18, 0x1C, 0x1A),
-    "dark card": (0x26, 0x2B, 0x28),
+    # Day workstation: warm 1980s studio putty wall and warm paper card.
+    "light grey": (0xE4, 0xE2, 0xD8),
+    "white": (0xF5, 0xF4, 0xEC),
+    # Night workstation: midnight studio slate wall and elevated hardware card.
+    "night": (0x16, 0x1A, 0x20),
+    "dark card": (0x24, 0x29, 0x33),
 }
 # A card's facts lie in a hollow: the card's colour mixed with this share of black.
 HOLLOW_FLOOR = 0.11
@@ -122,23 +122,39 @@ GAP = 20  # grey levels further apart than this are different strengths of ink
 NEXT_SIZE = 8 / 7  # a line this much taller than the last one is in the next text size
 MIN_CONTRAST = 4.5
 MAX_SIZES = 3
-# Colours that are only ever drawn on a ground, never written on it: on the navy panel, mint
-# and pink are the dials' rings and the waves (yellow is not here: it is also the words of a
-# link in a view). A thin ring can fall apart into small groups that look like letters.
-DRAWN = {"navy": ("mint", "pink")}
+# Colours that are only ever drawn on a ground, never written on it: on the navy panel and
+# recessed well, mint, pink, and yellow are the segmented LED dials, Pixel LED scope columns,
+# and stepped LED Usage bars (yellow is omitted on navy since links in views are yellow).
+DRAWN = {
+    "navy": ("mint", "pink"),
+    "well": ("mint", "pink", "yellow"),
+    "deep": ("mint", "pink", "yellow"),
+}
+GRID_COLOUR = (0x36, 0x4C, 0x7C)  # `look::GRID` dotted oscilloscope lines drawn on `well` / `deep`
 DRAWN_NEAR = 40  # an ink this close to a drawn colour is that colour, blended into its ground
-DRAWN_MOSTLY = 0.5  # or an ink that is this much of a drawn colour, the rest its ground
+DRAWN_MOSTLY = 0.5  # on navy, a drawn stroke blended with its ground
+DRAWN_LED_MIN = 0.12  # on well/deep, lower Pixel LED bricks fade down to ~14% alpha
 
 
-def drawn_on(ink, ground, colour):
+def drawn_on(ink, ground, colour, min_share=DRAWN_MOSTLY):
     """Whether `ink` is `colour` drawn on `ground`: near it, or a blend of the two that is
-    mostly `colour`, as the soft edge of a ring is where a bead breaks it."""
+    at least `min_share` of `colour`, as segmented rings and fading Pixel LED bricks are."""
     if max(abs(int(a) - b) for a, b in zip(ink, colour)) <= DRAWN_NEAR:
         return True
     toward = np.array(colour) - ground
     share = float(np.dot(np.array(ink) - ground, toward) / max(np.dot(toward, toward), 1))
     blend = ground + share * toward
-    return share >= DRAWN_MOSTLY and np.abs(np.array(ink) - blend).max() <= NEAR + 3
+    return min_share <= share <= 1.05 and np.abs(np.array(ink) - blend).max() <= NEAR + 6
+
+
+def is_scope_grid(ink, ground):
+    """Whether `ink` is a dotted oscilloscope `look::GRID` pixel (full or 45% alpha) on `well` or `deep`."""
+    if known(ground) not in ("well", "deep"):
+        return False
+    toward = np.array(GRID_COLOUR) - ground
+    share = float(np.dot(np.array(ink) - ground, toward) / max(np.dot(toward, toward), 1))
+    blend = ground + share * toward
+    return 0.40 <= share <= 1.08 and np.abs(np.array(ink) - blend).max() <= NEAR + 2
 
 
 def luminance(colour):
@@ -340,7 +356,12 @@ def measure(path, screen):
         tall_run = bottom - top + 1
         full = np.isin(labels[top : bottom + 1, left : right + 1], members).mean()
         is_word = len(members) >= 2 and tall_run >= WORD_TALL and right - left + 1 >= 4 * tall_run and full >= 0.2
-        if (len(members) < LETTERS and not is_word) or around.size == 0 or pictures[top : bottom + 1, left : right + 1].any():
+        if (
+            tall_run < 5
+            or (len(members) < LETTERS and not is_word)
+            or around.size == 0
+            or pictures[top : bottom + 1, left : right + 1].any()
+        ):
             continue
         on = int(np.bincount(around).argmax())
         ground = grounds[on][0]
@@ -351,8 +372,12 @@ def measure(path, screen):
         # ground or a sample of another colour standing in the same line.
         patch = picture[top : bottom + 1, left : right + 1][np.isin(labels[top : bottom + 1, left : right + 1], members)]
         strongest = patch[np.abs(patch - ground).sum(axis=-1).argmax()]
-        drawn_here = (PALETTE[colour] for colour in DRAWN.get(known(ground), ()))
-        if any(drawn_on(strongest, ground, colour) for colour in drawn_here):
+        ground_name = known(ground)
+        drawn_here = (PALETTE[colour] for colour in DRAWN.get(ground_name, ()))
+        min_share = DRAWN_LED_MIN if ground_name in ("well", "deep") else DRAWN_MOSTLY
+        if is_scope_grid(strongest, ground) or any(
+            drawn_on(strongest, ground, colour, min_share) for colour in drawn_here
+        ):
             continue
         texts.setdefault(on, []).append((tuple(int(c) for c in strongest), tuple(int(c) for c in ground)))
         if len(members) < LETTERS:

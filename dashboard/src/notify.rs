@@ -113,7 +113,7 @@ impl Watch {
                 }
                 continue;
             }
-            let Detail::Agent { asks, worker, pane, .. } = &item.detail else {
+            let Detail::Agent { asks, worker, .. } = &item.detail else {
                 continue;
             };
             let mut fresh = None;
@@ -147,14 +147,10 @@ impl Watch {
                         body: why.to_owned(),
                     })
                 }
-                // Only an agent in a terminal tab or one Heron started is known to wait for you
-                // when it is not at work: of another, that only means its processor is quiet.
+                // Only an agent whose waiting state Heron knows (one Heron started, one in a
+                // Tern tab, or Antigravity) notifies on idle; of another, quiet only means low CPU.
                 (None, Some(then), _)
-                    if then.at_work
-                        && !now.at_work
-                        && item.running
-                        && asks.is_empty()
-                        && (worker.is_some() || pane.is_some()) =>
+                    if then.at_work && !now.at_work && item.running && asks.is_empty() && item.knows_waiting() =>
                 {
                     let said = worker
                         .as_ref()
@@ -1032,5 +1028,41 @@ mod tests {
         assert!(t2.unwrap());
         assert!(!t1.join().unwrap().unwrap());
         assert_eq!(shown.lock().unwrap().get("a1").unwrap().number, 102);
+    }
+
+    #[test]
+    fn antigravity_desktop_conversation_notifies_when_turn_finishes() {
+        let mut watch = Watch::default();
+        let make = |active: bool| Item {
+            id: "antigravity:conv-1".to_owned(),
+            source: crate::model::Source::Process,
+            kind: crate::model::Kind::Agent,
+            isolation: crate::model::Isolation::Process,
+            name: "Adding Antigrav Support".to_owned(),
+            running: true,
+            started_by: "Antigravity".to_owned(),
+            owner: None,
+            uses: crate::model::Uses::default(),
+            now: if active { "working" } else { "waiting for you" }.to_owned(),
+            active,
+            since: Some(100),
+            detail: Detail::Agent {
+                harness: "antigravity".to_owned(),
+                pid: 0,
+                folder: Some("/home/u/heron".to_owned()),
+                pane: None,
+                session_file: None,
+                last_deed: None,
+                helpers: Vec::new(),
+                asks: Vec::new(),
+                worker: None,
+            },
+            ending: None,
+        };
+        let accepted = Accepted::default();
+        assert!(watch.news(&[make(true)], &[], &[], &accepted, 100).is_empty());
+        let notices = watch.news(&[make(false)], &[], &[], &accepted, 120);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].title, "Adding Antigrav Support waits for you");
     }
 }

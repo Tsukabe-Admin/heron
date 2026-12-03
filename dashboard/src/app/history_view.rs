@@ -914,8 +914,8 @@ impl App {
             Act::Open(key) => self.open_session(key, None),
             Act::OpenAt(key, offset) => self.open_session(key, Some(offset)),
             Act::Whole(harness, file) => {
-                self.leave_view();
                 self.open = Some(Open::History);
+                self.leave_view();
                 self.past.tab = Tab::Sessions;
                 let placed = self.reopen(Opened::new(None, Some((harness, file)), None, None));
                 Task::batch([self.enter_history(), placed])
@@ -1082,7 +1082,7 @@ impl App {
                     session_file,
                     ..
                 } => {
-                    let harness = Harness::from_key(harness);
+                    let harness = Harness::from_agent_harness(harness);
                     (harness.is_some() || session_file.is_some()).then(|| Writer {
                         item: item.id.clone(),
                         harness,
@@ -1350,7 +1350,7 @@ impl App {
                 folder: Some(folder),
                 session_file: None,
                 ..
-            } => *harness == session.harness.key() && *folder == session.folder,
+            } => Harness::from_agent_harness(harness) == Some(session.harness) && *folder == session.folder,
             _ => false,
         })
     }
@@ -1611,7 +1611,11 @@ impl App {
                 facts = facts.push(fact(count(more as u32, "more step matches", "more steps match"), ink));
             }
         }
-        let named = card_name(&session_title(session), square, width, 1.0, None);
+        let sprite = crate::studio::sprites::SpriteKind::for_agent(
+            session.harness.key(),
+            session.models.first().map(String::as_str),
+        );
+        let named = card_name(&session_title(session), square, width, 1.0, None, Some(sprite));
         card(
             column![named, look::sunk(facts, square)],
             square,
@@ -1833,7 +1837,16 @@ impl App {
                 }
             },
             None if session.resume().is_none() => {
-                why_not = Some("A helper of Claude Code has no session of its own to take up again.".to_owned());
+                why_not = Some(
+                    match (session.harness, session.started_by) {
+                        (Harness::Antigravity, StartedBy::Agent) => {
+                            "A helper of Antigravity has no session of its own to take up again."
+                        }
+                        (Harness::Antigravity, _) => "Open this conversation in Antigravity to continue it.",
+                        _ => "A helper of Claude Code has no session of its own to take up again.",
+                    }
+                    .to_owned(),
+                );
             }
             None if !opened.folder_there => {
                 why_not = Some(format!(
@@ -2009,8 +2022,11 @@ impl App {
             .folders
             .iter()
             .map(|spent| Line {
-                name: look::short_path(&spent.name),
-                typed: true,
+                name: match spent.name.is_empty() {
+                    true => "No workspace".to_owned(),
+                    false => look::short_path(&spent.name),
+                },
+                typed: !spent.name.is_empty(),
                 about: requests(spent.requests),
                 value: amount(&spent.usage),
                 amount: say(&spent.usage),
@@ -2109,7 +2125,7 @@ impl App {
         ]
         .spacing(look::S16);
         let how = format!(
-            "Costs are what OMP and Claude Code wrote down; Claude Code's are split by request at the prices of {}.",
+            "Costs are what OMP and Claude Code wrote down; Claude Code's and Antigravity's are priced per request at the prices of {}.",
             past::PRICES_CHECKED
         );
         column![figures, space().height(look::S8), said_softly(how)].into()
@@ -2200,10 +2216,11 @@ impl App {
     fn days<'a>(&'a self, figures: &'a Figures, room: f32) -> Element<'a, Message> {
         let money = self.past.money;
         let days = day_values(figures, money);
-        let mut totals = [0.0; 2];
+        let mut totals = [0.0; Harness::ALL.len()];
         for day in &days {
-            totals[0] += day.1[0];
-            totals[1] += day.1[1];
+            for (total, value) in totals.iter_mut().zip(day.1) {
+                *total += value;
+            }
         }
         let say = |value: f64| match money {
             true => dollars(value),
@@ -2218,13 +2235,18 @@ impl App {
             .align_y(Center)
             .into()
         });
-        let bars = canvas(Bars {
-            days: days.iter().map(|day| day.1).collect(),
-            cache: &self.past.bars,
-        })
+        let bars = container(
+            canvas(Bars {
+                days: days.iter().map(|day| day.1).collect(),
+                cache: &self.past.bars,
+            })
+            .width(Fill)
+            .height(DAYS_TALL),
+        )
+        .padding(look::S4)
         .width(room)
-        .height(DAYS_TALL);
-        let highest = days.iter().map(|day| day.1[0] + day.1[1]).fold(0.0, f64::max);
+        .style(look::scope_well);
+        let highest = days.iter().map(|day| day.1.iter().sum::<f64>()).fold(0.0, f64::max);
         let label = |at: usize| days.get(at).map(|day| short_date(&day.0)).unwrap_or_default();
         let mut ticks = Row::new();
         let last = days.len().saturating_sub(1);
@@ -2356,10 +2378,10 @@ fn plan_dial<'a>(dial: &Dial, now: SystemTime) -> Element<'a, Message> {
 }
 
 /// The days of the span with what each program used on each: money or tokens.
-fn day_values(figures: &Figures, money: bool) -> Vec<(String, [f64; 2])> {
-    let mut days: Vec<(String, [f64; 2])> = dates(figures.from, figures.now)
+fn day_values(figures: &Figures, money: bool) -> Vec<(String, [f64; Harness::ALL.len()])> {
+    let mut days: Vec<(String, [f64; Harness::ALL.len()])> = dates(figures.from, figures.now)
         .into_iter()
-        .map(|date| (date, [0.0; 2]))
+        .map(|date| (date, [0.0; Harness::ALL.len()]))
         .collect();
     for spent in &figures.days {
         let Some(program) = spent
@@ -2375,7 +2397,7 @@ fn day_values(figures: &Figures, money: bool) -> Vec<(String, [f64; 2])> {
         match days.iter_mut().find(|(date, _)| *date == spent.name) {
             Some((_, values)) => values[program] += value,
             None => {
-                let mut values = [0.0; 2];
+                let mut values = [0.0; Harness::ALL.len()];
                 values[program] = value;
                 days.push((spent.name.clone(), values));
             }
@@ -2471,11 +2493,11 @@ fn figures(index: &Index, span: Span, plans: Option<&Path>, agent: Option<&Path>
     })
 }
 
-/// The bars of the days: for each day a bar of tinted glass, a piece for each program
-/// stacked on the last, its top edge the glass's bright rim; faint lines at a quarter, a half
-/// and three quarters of the highest day, and along the floor.
+/// The bars of the days: for each day a stack of stepped LED bricks (3 px lit + 1 px dark gap),
+/// one colour per program stacked on the last with a bright cap brick on top; pixel-dotted lines
+/// at a quarter, a half and three quarters of the highest day, and along the floor.
 struct Bars<'a> {
-    days: Vec<[f64; 2]>,
+    days: Vec<[f64; Harness::ALL.len()]>,
     cache: &'a canvas::Cache,
 }
 
@@ -2492,41 +2514,47 @@ impl<Message> canvas::Program<Message> for Bars<'_> {
     ) -> Vec<canvas::Geometry> {
         vec![self.cache.draw(renderer, bounds.size(), |frame| {
             let size = frame.size();
-            let (top, bottom) = (DAYS_INSET, size.height - 1.0);
+            let (top, bottom) = (DAYS_INSET, (size.height - 2.0).max(DAYS_INSET + 4.0));
             for quarter in 0..4 {
-                let y = (bottom - (bottom - top) * quarter as f32 / 4.0).round() + 0.5;
-                let line = canvas::Path::line(Point::new(0.0, y), Point::new(size.width, y));
-                frame.stroke(&line, canvas::Stroke::default().with_color(look::GRID).with_width(1.0));
+                let y = (bottom - (bottom - top) * quarter as f32 / 4.0).round();
+                let mut gx = 2.0;
+                while gx < size.width - 2.0 {
+                    frame.fill_rectangle(Point::new(gx, y), Size::new(2.0, 1.0), look::GRID);
+                    gx += 6.0;
+                }
             }
-            let highest = self.days.iter().map(|day| day[0] + day[1]).fold(0.0, f64::max);
+            let highest = self.days.iter().map(|day| day.iter().sum::<f64>()).fold(0.0, f64::max);
             if highest <= 0.0 || self.days.is_empty() {
                 return;
             }
+            let pitch = 4.0;
+            let brick_h = 3.0;
             let slot = size.width / self.days.len() as f32;
-            let gap = (slot * 0.25).clamp(1.0, look::S8);
-            let wide = (slot - gap).max(1.0);
+            let gap = (slot * 0.25).clamp(2.0, look::S8);
+            let wide = (slot - gap).floor().max(2.0);
             for (at, day) in self.days.iter().enumerate() {
                 let x = (at as f32 * slot + gap / 2.0).round();
-                let mut floor = bottom + 0.5;
+                let mut floor = bottom.round();
                 for (value, colour) in day.iter().zip(PROGRAMS) {
-                    if *value <= 0.0 {
+                    if *value <= 0.0 || floor <= top {
                         continue;
                     }
-                    let tall = (((bottom - top) as f64) * value / highest) as f32;
-                    let crest = floor - tall.max(1.0);
-                    let body = canvas::Path::rectangle(Point::new(x, crest), Size::new(wide, floor - crest));
-                    let glass = canvas::gradient::Linear::new(Point::new(0.0, crest), Point::new(0.0, floor))
-                        .add_stop(0.0, colour.scale_alpha(0.55))
-                        .add_stop(1.0, colour.scale_alpha(0.25));
-                    frame.fill(&body, glass);
-                    let rim = canvas::Path::line(Point::new(x, crest + 0.75), Point::new(x + wide, crest + 0.75));
-                    frame.stroke(
-                        &rim,
-                        canvas::Stroke::default()
-                            .with_color(look::lighter(colour))
-                            .with_width(1.5),
-                    );
-                    floor = crest;
+                    let raw = (((bottom - top) as f64) * value / highest) as f32;
+                    let bricks = (raw / pitch).round().max(1.0) as usize;
+                    let bright = look::lighter(colour);
+                    let body = colour.scale_alpha(0.84);
+                    let mut top_drawn = floor;
+                    for step in 0..bricks {
+                        let y = floor - (step as f32 + 1.0) * pitch + 1.0;
+                        if y < top - 1.0 {
+                            break;
+                        }
+                        let is_cap = step + 1 == bricks || (y - pitch) < top - 1.0;
+                        let fill = if is_cap { bright } else { body };
+                        frame.fill_rectangle(Point::new(x, y), Size::new(wide, brick_h), fill);
+                        top_drawn = y;
+                    }
+                    floor = (top_drawn - 1.0).max(top);
                 }
             }
         })]
@@ -2705,11 +2733,15 @@ fn program_colour(harness: Harness) -> Color {
     PROGRAMS[Harness::ALL.iter().position(|&each| each == harness).unwrap_or(0) % PROGRAMS.len()]
 }
 
-/// Which program wrote the session in `file`: Claude Code keeps its sessions under `.claude`.
+/// Which program wrote the session in `file`: Antigravity transcripts live under
+/// `.gemini/antigravity*/brain`, Claude Code keeps its sessions under `.claude`, else OMP.
 fn harness_of(file: &Path) -> Harness {
-    match file.components().any(|part| part.as_os_str() == ".claude") {
-        true => Harness::Claude,
-        false => Harness::Omp,
+    if crate::sources::antigravity::is_transcript(&file.to_string_lossy()) {
+        Harness::Antigravity
+    } else if file.components().any(|part| part.as_os_str() == ".claude") {
+        Harness::Claude
+    } else {
+        Harness::Omp
     }
 }
 
@@ -3016,6 +3048,7 @@ pub fn model_name(model: &str) -> String {
 fn provider_name(provider: &str) -> String {
     match provider {
         "anthropic" => "Anthropic".to_owned(),
+        "antigravity" => "Antigravity".to_owned(),
         "deepseek" => "DeepSeek".to_owned(),
         "google" => "Google".to_owned(),
         "ollama" => "Ollama".to_owned(),
@@ -4045,5 +4078,65 @@ mod tests {
                 .is_none(),
             "stale Unfolded from opening1 overwrote opening2"
         );
+    }
+
+    #[test]
+    fn antigravity_sessions_and_usage_render_with_three_program_legend() {
+        let mut fixture = Fixture::new();
+        let ag_base = fixture.root.join(".gemini/antigravity");
+        let logs = ag_base.join("brain/conv-ui/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        fixtures::write(
+            &transcript,
+            &[
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-11-23T09:00:00Z","content":"<USER_REQUEST>\nCheck usage chart\n</USER_REQUEST>"}"#.into(),
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-23T09:00:05Z","model":"gemini-4-neon-xhigh","input_tokens":200000,"cache_read_tokens":500000,"output_tokens":10000,"content":"Chart verified."}"#.into(),
+            ],
+        );
+        let db_path = ag_base.join("conversation_summaries.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    workspace_uris TEXT NOT NULL,
+                    parent_conversation_id TEXT NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    not_fully_idle INTEGER NOT NULL,
+                    killed INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0)",
+                rusqlite::params!["conv-ui", "Antigravity Chart Check", r#"["file:///w"]"#],
+            )
+            .unwrap();
+        }
+        fixture.places.antigravity_dirs.push(ag_base);
+
+        assert_eq!(harness_of(&transcript), Harness::Antigravity);
+
+        let mut app = reading(&fixture, None);
+        open_history(&mut app);
+        assert!(shows(&app, "Antigravity Chart Check"));
+
+        let key = key_of(&app, "Antigravity Chart Check");
+        settle(&mut app, vec![Message::Past(Act::Open(key))]);
+        follow_once(&mut app);
+        assert!(shows(&app, "Open this conversation in Antigravity to continue it."));
+
+        settle(
+            &mut app,
+            vec![
+                Message::Past(Act::Tab(Tab::Usage)),
+                Message::Past(Act::UsageSpan(Span::All)),
+            ],
+        );
+        assert!(shows(&app, "Gemini 4 Neon Xhigh"));
+        assert!(shows(&app, "Antigravity, 1 request"));
     }
 }

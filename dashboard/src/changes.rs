@@ -865,14 +865,51 @@ struct SessionChanges {
     commits: Vec<AgentCommit>,
 }
 
-/// Reads an OMP session's `changes.jsonl` for the paths it touched, commits it made, and any
-/// edits that landed in `main_repo` instead of the agent's copy.
+/// Records one session-changed path into `result.own_paths` (or `result.escaped` if it landed
+/// in `main_repo` instead of the worktree copy).
+fn record_session_path(
+    raw: &str,
+    repo_top: Option<&Path>,
+    main_repo: Option<&Path>,
+    escaped_set: &mut HashSet<String>,
+    result: &mut SessionChanges,
+) {
+    // Strip OMP isolated helper worktree prefix `~/.omp/wt/<id>/m/` if present.
+    let stripped = strip_omp_wt(raw);
+    if let Some(top) = repo_top {
+        if let Ok(rel) = Path::new(stripped).strip_prefix(top) {
+            result.own_paths.insert(rel.to_string_lossy().into_owned());
+        } else if let Some(main) = main_repo
+            && main != top
+            && let Ok(rel) = Path::new(stripped).strip_prefix(main)
+        {
+            let rel = rel.to_string_lossy().into_owned();
+            if escaped_set.insert(rel.clone()) {
+                result.escaped.push(rel);
+            }
+        } else if !Path::new(stripped).is_absolute() {
+            result.own_paths.insert(stripped.to_owned());
+        }
+    } else {
+        result.own_paths.insert(stripped.to_owned());
+    }
+}
+
+/// Reads an agent session's change log (`changes.jsonl` for OMP, or edit/write tool calls in
+/// `transcript.jsonl` for Antigravity) for the paths it touched, commits it made, and any edits
+/// that landed in `main_repo` instead of the agent's copy.
 fn read_session_changes(session_file: &str, repo_top: Option<&Path>, main_repo: Option<&Path>) -> SessionChanges {
     let mut result = SessionChanges::default();
+    let mut escaped_set = HashSet::new();
+    if crate::sources::antigravity::is_transcript(session_file) {
+        for raw in crate::sources::antigravity::changed_files(session_file) {
+            record_session_path(&raw, repo_top, main_repo, &mut escaped_set, &mut result);
+        }
+        return result;
+    }
     let Ok(text) = fs::read_to_string(omp::deeds_file(session_file)) else {
         return result;
     };
-    let mut escaped_set = HashSet::new();
     for line in text.lines() {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -882,25 +919,7 @@ fn read_session_changes(session_file: &str, repo_top: Option<&Path>, main_repo: 
                 let Some(raw) = value.get("path").and_then(serde_json::Value::as_str) else {
                     continue;
                 };
-                // Strip OMP isolated helper worktree prefix `~/.omp/wt/<id>/m/` if present.
-                let stripped = strip_omp_wt(raw);
-                if let Some(top) = repo_top {
-                    if let Ok(rel) = Path::new(stripped).strip_prefix(top) {
-                        result.own_paths.insert(rel.to_string_lossy().into_owned());
-                    } else if let Some(main) = main_repo
-                        && main != top
-                        && let Ok(rel) = Path::new(stripped).strip_prefix(main)
-                    {
-                        let rel = rel.to_string_lossy().into_owned();
-                        if escaped_set.insert(rel.clone()) {
-                            result.escaped.push(rel);
-                        }
-                    } else if !Path::new(stripped).is_absolute() {
-                        result.own_paths.insert(stripped.to_owned());
-                    }
-                } else {
-                    result.own_paths.insert(stripped.to_owned());
-                }
+                record_session_path(raw, repo_top, main_repo, &mut escaped_set, &mut result);
             }
             Some("commit") => {
                 if let Some(sha) = value.get("sha").and_then(serde_json::Value::as_str) {

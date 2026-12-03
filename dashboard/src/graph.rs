@@ -1,11 +1,14 @@
 //! The drawings of the panel at the top of the wall: how busy the processor and the graphics
-//! cards were, as waves of tinted glass, over the last five minutes or over a longer span (and
-//! then how full their memories were too), and how full a memory is, as a dial. The waves are
-//! kept in a cache and drawn again only when a new sample has come.
+//! cards were, as separate horizontal Pixel LED lanes (one strip per device so traces never
+//! overlap or muddy each other) over the last five minutes or a longer span, and how full a
+//! memory is, as a segmented LED dial. A "how busy" lane that stayed low is drawn closer, and
+//! says so. The graphs are kept in a cache and drawn again only when a new sample has come.
 
 use iced::{
-    Color, Point, Radians, Rectangle, Renderer, Theme, mouse,
-    widget::canvas::{self, Cache, Frame, Geometry, LineCap, LineJoin, Path, Stroke, gradient::Linear, path},
+    Color, Point, Rectangle, Renderer, Size, Theme,
+    alignment::{Horizontal, Vertical},
+    mouse,
+    widget::canvas::{self, Cache, Frame, Geometry, LineCap, LineJoin, Path, Stroke, Text},
 };
 
 use crate::{
@@ -14,17 +17,26 @@ use crate::{
     samples::Series,
 };
 
-/// How many samples the width of the waves holds: five minutes, one every two seconds.
+/// How many samples the width of the live graph holds: five minutes, one every two seconds.
 pub const SAMPLES: usize = 150;
-/// Room kept free around the waves for the bead on the newest value.
-const INSET: f32 = 5.0;
-/// How far apart the points of a wave over a longer span lie at least, in pixels: its minutes
-/// are thinned to as many as fit.
-const SPACING: f32 = 4.0;
-/// How thick a dial's ring is: thin enough to leave room inside for the number.
-const RING: f32 = 6.0;
+/// Left margin inside the scope canvas reserved for the colour bar + device tag (`CPU`, `Card 0`).
+pub const LANE_LEFT: f32 = 68.0;
+/// Right margin inside the scope canvas reserved for the live `%` readout (`100%`).
+pub const LANE_RIGHT: f32 = 42.0;
+/// Vertical gap between adjacent device lanes.
+const LANE_GAP: f32 = 4.0;
+/// Horizontal pitch of each Pixel LED column (4 px lit brick + 2 px dark gap).
+const LED_COL_PITCH: f32 = 6.0;
+const LED_COL_WIDTH: f32 = 4.0;
+/// Vertical pitch of each stacked LED brick (2 px lit brick + 1 px dark gap).
+const LED_ROW_PITCH: f32 = 3.0;
+const LED_ROW_HEIGHT: f32 = 2.0;
+/// How thick a dial's segmented LED ring is: crisp enough to leave clear room inside.
+const RING: f32 = 6.5;
+/// Number of discrete radial LED blocks around a 270° memory dial.
+const DIAL_SEGMENTS: usize = 20;
 
-/// How busy each of `traces` was, as overlapping waves, the newest value at the right edge.
+/// How busy each of `traces` was over the last five minutes, one Pixel LED lane per device.
 pub struct Waves<'a> {
     pub traces: &'a [Trace],
     pub cache: &'a Cache,
@@ -35,20 +47,40 @@ impl<Message> canvas::Program<Message> for Waves<'_> {
 
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         vec![self.cache.draw(renderer, bounds.size(), |frame| {
-            grid(frame);
-            for trace in self.traces {
-                wave(frame, &trace.percent, look::trace_colour(trace.card));
-            }
+            let plot_w = (frame.size().width - LANE_LEFT - LANE_RIGHT - 4.0).max(LED_COL_PITCH);
+            let cols = ((plot_w / LED_COL_PITCH).floor() as usize).max(2);
+            let lanes: Vec<Lane> = self
+                .traces
+                .iter()
+                .map(|trace| {
+                    let label = match trace.card {
+                        Some(index) => format!("Card {index}"),
+                        None => "CPU".to_owned(),
+                    };
+                    let latest = trace.percent.last().map(|&v| format!("{v}%"));
+                    let bins = live_bins(&trace.percent, cols);
+                    Lane {
+                        label,
+                        colour: look::trace_colour(trace.card),
+                        latest,
+                        bins,
+                        highlight_newest: true,
+                        close_range: true,
+                    }
+                })
+                .collect();
+            draw_lanes(frame, &lanes);
         })]
     }
 }
 
-/// How busy or how full each of `series` was over a span longer than five minutes, as
-/// overlapping waves like those of the last five minutes, thinned to the width. Where nothing
-/// was recorded a wave has a gap. Each wave is in the colour of what it is of: pink the
-/// processor or the PC's memory, then a colour for each card by its number.
+/// How busy or how full each of `series` was over a span longer than five minutes, one Pixel LED
+/// lane per device. Where nothing was recorded, columns stay dark.
 pub struct Stretch<'a> {
     pub series: &'a [Series],
+    pub primary_label: &'static str,
+    /// A lane that stayed low may be drawn closer: for how busy, never for how full.
+    pub close_range: bool,
     pub cache: &'a Cache,
 }
 
@@ -57,114 +89,228 @@ impl<Message> canvas::Program<Message> for Stretch<'_> {
 
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         vec![self.cache.draw(renderer, bounds.size(), |frame| {
-            grid(frame);
-            for series in self.series {
-                let colour = look::trace_colour(series.card);
-                stretch(frame, &series.values, colour);
-            }
+            let plot_w = (frame.size().width - LANE_LEFT - LANE_RIGHT - 4.0).max(LED_COL_PITCH);
+            let cols = ((plot_w / LED_COL_PITCH).floor() as usize).max(2);
+            let lanes: Vec<Lane> = self
+                .series
+                .iter()
+                .map(|series| {
+                    let label = match series.card {
+                        Some(index) => format!("Card {index}"),
+                        None => self.primary_label.to_owned(),
+                    };
+                    let latest = series
+                        .values
+                        .iter()
+                        .rev()
+                        .flatten()
+                        .next()
+                        .map(|v| format!("{:.0}%", v.clamp(0.0, 100.0)));
+                    let bins = thinned(&series.values, cols);
+                    let highlight_newest = bins.last().is_some_and(Option::is_some);
+                    Lane {
+                        label,
+                        colour: look::trace_colour(series.card),
+                        latest,
+                        bins,
+                        highlight_newest,
+                        close_range: self.close_range,
+                    }
+                })
+                .collect();
+            draw_lanes(frame, &lanes);
         })]
     }
 }
 
-/// Faint lines at no work, a quarter, a half and three quarters busy, so that the waves stand
-/// on a floor.
-fn grid(frame: &mut Frame) {
-    let size = frame.size();
-    let (top, bottom) = (INSET, size.height - INSET);
-    for quarter in 0..4 {
-        let y = (bottom - (bottom - top) * quarter as f32 / 4.0).round() + 0.5;
-        let line = Path::line(Point::new(0.0, y), Point::new(size.width, y));
-        frame.stroke(&line, Stroke::default().with_color(look::GRID).with_width(1.0));
+struct Lane {
+    label: String,
+    colour: Color,
+    latest: Option<String>,
+    bins: Vec<Option<f32>>,
+    highlight_newest: bool,
+    /// Whether it may be drawn closer when everything in it is low.
+    close_range: bool,
+}
+
+/// The least height of a lane that has room for its range under its name.
+const CLOSE_RANGE_LANE: f32 = 34.0;
+
+/// What a lane's full height stands for, in percent, when its highest column is `peak`: a
+/// quarter or a half where everything fits under that with a little room to spare, so that
+/// a quiet device still shows what it does; else all of it.
+fn range_for(peak: f32) -> f32 {
+    if peak <= 22.0 {
+        25.0
+    } else if peak <= 45.0 {
+        50.0
+    } else {
+        100.0
     }
 }
 
-/// One wave of the last five minutes: a piece of glass through the values evened out, a sample
-/// every two seconds, the newest at the right edge with its bead.
-fn wave(frame: &mut Frame, percent: &[u8], colour: Color) {
-    if percent.len() < 2 {
-        return;
+/// Maps live 2-second samples onto `cols` LED columns (newest on the right).
+fn live_bins(percent: &[u8], cols: usize) -> Vec<Option<f32>> {
+    if percent.is_empty() || cols == 0 {
+        return vec![None; cols];
     }
-    let size = frame.size();
-    let (top, bottom, right) = (INSET, size.height - INSET, size.width - INSET);
-    let step = right / (SAMPLES - 1) as f32;
-    let first = SAMPLES.saturating_sub(percent.len());
-    let points: Vec<Point> = smoothed(percent)
-        .into_iter()
-        .enumerate()
-        .map(|(at, value)| {
-            let x = (first + at) as f32 * step;
-            Point::new(x, bottom - (bottom - top) * value / 100.0)
-        })
-        .collect();
-    glass(frame, &points, colour, true);
-}
-
-/// The waves of one thing over a longer span: its minutes thinned to the width, and a piece of
-/// glass for each stretch of them in which something was recorded. A lone point is a short
-/// flat piece as wide as the space between two points. The bead is on the newest value when
-/// that is at the right edge. The values are not evened out: each is already a mean.
-fn stretch(frame: &mut Frame, values: &[Option<f32>], colour: Color) {
-    let size = frame.size();
-    let (top, bottom, right) = (INSET, size.height - INSET, size.width - INSET);
-    let values = thinned(values, (right / SPACING) as usize + 1);
-    if values.len() < 2 {
-        return;
-    }
-    let step = right / (values.len() - 1) as f32;
-    let height = |value: f32| bottom - (bottom - top) * value.clamp(0.0, 100.0) / 100.0;
-    for (start, run) in runs(&values) {
-        let mut points: Vec<Point> = (start..)
-            .zip(&run)
-            .map(|(at, &value)| Point::new(at as f32 * step, height(value)))
-            .collect();
-        if let [lone] = points[..] {
-            points = vec![
-                Point::new((lone.x - step / 2.0).max(0.0), lone.y),
-                Point::new((lone.x + step / 2.0).min(right), lone.y),
-            ];
+    let smooth = smoothed(percent);
+    let first_sample = SAMPLES.saturating_sub(smooth.len());
+    let mut bins = vec![None; cols];
+    for (col, slot) in bins.iter_mut().enumerate() {
+        let sample_pos = if cols > 1 {
+            (col as f32 / (cols - 1) as f32) * (SAMPLES - 1) as f32
+        } else {
+            (SAMPLES - 1) as f32
+        };
+        if sample_pos + 0.5 < first_sample as f32 {
+            continue;
         }
-        glass(frame, &points, colour, start + run.len() == values.len());
+        let local = (sample_pos - first_sample as f32).clamp(0.0, (smooth.len() - 1) as f32);
+        let lo = local.floor() as usize;
+        let hi = (lo + 1).min(smooth.len() - 1);
+        let frac = local - lo as f32;
+        *slot = Some(smooth[lo] + (smooth[hi] - smooth[lo]) * frac);
     }
+    bins
 }
 
-/// One piece of tinted glass through `points`, two or more: a smooth line; under it a body in
-/// the wave's colour, clear enough to see the other waves through, strongest near the line and
-/// fading to nothing at the floor; a soft sheen just under the line, where the light it catches
-/// shows inside the glass; the line itself as the bright rim of the glass; and, with `bead`, a
-/// bead on the newest value. No glow: nothing is drawn outside the glass.
-fn glass(frame: &mut Frame, points: &[Point], colour: Color, bead: bool) {
-    let bottom = frame.size().height - INSET;
-    let (oldest, newest) = (points[0], points[points.len() - 1]);
-    let line = Path::new(|builder| curve(builder, points));
-    let stroke = |width: f32, colour: Color| Stroke {
-        line_join: LineJoin::Round,
-        ..Stroke::default()
-            .with_color(colour)
-            .with_width(width)
-            .with_line_cap(LineCap::Round)
-    };
-    let body = Path::new(|builder| {
-        curve(builder, points);
-        builder.line_to(Point::new(newest.x, bottom));
-        builder.line_to(Point::new(oldest.x, bottom));
-        builder.close();
-    });
-    let crest = points.iter().map(|point| point.y).fold(bottom, f32::min);
-    let fade = Linear::new(Point::new(0.0, crest), Point::new(0.0, bottom))
-        .add_stop(0.0, colour.scale_alpha(0.40))
-        .add_stop(1.0, colour.scale_alpha(0.04));
-    frame.fill(&body, fade);
-    let lower: Vec<Point> = points
-        .iter()
-        .map(|point| Point::new(point.x, (point.y + 3.0).min(bottom)))
-        .collect();
-    let sheen = Path::new(|builder| curve(builder, &lower));
-    frame.stroke(&sheen, stroke(5.0, Color::WHITE.scale_alpha(0.10)));
-    frame.stroke(&line, stroke(1.5, look::lighter(colour)));
-    if bead {
-        let bead = Path::circle(newest, 3.5);
-        frame.fill(&bead, look::lighter(colour));
-        frame.stroke(&bead, stroke(1.5, Color::WHITE.scale_alpha(0.85)));
+/// Draws stacked horizontal Pixel LED lanes: left colour bar + label, recessed `DEEP` track with
+/// dotted 50% midline and pure single-colour Pixel LED bricks, and right-aligned `%` readout.
+fn draw_lanes(frame: &mut Frame, lanes: &[Lane]) {
+    if lanes.is_empty() {
+        return;
+    }
+    let size = frame.size();
+    let count = lanes.len();
+    let pad_y = 2.0;
+    let total_gaps = LANE_GAP * (count.saturating_sub(1)) as f32;
+    let lane_h = ((size.height - 2.0 * pad_y - total_gaps) / count as f32)
+        .floor()
+        .max(16.0);
+    let plot_left = LANE_LEFT;
+    let plot_right = (size.width - LANE_RIGHT).max(plot_left + LED_COL_WIDTH + 4.0);
+    let plot_w = plot_right - plot_left;
+
+    for (idx, lane) in lanes.iter().enumerate() {
+        let y0 = (pad_y + idx as f32 * (lane_h + LANE_GAP)).round();
+        let mid_y = (y0 + lane_h * 0.5).round();
+
+        // What the lane's full height stands for: all of it, or less for a quiet device.
+        let full = if lane.close_range && lane_h >= CLOSE_RANGE_LANE {
+            range_for(
+                lane.bins
+                    .iter()
+                    .flatten()
+                    .fold(0.0, |peak: f32, &value| peak.max(value)),
+            )
+        } else {
+            100.0
+        };
+
+        // Left colour indicator bar + monospace device tag (`CPU`, `RAM`, `Card 0`, `Card 1`),
+        // and under the tag the lane's range where that is not the whole: "to 25%".
+        let bar_h = (lane_h - 10.0).clamp(8.0, 14.0).round();
+        let bar_y = (mid_y - bar_h * 0.5).round();
+        frame.fill_rectangle(Point::new(4.0, bar_y), Size::new(4.0, bar_h), lane.colour);
+        let tag = |content: String, y: f32, color: Color| Text {
+            content,
+            position: Point::new(12.0, y),
+            color,
+            size: look::SMALL.into(),
+            font: look::MONO,
+            align_x: Horizontal::Left.into(),
+            align_y: Vertical::Center,
+            ..Text::default()
+        };
+        if full < 100.0 {
+            frame.fill_text(tag(lane.label.clone(), mid_y - 8.0, look::ON_VIEW_SOFT));
+            frame.fill_text(tag(format!("to {full:.0}%"), mid_y + 9.0, look::ON_VIEW));
+        } else {
+            frame.fill_text(tag(lane.label.clone(), mid_y, look::ON_VIEW_SOFT));
+        }
+
+        // Recessed dark LED strip track strictly inside `plot_left..plot_right`.
+        frame.fill_rectangle(Point::new(plot_left, y0), Size::new(plot_w, lane_h), look::DEEP);
+
+        // Dotted 50% midline and subtle vertical time ticks inside the lane track.
+        let dot_h = look::GRID;
+        let mut gx = plot_left + 2.0;
+        while gx < plot_right - 2.0 {
+            frame.fill_rectangle(Point::new(gx, mid_y), Size::new(2.0, 1.0), dot_h);
+            gx += 6.0;
+        }
+        let dot_v = look::GRID.scale_alpha(0.45);
+        for div in 1..4 {
+            let vx = (plot_left + plot_w * div as f32 / 4.0).round();
+            let mut vy = y0 + 2.0;
+            while vy < y0 + lane_h - 2.0 {
+                frame.fill_rectangle(Point::new(vx, vy), Size::new(1.0, 2.0), dot_v);
+                vy += 5.0;
+            }
+        }
+
+        // Stacked Pixel LED bricks for this device only — zero overlap with any other device.
+        let inner_top = y0 + 2.0;
+        let inner_bottom = (y0 + lane_h - 2.0).max(inner_top + LED_ROW_PITCH);
+        let rows = (((inner_bottom - inner_top) / LED_ROW_PITCH).floor() as usize).max(1);
+        let usable_w = (plot_w - 4.0).max(LED_COL_WIDTH);
+        let pitch = if lane.bins.len() > 1 {
+            ((usable_w - LED_COL_WIDTH) / (lane.bins.len() - 1) as f32).max(2.0)
+        } else {
+            LED_COL_PITCH
+        };
+        let brick_w = (pitch - 2.0).clamp(2.0, LED_COL_WIDTH).floor();
+        let bright = look::lighter(lane.colour);
+        let base_tick = lane.colour.scale_alpha(0.32);
+        let last_present = lane.bins.iter().rposition(Option::is_some);
+
+        for (col, value) in lane.bins.iter().enumerate() {
+            let Some(pct) = *value else { continue };
+            let pct = pct.clamp(0.0, 100.0);
+            let x = (plot_left + 2.0 + col as f32 * pitch).round();
+            if pct < 0.5 {
+                // Dim 1 px baseline tick distinguishes live `0%` readings from offline dark gaps.
+                frame.fill_rectangle(
+                    Point::new(x, (inner_bottom - 1.0).round()),
+                    Size::new(brick_w, 1.0),
+                    base_tick,
+                );
+                continue;
+            }
+            let lit_rows = (((pct / full) * rows as f32).round().max(1.0) as usize).min(rows);
+            let top_row = lit_rows - 1;
+            for row in 0..lit_rows {
+                let y = (inner_bottom - (row as f32 + 1.0) * LED_ROW_PITCH).round();
+                if y < inner_top - 1.0 {
+                    break;
+                }
+                let brick_colour = if row == top_row {
+                    if lane.highlight_newest && Some(col) == last_present {
+                        look::PAPER
+                    } else {
+                        bright
+                    }
+                } else {
+                    let depth = (top_row - row) as f32 / lit_rows.max(1) as f32;
+                    let alpha = (0.82 * (1.0 - depth * 0.55) + 0.16).clamp(0.20, 0.88);
+                    lane.colour.scale_alpha(alpha)
+                };
+                frame.fill_rectangle(Point::new(x, y), Size::new(brick_w, LED_ROW_HEIGHT), brick_colour);
+            }
+        }
+
+        // Right-aligned live `%` readout in full contrast paper ink.
+        frame.fill_text(Text {
+            content: lane.latest.clone().unwrap_or_else(|| "—".to_owned()),
+            position: Point::new(size.width - 4.0, mid_y),
+            color: look::ON_VIEW,
+            size: look::SMALL.into(),
+            font: look::MONO,
+            align_x: Horizontal::Right.into(),
+            align_y: Vertical::Center,
+            ..Text::default()
+        });
     }
 }
 
@@ -188,21 +334,8 @@ pub fn thinned(values: &[Option<f32>], points: usize) -> Vec<Option<f32>> {
         .collect()
 }
 
-/// The stretches of `values` with no gap in them: where each starts, and its values.
-fn runs(values: &[Option<f32>]) -> Vec<(usize, Vec<f32>)> {
-    let mut runs: Vec<(usize, Vec<f32>)> = Vec::new();
-    for (at, value) in values.iter().enumerate() {
-        match (value, runs.last_mut()) {
-            (None, _) => {}
-            (Some(value), Some((start, run))) if *start + run.len() == at => run.push(*value),
-            (Some(value), _) => runs.push((at, vec![*value])),
-        }
-    }
-    runs
-}
-
 /// The values evened out for drawing: each one the weighted mean of itself and the two samples
-/// on either side (1, 4, 6, 4, 1), so that the line has no jag from one sample to the next. The
+/// on either side (1, 4, 6, 4, 1), so that the columns breathe smoothly without jitter. The
 /// legend keeps the true newest value.
 fn smoothed(percent: &[u8]) -> Vec<f32> {
     const WEIGHTS: [f32; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
@@ -220,60 +353,8 @@ fn smoothed(percent: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// A smooth line through `points`, which lie the same distance apart from left to right.
-fn curve(builder: &mut path::Builder, points: &[Point]) {
-    builder.move_to(points[0]);
-    for ((first, second), to) in handles(points).into_iter().zip(&points[1..]) {
-        builder.bezier_curve_to(first, second, *to);
-    }
-}
-
-/// The two handles of each piece of a monotone cubic through `points` (Fritsch and Carlson):
-/// the slope at each point is the mean of the slopes on either side, flat where the line turns,
-/// and cut down where it would make the piece swing past its ends. So each piece stays between
-/// the heights of its two points: the line never dips below no work or rises above all, and has
-/// no kinks.
-fn handles(points: &[Point]) -> Vec<(Point, Point)> {
-    let last = points.len() - 1;
-    let slopes: Vec<f32> = points
-        .windows(2)
-        .map(|pair| (pair[1].y - pair[0].y) / (pair[1].x - pair[0].x))
-        .collect();
-    let mut tangents: Vec<f32> = (0..=last)
-        .map(|at| match at {
-            0 => slopes[0],
-            at if at == last => slopes[last - 1],
-            at if slopes[at - 1] * slopes[at] <= 0.0 => 0.0,
-            at => (slopes[at - 1] + slopes[at]) / 2.0,
-        })
-        .collect();
-    for at in 0..last {
-        if slopes[at] == 0.0 {
-            tangents[at] = 0.0;
-            tangents[at + 1] = 0.0;
-            continue;
-        }
-        let (a, b) = (tangents[at] / slopes[at], tangents[at + 1] / slopes[at]);
-        let length = a.hypot(b);
-        if length > 3.0 {
-            tangents[at] = 3.0 / length * a * slopes[at];
-            tangents[at + 1] = 3.0 / length * b * slopes[at];
-        }
-    }
-    (0..last)
-        .map(|at| {
-            let (from, to) = (points[at], points[at + 1]);
-            let third = (to.x - from.x) / 3.0;
-            (
-                Point::new(from.x + third, from.y + tangents[at] * third),
-                Point::new(to.x - third, to.y - tangents[at + 1] * third),
-            )
-        })
-        .collect()
-}
-
-/// A dial: a ring three quarters round, open at the foot, filled in `colour` for `share`
-/// of it, from 0 to 1, with a knob at the end.
+/// A segmented LED dial: 20 radial LED blocks spanning 270° (open at the foot), filled in
+/// `colour` for `share` of it (0 to 1), with a bright active tip segment and peak marker.
 pub struct Ring {
     pub share: f32,
     pub colour: Color,
@@ -285,34 +366,94 @@ impl<Message> canvas::Program<Message> for Ring {
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let center = frame.center();
-        let radius = bounds.width.min(bounds.height) / 2.0 - RING;
-        let arc = |from: f32, to: f32| {
-            Path::new(|builder| {
-                builder.arc(path::Arc {
-                    center,
-                    radius,
-                    start_angle: Radians(from.to_radians()),
-                    end_angle: Radians(to.to_radians()),
-                });
-            })
+        let outer = (bounds.width.min(bounds.height) / 2.0 - 2.5).max(8.0);
+        let inner = (outer - RING).max(4.0);
+        let share = self.share.clamp(0.0, 1.0);
+        let lit = if share > 0.0 {
+            ((share * DIAL_SEGMENTS as f32).round() as usize).clamp(1, DIAL_SEGMENTS)
+        } else {
+            0
         };
-        let ring = |colour: Color| {
-            Stroke::default()
-                .with_color(colour)
-                .with_width(RING)
-                .with_line_cap(LineCap::Round)
-        };
+        let tick_width = (outer * 0.13).clamp(2.4, 3.6);
+        let bright = look::lighter(self.colour);
+
         // Angles are clockwise from the right: 135° is the foot on the left, 405° on the right.
-        let end = 135.0 + 270.0 * self.share.clamp(0.0, 1.0);
-        frame.stroke(&arc(135.0, 405.0), ring(look::WELL));
-        if end > 136.0 {
-            frame.stroke(&arc(135.0, end), ring(self.colour));
+        for i in 0..DIAL_SEGMENTS {
+            let deg = 135.0 + 270.0 * (i as f32 / (DIAL_SEGMENTS - 1) as f32);
+            let rad = deg.to_radians();
+            let (cos, sin) = (rad.cos(), rad.sin());
+            let from = Point::new(center.x + inner * cos, center.y + inner * sin);
+            let to = Point::new(center.x + outer * cos, center.y + outer * sin);
+            let seg_colour = if i < lit {
+                if i + 1 == lit { bright } else { self.colour }
+            } else {
+                look::WELL
+            };
+            frame.stroke(
+                &Path::line(from, to),
+                Stroke::default()
+                    .with_color(seg_colour)
+                    .with_width(tick_width)
+                    .with_line_cap(LineCap::Butt),
+            );
+            if lit > 0 && i + 1 == lit {
+                // Crisp white/paper outer peak cap on the active LED segment.
+                let tip_from = Point::new(center.x + (outer - 1.8) * cos, center.y + (outer - 1.8) * sin);
+                let tip_to = Point::new(center.x + (outer + 0.8) * cos, center.y + (outer + 0.8) * sin);
+                frame.stroke(
+                    &Path::line(tip_from, tip_to),
+                    Stroke::default()
+                        .with_color(look::PAPER)
+                        .with_width(tick_width)
+                        .with_line_cap(LineCap::Butt),
+                );
+            }
         }
-        let knob = Point::new(
-            center.x + radius * end.to_radians().cos(),
-            center.y + radius * end.to_radians().sin(),
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Crisp 8 px CCTV corner reticle ticks overlaid on active (`AtWork`) and asking (`Asks`) cards,
+/// echoing Heron Studio's live tracking boxes without adding clutter to quiet cards.
+pub struct CctvCorners {
+    pub of: Square,
+}
+
+impl<Message> canvas::Program<Message> for CctvCorners {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, theme: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let inset = 4.0;
+        let len = 8.0;
+        let thick = 1.5;
+        let colour = match self.of {
+            Square::AtWork => look::lighter(look::MINT).scale_alpha(0.72),
+            Square::Asks => look::card_ink(self.of, theme).scale_alpha(0.75),
+            _ => return vec![frame.into_geometry()],
+        };
+        // Top-left
+        frame.fill_rectangle(Point::new(inset, inset), Size::new(len, thick), colour);
+        frame.fill_rectangle(Point::new(inset, inset), Size::new(thick, len), colour);
+        // Top-right
+        frame.fill_rectangle(Point::new(w - inset - len, inset), Size::new(len, thick), colour);
+        frame.fill_rectangle(Point::new(w - inset - thick, inset), Size::new(thick, len), colour);
+        // Bottom-left
+        frame.fill_rectangle(Point::new(inset, h - inset - thick), Size::new(len, thick), colour);
+        frame.fill_rectangle(Point::new(inset, h - inset - len), Size::new(thick, len), colour);
+        // Bottom-right
+        frame.fill_rectangle(
+            Point::new(w - inset - len, h - inset - thick),
+            Size::new(len, thick),
+            colour,
         );
-        frame.fill(&Path::circle(knob, RING / 2.0 + 1.5), look::PAPER);
+        frame.fill_rectangle(
+            Point::new(w - inset - thick, h - inset - len),
+            Size::new(thick, len),
+            colour,
+        );
         vec![frame.into_geometry()]
     }
 }
@@ -342,11 +483,11 @@ impl<Message> canvas::Program<Message> for Chevron {
             builder.line_to(last);
         });
         let stroke = Stroke {
-            line_join: LineJoin::Round,
+            line_join: LineJoin::Miter,
             ..Stroke::default()
                 .with_color(look::card_ink(self.of, theme))
                 .with_width(2.0)
-                .with_line_cap(LineCap::Round)
+                .with_line_cap(LineCap::Butt)
         };
         frame.stroke(&mark, stroke);
         vec![frame.into_geometry()]
@@ -357,29 +498,34 @@ impl<Message> canvas::Program<Message> for Chevron {
 mod tests {
     use super::*;
 
-    /// A spike from nothing to all and back, as the cards make when a model answers: the line
-    /// through it must stay on or above the floor and under the top, which a plain smooth
-    /// curve does not (it dips below the floor beside a spike).
     #[test]
-    fn the_waves_never_swing_past_their_samples() {
+    fn smoothed_samples_stay_within_zero_to_hundred_on_spikes() {
         let percent = [0, 0, 100, 0, 0, 3, 97, 2, 60, 61, 0, 100, 100, 0];
-        let (top, bottom) = (5.0, 127.0);
-        let points: Vec<Point> = smoothed(&percent)
-            .into_iter()
-            .enumerate()
-            .map(|(at, value)| Point::new(at as f32 * 3.2, bottom - (bottom - top) * value / 100.0))
-            .collect();
-        for (at, (first, second)) in handles(&points).into_iter().enumerate() {
-            let (from, to) = (points[at].y, points[at + 1].y);
-            let (low, high) = (from.min(to) - 1e-3, from.max(to) + 1e-3);
-            for handle in [first.y, second.y] {
-                assert!(
-                    (low..=high).contains(&handle),
-                    "piece {at} swings to {handle}, past {from}..{to}"
-                );
-            }
-        }
-        assert!(smoothed(&percent).iter().all(|value| (0.0..=100.0).contains(value)));
+        let smooth = smoothed(&percent);
+        assert_eq!(smooth.len(), percent.len());
+        assert!(smooth.iter().all(|value| (0.0..=100.0).contains(value)));
+        assert!(smooth[2] > 30.0 && smooth[2] < 100.0);
+    }
+
+    #[test]
+    fn live_bins_right_align_recent_samples_and_leave_earlier_slots_empty() {
+        let bins = live_bins(&[20, 40, 60], 30);
+        assert_eq!(bins.len(), 30);
+        assert!(bins[0].is_none());
+        assert!(bins[29].is_some());
+        assert!(live_bins(&[], 10).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_quiet_lane_is_drawn_closer_and_a_busy_one_in_full() {
+        assert_eq!(range_for(0.0), 25.0);
+        assert_eq!(range_for(22.0), 25.0);
+        // Past a quarter less a little room, the next range: no column ever fills its lane
+        // to the top and leaves one guessing whether it was cut off.
+        assert_eq!(range_for(22.5), 50.0);
+        assert_eq!(range_for(45.0), 50.0);
+        assert_eq!(range_for(45.5), 100.0);
+        assert_eq!(range_for(100.0), 100.0);
     }
 
     #[test]
@@ -415,22 +561,5 @@ mod tests {
         assert_eq!(thinned(&sparse, 6)[1..], [None; 5]);
         // What fits is drawn as it is.
         assert_eq!(thinned(&sparse, 60), sparse);
-
-        // The waves break where nothing was recorded, and a lone minute is a piece of its own.
-        assert_eq!(
-            runs(&[
-                None,
-                Some(1.0),
-                Some(2.0),
-                None,
-                Some(3.0),
-                None,
-                None,
-                Some(4.0),
-                Some(5.0)
-            ]),
-            [(1, vec![1.0, 2.0]), (4, vec![3.0]), (7, vec![4.0, 5.0])]
-        );
-        assert!(runs(&[None, None]).is_empty());
     }
 }

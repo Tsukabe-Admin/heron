@@ -24,7 +24,7 @@ use crate::{
     change, changes, copy,
     model::{Detail, Ending, Gauge, Holder, Isolation, Item},
     sources::{
-        gpu, holders, omp,
+        antigravity, gpu, holders, omp,
         runtimes::{self, Runtime},
         workers,
     },
@@ -291,9 +291,16 @@ impl Want {
                 .and_then(|line| incus_out(&line))
                 .map(|printed| Seen::Folder(entries(&printed))),
             Self::File { name, path } => file_start(name, path),
-            Self::Session { session_file } => Ok(Seen::Session {
-                deeds: omp::latest(session_file, DEEDS),
-                words: omp::last_words(session_file),
+            Self::Session { session_file } => Ok(if antigravity::is_transcript(session_file) {
+                Seen::Session {
+                    deeds: antigravity::latest(session_file, DEEDS),
+                    words: antigravity::last_words(session_file),
+                }
+            } else {
+                Seen::Session {
+                    deeds: omp::latest(session_file, DEEDS),
+                    words: omp::last_words(session_file),
+                }
             }),
             Self::Holders(Gauge::Ram) => holders::ram().map(Seen::Holders),
             Self::Holders(Gauge::Card(index)) => holders::card(*index).map(Seen::Holders),
@@ -327,13 +334,30 @@ impl Want {
     fn stamp(&self) -> Option<(SystemTime, u64)> {
         let changed = |file: &Path| fs::metadata(file).and_then(|about| about.modified()).ok();
         match self {
-            // The deeds are written to a file of their own, the words to the session itself.
-            Self::Session { session_file } => changed(&omp::deeds_file(session_file))
-                .max(changed(Path::new(session_file)))
-                .map(|at| (at, 0)),
-            // An OMP agent writes each file it changes to `changes.jsonl`; another says nothing.
+            // The deeds are written to a file of their own for OMP, and to the transcript itself
+            // for Antigravity.
+            Self::Session { session_file } => {
+                let path = Path::new(session_file);
+                if antigravity::is_transcript(session_file) {
+                    fs::metadata(path)
+                        .ok()
+                        .and_then(|about| Some((about.modified().ok()?, about.len())))
+                } else {
+                    changed(&omp::deeds_file(session_file))
+                        .max(changed(path))
+                        .map(|at| (at, 0))
+                }
+            }
+            // An OMP agent writes each file it changes to `changes.jsonl`; Antigravity appends to
+            // its transcript; other harnesses say nothing.
             Self::Changed { session_file, .. } => Some(changes_stamp(
-                session_file.as_deref().and_then(|file| changed(&omp::deeds_file(file))),
+                session_file.as_deref().and_then(|file| {
+                    if antigravity::is_transcript(file) {
+                        changed(Path::new(file))
+                    } else {
+                        changed(&omp::deeds_file(file))
+                    }
+                }),
                 SystemTime::now(),
                 POKED.load(Ordering::Relaxed),
             )),
@@ -979,5 +1003,37 @@ f\t12\t1795480000\tNotes with\ttab.txt\0d\t4096\t1795480285\tBuild\0f\tx\ty\tbro
         let begun = Instant::now();
         sleep_while_open(&sender, Duration::from_secs(15));
         assert!(begun.elapsed() < Duration::from_millis(500), "{:?}", begun.elapsed());
+    }
+
+    #[test]
+    fn session_want_reads_antigravity_transcripts_and_tracks_file_size() {
+        let base = std::env::temp_dir().join(format!("heron-view-agy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let file = base.join("conv/.system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let line1 = r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T14:00:00Z","model":"gemini-4-neon-xhigh","content":"Ready to check.","tool_calls":[{"name":"read_file","args":{"Path":"\"/home/u/heron/Cargo.toml\""}}]}"#;
+        fs::write(&file, format!("{line1}\n")).unwrap();
+
+        let want = Want::Session {
+            session_file: file.to_string_lossy().into_owned(),
+        };
+        let stamp1 = want.stamp().unwrap();
+        let Seen::Session { deeds, words } = want.look() else {
+            panic!("expected session");
+        };
+        assert_eq!(words.model.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(words.said.as_deref(), Some("Ready to check."));
+        assert_eq!(deeds.len(), 1);
+        assert_eq!(
+            (deeds[0].tool.as_str(), deeds[0].what.as_str()),
+            ("read", "/home/u/heron/Cargo.toml")
+        );
+
+        let line2 = r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T14:00:01Z","model":"gemini-4-neon-xhigh","content":"Done."}"#;
+        fs::write(&file, format!("{line1}\n{line2}\n")).unwrap();
+        let stamp2 = want.stamp().unwrap();
+        assert_ne!(stamp1, stamp2);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

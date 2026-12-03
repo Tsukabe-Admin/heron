@@ -10,11 +10,13 @@
 use std::{fs, io, path::PathBuf, process::Command, sync::LazyLock};
 
 use iced::{
-    Background, Border, Color, Element, Font, Length, Padding, Shadow, Theme, Vector, border, color,
+    Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle, Renderer, Shadow, Size, Theme, Vector,
+    border, color,
     font::{Family, Weight},
+    mouse,
     overlay::menu,
     widget::{
-        button, checkbox, container, pick_list, radio, scrollable, space,
+        button, canvas, checkbox, container, pick_list, radio, scrollable, space,
         text::{self, LineHeight, Text, Wrapping},
         text_editor, text_input,
     },
@@ -59,9 +61,9 @@ pub fn trace_colour(card: Option<u32>) -> Color {
     TRACES[card.map_or(0, |card| card as usize + 1) % TRACES.len()]
 }
 /// The programs on the Usage page of History, in the order `past::Harness::ALL` names them:
-/// OMP, then Claude Code. As in the panel, inside that page these colours name what they
-/// stand for, and the page names them in a legend (LOOK.md rule 21).
-pub const PROGRAMS: [Color; 2] = [PINK, MINT];
+/// OMP, Claude Code, then Antigravity. As in the panel, inside that page these colours name what
+/// they stand for, and the page names them in a legend (LOOK.md rule 21).
+pub const PROGRAMS: [Color; 3] = [PINK, MINT, YELLOW];
 /// The faint lines across the waves at a quarter, a half and three quarters: navy a step
 /// towards paper.
 pub const GRID: Color = color!(0x364c7c);
@@ -83,28 +85,28 @@ pub struct Palette {
     depth: f32,
 }
 
-/// Light grey and ink: the wall is the paper of the logo's middle square, a step greyer, so
-/// that the white cards of what is not running stand off it.
+/// Day workstation palette: warm 1980s Japanese studio putty-cream wall matching Heron Studio,
+/// with crisp warm paper cards standing off it.
 pub const LIGHT_GREY: Palette = Palette {
-    wall: color!(0xe4e6e2),
+    wall: color!(0xe4e2d8),
     ink: INK,
-    soft: color!(0x434b46),
-    card: color!(0xfafbf8),
-    groove: color!(0xd3d6d1),
+    soft: color!(0x424842),
+    card: color!(0xf5f4ec),
+    groove: color!(0xd2d0c4),
     shade: color!(0x101512),
-    depth: 1.0,
+    depth: 1.15,
 };
 
-/// The night: the ink of the logo, darker still, with the paper as its ink. Raised things are
-/// lighter than the wall here, and the light along their tops shows more than their shadows.
+/// Night workstation palette: deep studio midnight slate echoing Heron Studio's night floor,
+/// with elevated slate cards and crisp top bevel catch-lights.
 pub const DARK: Palette = Palette {
-    wall: color!(0x181c1a),
+    wall: color!(0x161a20),
     ink: PAPER,
-    soft: color!(0xb1b8b3),
-    card: color!(0x262b28),
-    groove: color!(0x2f3532),
+    soft: color!(0xb2bac6),
+    card: color!(0x242933),
+    groove: color!(0x2e3542),
     shade: Color::BLACK,
-    depth: 2.4,
+    depth: 2.5,
 };
 
 /// Which of the two palettes the window is in.
@@ -287,14 +289,15 @@ pub const S24: f32 = 24.0;
 pub const S28: f32 = 28.0;
 pub const S32: f32 = 32.0;
 
-/// How round corners are. What lies inside something is less round than what holds it.
-pub const ROUND_VIEW: f32 = 16.0;
-pub const ROUND_CARD: f32 = 12.0;
-pub const ROUND_BUTTON: f32 = 8.0;
+/// Tight 1980s workstation hardware corners. What lies inside something is slightly sharper
+/// than what holds it.
+pub const ROUND_VIEW: f32 = 6.0;
+pub const ROUND_CARD: f32 = 4.0;
+pub const ROUND_BUTTON: f32 = 3.0;
 /// Room around what is typed into a field.
 pub const FIELD_PAD: [f32; 2] = [S8, S12];
 
-/// Facts, and words that can be clicked: Nunito, rounded and heavy enough to read when small.
+/// Facts, and words that can be clicked: Nunito, heavy enough to read cleanly when small.
 pub const TEXT: Font = Font {
     family: Family::Name("Nunito"),
     weight: Weight::Semibold,
@@ -306,10 +309,11 @@ pub const STRONG: Font = Font {
     weight: Weight::ExtraBold,
     ..Font::DEFAULT
 };
-/// Names, titles and the words on buttons: Fredoka, round like the logo's name.
+/// Names, titles and the words on buttons: crisp extra-bold geometric sans matching Studio's
+/// hardware voice instead of rounded bubbles.
 pub const HEAD: Font = Font {
-    family: Family::Name("Fredoka"),
-    weight: Weight::Semibold,
+    family: Family::Name("Nunito"),
+    weight: Weight::ExtraBold,
     ..Font::DEFAULT
 };
 /// For what is typed into a shell; fields that take a path use it too. Medium, so that it
@@ -565,7 +569,7 @@ fn shade(palette: &Palette, strength: f32, down: f32, blur: f32) -> Shadow {
 fn rim(face: Color, round: f32, shadow: Shadow) -> container::Style {
     let bright = 0.2126 * face.r + 0.7152 * face.g + 0.0722 * face.b > 0.4;
     container::Style {
-        background: Some(mixed(face, Color::WHITE, if bright { 0.55 } else { 0.25 }).into()),
+        background: Some(mixed(face, Color::WHITE, if bright { 0.58 } else { 0.28 }).into()),
         border: border::rounded(round),
         shadow,
         snap: true,
@@ -577,7 +581,7 @@ fn rim(face: Color, round: f32, shadow: Shadow) -> container::Style {
 pub fn card_rim(of: Square) -> impl Fn(&Theme) -> container::Style {
     move |theme| {
         let palette = palette(theme);
-        rim(of.ground(palette), ROUND_CARD, shade(palette, 0.13, 8.0, 28.0))
+        rim(of.ground(palette), ROUND_CARD, shade(palette, 0.16, 9.0, 26.0))
     }
 }
 
@@ -588,14 +592,22 @@ pub fn card(of: Square) -> impl Fn(&Theme, button::Status) -> button::Style {
         let palette = palette(theme);
         let face = of.ground(palette);
         let (ground, shadow) = match status {
-            button::Status::Hovered => (lit(face), shade(palette, 0.26, 5.0, 12.0)),
-            button::Status::Pressed => (pressed(face), shade(palette, 0.22, 0.5, 2.0)),
-            _ => (face, shade(palette, 0.20, 1.5, 4.0)),
+            button::Status::Hovered => (lit(face), shade(palette, 0.30, 5.0, 12.0)),
+            button::Status::Pressed => (pressed(face), shade(palette, 0.24, 0.5, 2.0)),
+            _ => (face, shade(palette, 0.26, 2.0, 5.0)),
+        };
+        let edge = match of {
+            Square::Open => mixed(NAVY, ON_VIEW_SOFT, 0.30),
+            _ => mixed(face, Color::BLACK, 0.24),
         };
         button::Style {
             background: Some(ground.into()),
             text_color: of.ink(palette),
-            border: border::rounded(ROUND_CARD),
+            border: Border {
+                color: edge,
+                width: 1.0,
+                radius: ROUND_CARD.into(),
+            },
             shadow,
             snap: true,
         }
@@ -631,14 +643,14 @@ pub fn fold(of: Square) -> impl Fn(&Theme, button::Status) -> button::Style {
 /// how tall the shade under its upper lip is, and how much light its lower lip catches. A
 /// floor any darker would leave ink on the mint hollow under the contrast the test asks for.
 const HOLLOW_FLOOR: f32 = 0.11;
-const HOLLOW_SHADE: f32 = 0.38;
+const HOLLOW_SHADE: f32 = 0.42;
 pub const HOLLOW_SHADE_HEIGHT: f32 = 2.0;
-const HOLLOW_LIGHT: f32 = 0.3;
+const HOLLOW_LIGHT: f32 = 0.32;
 /// Room around the facts in a card's hollow.
 pub const HOLLOW_PAD: [f32; 2] = [S8, S12];
-/// A plate in a hollow is less round than the hollow, and its number has a little room: two
+/// A plate in a hollow is sharper than the hollow, and its number has a little room: two
 /// pixels above and below, a nudge inside a small thing, keep the plates low in the hollow.
-const ROUND_PLATE: f32 = 6.0;
+const ROUND_PLATE: f32 = 2.0;
 pub const PLATE_PAD: [f32; 2] = [2.0, S8];
 
 impl Square {
@@ -792,14 +804,20 @@ pub fn plate_rim(of: Square) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// The face of such a plate: the card's own colour, so it looks like a piece of the card
-/// left standing in the hollow.
+/// The face of such a plate: the card's own colour with a crisp 1 px hardware edge, so it
+/// looks like a raised telemetry keycap standing in the hollow.
 pub fn plate(of: Square) -> impl Fn(&Theme) -> container::Style {
     move |theme| {
         let palette = palette(theme);
+        let face = of.ground(palette);
         container::Style {
-            shadow: shade(palette, 0.18, 1.0, 1.5),
-            ..flat(of.ground(palette), ROUND_PLATE)
+            border: Border {
+                color: mixed(face, Color::BLACK, 0.20),
+                width: 1.0,
+                radius: ROUND_PLATE.into(),
+            },
+            shadow: shade(palette, 0.22, 1.0, 2.0),
+            ..flat(face, ROUND_PLATE)
         }
     }
 }
@@ -816,28 +834,52 @@ fn flat(colour: Color, round: f32) -> container::Style {
 
 /// The view of what was clicked: a navy sheet that stands higher than the cards.
 pub fn view_rim(theme: &Theme) -> container::Style {
-    rim(NAVY, ROUND_VIEW, shade(palette(theme), 0.22, 12.0, 44.0))
+    rim(NAVY, ROUND_VIEW, shade(palette(theme), 0.25, 12.0, 42.0))
 }
 
 pub fn view(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(NAVY.into()),
-        border: border::rounded(ROUND_VIEW),
-        shadow: shade(palette(theme), 0.25, 2.0, 6.0),
+        border: Border {
+            color: mixed(NAVY, ON_VIEW_SOFT, 0.26),
+            width: 1.0,
+            radius: ROUND_VIEW.into(),
+        },
+        shadow: shade(palette(theme), 0.28, 2.5, 6.0),
+        snap: true,
         ..Default::default()
     }
 }
 
-/// The panel at the top of the wall: navy, like a view, and raised like a card.
+/// The panel at the top of the wall: navy, like a view, and raised like a hardware rack unit.
 pub fn panel_rim(theme: &Theme) -> container::Style {
-    rim(NAVY, ROUND_CARD, shade(palette(theme), 0.13, 8.0, 28.0))
+    rim(NAVY, ROUND_CARD, shade(palette(theme), 0.16, 9.0, 26.0))
 }
 
 pub fn panel(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(NAVY.into()),
-        border: border::rounded(ROUND_CARD),
-        shadow: shade(palette(theme), 0.20, 1.5, 4.0),
+        border: Border {
+            color: mixed(NAVY, ON_VIEW_SOFT, 0.26),
+            width: 1.0,
+            radius: ROUND_CARD.into(),
+        },
+        shadow: shade(palette(theme), 0.26, 2.0, 5.0),
+        snap: true,
+        ..Default::default()
+    }
+}
+
+/// A recessed oscilloscope / LED meter well inside the top navy panel or Usage page.
+pub fn scope_well(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(WELL.into()),
+        border: Border {
+            color: mixed(WELL, Color::BLACK, 0.45),
+            width: 1.0,
+            radius: ROUND_BUTTON.into(),
+        },
+        snap: true,
         ..Default::default()
     }
 }
@@ -897,14 +939,23 @@ pub fn press(kind: Press) -> impl Fn(&Theme, button::Status) -> button::Style {
         let palette = palette(theme);
         let face = kind.face(palette);
         let (ground, shadow) = match status {
-            button::Status::Hovered => (lit(face), shade(palette, 0.24, 2.0, 5.0)),
+            button::Status::Hovered => (lit(face), shade(palette, 0.28, 3.0, 7.0)),
             button::Status::Pressed => (pressed(face), Shadow::default()),
-            _ => (face, shade(palette, 0.22, 1.0, 2.0)),
+            _ => (face, shade(palette, 0.26, 2.0, 4.0)),
+        };
+        let border = if kind.is_raised() {
+            Border {
+                color: mixed(face, Color::BLACK, 0.22),
+                width: 1.0,
+                radius: ROUND_BUTTON.into(),
+            }
+        } else {
+            border::rounded(ROUND_BUTTON)
         };
         button::Style {
             background: Some(ground.into()),
             text_color: kind.ink(palette),
-            border: border::rounded(ROUND_BUTTON),
+            border,
             shadow: if kind.is_raised() { shadow } else { Shadow::default() },
             snap: true,
         }
@@ -972,7 +1023,7 @@ pub fn gauge(_: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background: face.map(Background::Color),
         text_color: ON_VIEW,
-        border: border::rounded(ROUND_CARD),
+        border: border::rounded(ROUND_BUTTON),
         ..Default::default()
     }
 }
@@ -991,26 +1042,67 @@ pub fn scrim(theme: &Theme) -> container::Style {
     }
 }
 
-/// How tall a bar in a list is.
+/// How tall a segmented LED share bar in a list is.
 pub const BAR: f32 = S12;
 
-/// A bar `width` long that shows `share` of something in `colour`, on the well of the view,
-/// like the empty part of a dial. A share too small to see still shows as a dot.
+/// A segmented LED meter `width` long that shows `share` of something in `colour`, inside a
+/// recessed dark track. A non-zero share too small to fill one whole segment still lights the
+/// first LED brick.
 pub fn bar<'a, Message: 'a>(share: f32, colour: Color, width: f32) -> Element<'a, Message> {
-    let filled = if share > 0.0 {
-        (width * share.min(1.0)).round().max(BAR)
-    } else {
-        0.0
-    };
-    let fill = container(space())
-        .width(filled)
-        .height(BAR)
-        .style(move |_: &Theme| flat(colour, BAR / 2.0));
-    container(fill)
-        .width(width)
-        .height(BAR)
-        .style(|_: &Theme| flat(WELL, BAR / 2.0))
-        .into()
+    canvas(LedBar {
+        share: share.clamp(0.0, 1.0),
+        colour,
+    })
+    .width(Length::Fixed(width))
+    .height(Length::Fixed(BAR))
+    .into()
+}
+
+struct LedBar {
+    share: f32,
+    colour: Color,
+}
+
+impl<Message> canvas::Program<Message> for LedBar {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        // Recessed track well.
+        frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), DEEP);
+        let pad = 2.0;
+        let inner_w = (w - 2.0 * pad).max(4.0);
+        let inner_h = (h - 2.0 * pad).max(4.0);
+        let gap = 2.0;
+        let segs = ((inner_w + gap) / 7.0).floor().max(4.0) as usize;
+        let seg_w = ((inner_w - gap * (segs - 1) as f32) / segs as f32).max(2.0);
+        let lit = if self.share > 0.0 {
+            ((self.share * segs as f32).round() as usize).clamp(1, segs)
+        } else {
+            0
+        };
+        let top_glint = lighter(self.colour);
+        for i in 0..segs {
+            let x = (pad + i as f32 * (seg_w + gap)).round();
+            let sw = seg_w.floor().max(2.0);
+            if i < lit {
+                frame.fill_rectangle(Point::new(x, pad), Size::new(sw, inner_h), self.colour);
+                frame.fill_rectangle(Point::new(x, pad), Size::new(sw, 1.5), top_glint);
+            } else {
+                frame.fill_rectangle(Point::new(x, pad), Size::new(sw, inner_h), WELL);
+            }
+        }
+        vec![frame.into_geometry()]
+    }
 }
 
 /// Text marked in a field.

@@ -110,6 +110,7 @@ pub fn key(item: &Item) -> String {
         Detail::Agent {
             worker: Some(worker), ..
         } => format!("worker:{}", worker.id),
+        Detail::Agent { harness, .. } if harness == "antigravity" => item.id.clone(),
         Detail::Agent {
             session_file: Some(file),
             ..
@@ -241,5 +242,25 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "session:/a.jsonl\n");
         assert_eq!(Folds::at(file).keys, ["session:/a.jsonl"]);
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn antigravity_conversations_without_transcript_fold_by_id() {
+        let mut first = agent(0);
+        first.id = "antigravity:c1".to_owned();
+        if let Detail::Agent { harness, .. } = &mut first.detail {
+            *harness = "antigravity".to_owned();
+        }
+        let mut second = first.clone();
+        second.id = "antigravity:c2".to_owned();
+        assert_eq!(key(&first), "antigravity:c1");
+        assert_ne!(key(&first), key(&second));
+
+        // Fold key must stay identical once transcript.jsonl appears on disk.
+        if let Detail::Agent { session_file, .. } = &mut first.detail {
+            *session_file =
+                Some("/home/u/.gemini/antigravity/brain/c1/.system_generated/logs/transcript.jsonl".to_owned());
+        }
+        assert_eq!(key(&first), "antigravity:c1");
     }
 }

@@ -65,7 +65,7 @@ use crate::{
     samples::{self, Series, Span, Spread},
     sight,
     sources::{ollama, omp, runtimes::Other, tern, workers},
-    status,
+    status, studio,
     switches::{Switch, Switches},
     view::{self, Seen, Want},
     worker::Order,
@@ -113,9 +113,15 @@ const SHOWN: usize = 24;
 const FOLDERS: usize = 6;
 /// What the model picker says for leaving the choice to the program.
 const DEFAULT_MODEL: &str = "Its own choice";
-/// The two ways out of the wall, at its top, and the names of the views they open.
+/// The ways out of the wall, at its top, and the names of the views they open.
 const NEW_TASK: &str = "Give an agent a task";
+const STUDIO: &str = "Studio";
 const HISTORY: &str = "History";
+/// Studio's living-office step (~3.3 fps), its frames while a sprite walks (~17 fps), and the
+/// RPG typewriter tick (~28 fps, only while typing).
+const STUDIO_STEP_MS: u64 = 300;
+const STUDIO_FRAME_MS: u64 = STUDIO_STEP_MS / studio::sim::FRAMES_PER_STEP as u64;
+const STUDIO_TYPE_MS: u64 = 35;
 /// What the panel says while the PC is kept awake.
 const AWAKE: &str = "Keeping the PC awake";
 /// The button that has Ollama let go of a model.
@@ -164,6 +170,8 @@ pub enum Open {
     /// History: past sessions, what they used, and what agents did in sandboxes. It takes
     /// the whole window.
     History,
+    /// Studio: a 1980s Japanese anime studio live CCTV view of active agents. Takes the whole window.
+    Studio,
     /// Changes of one agent: its files, diffs, undo, and line comments. Takes the whole window.
     Changes(String),
     /// A task for a new agent, being written.
@@ -234,6 +242,8 @@ pub enum Message {
     Orphans(Vec<copy::Orphan>),
     /// Actions inside the full-window Changes page.
     Changes(changes_view::Act),
+    /// Actions inside the full-window Studio view.
+    Studio(studio::Act),
     /// Asks whether to bring in, keep the branch of, or throw away an agent's copy.
     Finish {
         item: String,
@@ -542,6 +552,8 @@ pub struct App {
     visitor: fn(String),
     /// The programs a new task can be given to: those installed.
     programs: Vec<Harness>,
+    /// Full-window Studio view state (living office actors, tracking mode, RPG typewriter).
+    studio: studio::sim::State,
 }
 
 /// Function that starts an agent: its id, and a note when its changes count since the last commit.
@@ -692,6 +704,7 @@ impl App {
             tern_typing_probe: tern::typing,
             visitor: spawn_xdg_open,
             programs: Harness::installed(),
+            studio: studio::sim::State::default(),
         }
     }
 
@@ -723,6 +736,7 @@ impl App {
         self.window_lock = heron_core::asks::window_lock()
             .and_then(|lock| heron_core::asks::hold_window(&lock))
             .ok();
+        self.studio = studio::sim::State::load();
         self
     }
 
@@ -858,6 +872,9 @@ impl App {
                 self.tern_typing.retain(|key, _| live_keys.contains(key));
                 self.tern_typing_pending.retain(|key| live_keys.contains(key));
                 self.publish_status();
+                if self.open == Some(Open::Studio) {
+                    self.sync_studio();
+                }
                 let history = self.history_sees();
                 // The new-task view opened before the first look lists its copies now.
                 let orphans = match first && self.open == Some(Open::NewTask) {
@@ -884,9 +901,13 @@ impl App {
             }
             Message::View((want, seen)) => {
                 let changed = matches!(want, Want::Changed { .. });
+                let is_session = matches!(want, Want::Session { .. });
                 self.seen.insert(want, seen);
                 if changed {
                     self.pin_shown_file();
+                }
+                if is_session && self.open == Some(Open::Studio) {
+                    self.sync_studio();
                 }
                 Task::none()
             }
@@ -900,6 +921,9 @@ impl App {
             Message::Uninspect => {
                 if let Some(gauge) = self.inspecting.take() {
                     self.seen.remove(&Want::Holders(gauge));
+                } else if self.open == Some(Open::Studio) {
+                    self.open = None;
+                    self.leave_view();
                 }
                 Task::none()
             }
@@ -1081,15 +1105,23 @@ impl App {
                 Task::none()
             }
             Message::Open(open) if self.open.as_ref() != Some(&open) => {
-                self.leave_view();
                 match &open {
                     Open::Thing(id) => {
                         self.unseen.remove(id);
                     }
                     Open::Changes(id) => self.changes_page.enter(id),
-                    Open::NewTask | Open::History => {}
+                    Open::NewTask | Open::History | Open::Studio => {}
                 }
                 self.open = Some(open);
+                if self.open == Some(Open::Studio) {
+                    // Seat actors and populate Studio dialogue from any surviving `self.seen`
+                    // session entries BEFORE `leave_view()` prunes `self.seen` to active wants.
+                    self.sync_studio();
+                }
+                self.leave_view();
+                if matches!(self.open, Some(Open::Changes(_))) {
+                    self.pin_shown_file();
+                }
                 match self.open {
                     Some(Open::NewTask) => {
                         let folders = self.load_folders();
@@ -1103,6 +1135,7 @@ impl App {
                         Task::batch([folders, models, orphans, git])
                     }
                     Some(Open::History) => self.enter_history(),
+                    Some(Open::Studio) => Task::none(),
                     Some(Open::Thing(_)) => self.refresh_tern_typing(),
                     _ => Task::none(),
                 }
@@ -1113,11 +1146,15 @@ impl App {
             }
             Message::Open(_) => Task::none(),
             Message::Close => {
-                self.leave_view();
                 self.open = None;
+                self.leave_view();
                 Task::none()
             }
             Message::Past(act) => self.history_act(act),
+            Message::Studio(act) => {
+                self.studio_act(act);
+                Task::none()
+            }
             Message::Answering(key, change) => {
                 if let Some((_, Some(answers))) = self.forms.get_mut(&key) {
                     answers.apply(change);
@@ -1577,11 +1614,10 @@ impl App {
         )
     }
 
-    /// Forgets what belonged to the open view: what its sources said, a question it asked, how
-    /// the last thing done from it went, what was typed into its limits and as a snapshot's
-    /// name, the folder and the file its Files part showed, and the thing itself once it is gone.
+    /// Forgets transient state that belonged to the previous view and prunes `self.seen` down to
+    /// the `Want`s still watched by the current view (so surviving `view::watch` subscriptions
+    /// across `Studio <-> Thing` or `Thing <-> Changes` never lose their cached `Seen` data).
     fn leave_view(&mut self) {
-        self.seen.clear();
         self.screen = None;
         self.ending = None;
         self.changing = None;
@@ -1599,6 +1635,37 @@ impl App {
         self.file = None;
         self.copied = None;
         self.vanished = None;
+        let mut keep = self.active_wants();
+        if let Some(gauge) = self.inspecting {
+            keep.push(Want::Holders(gauge));
+        }
+        self.seen.retain(|want, _| keep.contains(want));
+    }
+
+    /// All `view::watch` wants currently active for `self.open` (shared by `subscription()` and
+    /// `leave_view()` so cache retention and live subscriptions always match exactly).
+    fn active_wants(&self) -> Vec<Want> {
+        let mut wants = self.open_thing().map(Want::of).unwrap_or_default();
+        wants.extend(self.file_wants());
+        wants.extend(self.changes_wants());
+        if self.open == Some(Open::Studio) {
+            for actor in &self.studio.actors {
+                if let Some(item) = self.things().iter().find(|item| item.id == actor.item_id)
+                    && let Detail::Agent {
+                        session_file: Some(file),
+                        ..
+                    } = &item.detail
+                {
+                    let want = Want::Session {
+                        session_file: file.clone(),
+                    };
+                    if !wants.contains(&want) {
+                        wants.push(want);
+                    }
+                }
+            }
+        }
+        wants
     }
 
     /// What a Docker container may use now, once its view has read it: by Docker's full id for
@@ -1748,9 +1815,19 @@ impl App {
         // Notifications wait while the window is in front.
         all.push(event::listen_with(focus));
         // A view's own sources are read only while it is open: closing it ends them.
-        let mut wants = self.open_thing().map(Want::of).unwrap_or_default();
-        wants.extend(self.file_wants());
-        wants.extend(self.changes_wants());
+        let wants = self.active_wants();
+        if self.open == Some(Open::Studio) {
+            // Frames only while somebody walks: a room of seated agents has nothing to draw
+            // between two steps.
+            if self.studio.anyone_walking() {
+                all.push(Subscription::run_with(STUDIO_FRAME_MS, every).map(studio_frame));
+            } else {
+                all.push(Subscription::run_with(STUDIO_STEP_MS, every).map(studio_step));
+            }
+            if self.studio.is_typing() {
+                all.push(Subscription::run_with(STUDIO_TYPE_MS, every).map(studio_type));
+            }
+        }
         all.extend(
             wants
                 .into_iter()
@@ -1765,12 +1842,12 @@ impl App {
             all.push(Subscription::run_with(BLINK_MILLIS, every).map(|()| Message::Blink));
         }
         // What holds a memory is read only while its card is open. Keys listen whenever Escape
-        // can close that card or `n` can jump to an agent that needs you; Alt+N is caught by
-        // the window itself (`view`), before a text field can type it.
+        // can close that card or Studio, or `n` can jump to an agent that needs you; Alt+N is
+        // caught by the window itself (`view`), before a text field can type it.
         if let Some(gauge) = self.inspecting {
             all.push(Subscription::run_with(Want::Holders(gauge), view::watch).map(Message::View));
         }
-        if self.inspecting.is_some() || !self.needs_you().is_empty() {
+        if self.inspecting.is_some() || self.open == Some(Open::Studio) || !self.needs_you().is_empty() {
             all.push(keyboard::listen().filter_map(keys));
         }
         // History's index is written, and its open session followed, only while it is open.
@@ -1881,7 +1958,7 @@ impl App {
             .things()
             .iter()
             .filter_map(|item| {
-                let Detail::Agent { asks, worker, pane, .. } = &item.detail else {
+                let Detail::Agent { asks, .. } = &item.detail else {
                     return None;
                 };
                 let unseen = self.unseen.contains(&item.id);
@@ -1890,7 +1967,7 @@ impl App {
                     Some((0, oldest, item))
                 } else if unseen {
                     Some((1, item.since.unwrap_or(u64::MAX), item))
-                } else if item.running && !item.active && (worker.is_some() || pane.is_some()) {
+                } else if item.running && !item.active && item.knows_waiting() {
                     Some((2, item.since.unwrap_or(u64::MAX), item))
                 } else {
                     None
@@ -2035,8 +2112,9 @@ impl App {
         };
         let page: Element<'_, Message> = match &self.open {
             None => wall(size.width).into(),
-            // History and Changes take the whole window, as a view does in a narrow one.
+            // History, Studio and Changes take the whole window, as a view does in a narrow one.
             Some(Open::History) => self.history(size.width),
+            Some(Open::Studio) => self.studio_page(size),
             Some(Open::Changes(item_id)) => self.changes_view(item_id, size.width),
             Some(open) if size.width >= WIDE => row![
                 wall(size.width - VIEW_WIDTH).width(Fill),
@@ -2077,11 +2155,11 @@ impl App {
 
     // ---- the wall --------------------------------------------------------------------------
 
-    /// The top of the wall: the app, what is going on in one line, the two ways to something
-    /// new, and under them the panel, smaller in a `short` window.
+    /// The top of the wall: the app, what is going on in one line, the ways to other views,
+    /// and under them the panel, smaller in a `short` window.
     fn head(&self, width: f32, short: bool) -> Element<'_, Message> {
-        let buttons = look::takes(NEW_TASK.len() + HISTORY.len(), look::SMALL) + 4.0 * BUTTON_PAD;
-        let room = width - 2.0 * MARGIN - ICON - buttons - 3.0 * BETWEEN;
+        let buttons = look::takes(NEW_TASK.len() + STUDIO.len() + HISTORY.len(), look::SMALL) + 6.0 * BUTTON_PAD;
+        let room = width - 2.0 * MARGIN - ICON - buttons - 4.0 * BETWEEN;
         let mut subtitle = self.summary();
         if self.open.is_none() && !self.needs_you().is_empty() {
             subtitle.push_str(" · press n for next");
@@ -2094,6 +2172,7 @@ impl App {
             ]
             .width(Fill),
             press(NEW_TASK, Press::Main, Message::Open(Open::NewTask)),
+            press(STUDIO, Press::Second, Message::Open(Open::Studio)),
             press(HISTORY, Press::Second, Message::Open(Open::History)),
         ]
         .spacing(BETWEEN)
@@ -2148,14 +2227,19 @@ impl App {
         });
         let height = if short { WAVES_SHORT } else { WAVES };
         let plot: Element<'a, Message> = match self.span {
-            Span::Live => canvas(graph::Waves {
-                traces: &sight.busy,
-                cache: &self.waves,
-            })
+            Span::Live => container(
+                canvas(graph::Waves {
+                    traces: &sight.busy,
+                    cache: &self.waves,
+                })
+                .width(Fill)
+                .height(height),
+            )
+            .padding(look::S4)
             .width(Fill)
-            .height(height)
+            .style(look::scope_well)
             .into(),
-            _ => self.over(|spread| spread.busy.as_slice(), &self.busy_over, height),
+            _ => self.over(|spread| spread.busy.as_slice(), "CPU", true, &self.busy_over, height),
         };
         let plot = self.timed(plot, short, waves_room);
         let gap = if short { look::S8 } else { look::S12 };
@@ -2190,7 +2274,7 @@ impl App {
         let memory_face = match self.span {
             Span::Live => Row::with_children(dials).spacing(look::S8).into(),
             _ => {
-                let plot = self.over(|spread| spread.memory.as_slice(), &self.full_over, height);
+                let plot = self.over(|spread| spread.memory.as_slice(), "RAM", false, &self.full_over, height);
                 self.timed(plot, short, memory_room)
             }
         };
@@ -2237,21 +2321,32 @@ impl App {
             .into()
     }
 
-    /// `plot` with the times of the span picked under it, as many as fit in `room`; in a
-    /// `short` window without them.
+    /// `plot` with the times of the span picked under it, aligned to the LED strips inside the
+    /// lanes; in a `short` window without them.
     fn timed<'a>(&self, plot: Element<'a, Message>, short: bool, room: f32) -> Element<'a, Message> {
         match short {
             true => plot,
-            false => column![plot, times(self.span, room)].spacing(look::S8).into(),
+            false => {
+                let left = look::S4 + graph::LANE_LEFT;
+                let right = look::S4 + graph::LANE_RIGHT;
+                let track_room = (room - left - right).max(80.0);
+                let labels = container(times(self.span, track_room))
+                    .padding(Padding::ZERO.left(left).right(right))
+                    .width(Fill);
+                column![plot, labels].spacing(look::S8).into()
+            }
         }
     }
 
-    /// The waves over the span picked, longer than five minutes, of what `which` takes from
+    /// The lanes over the span picked, longer than five minutes, of what `which` takes from
     /// what was read for it, drawn into `cache`, `height` tall; until there are any, why not,
-    /// in their place.
+    /// in their place. `close_range`: lanes that stayed low are drawn closer (how busy, not
+    /// how full).
     fn over<'a>(
         &'a self,
         which: fn(&Spread) -> &[Series],
+        primary_label: &'static str,
+        close_range: bool,
         cache: &'a canvas::Cache,
         height: f32,
     ) -> Element<'a, Message> {
@@ -2263,10 +2358,20 @@ impl App {
             }
             Some((_, Ok(spread))) => {
                 let series = which(spread);
-                return canvas(graph::Stretch { series, cache })
+                return container(
+                    canvas(graph::Stretch {
+                        series,
+                        primary_label,
+                        close_range,
+                        cache,
+                    })
                     .width(Fill)
-                    .height(height)
-                    .into();
+                    .height(height),
+                )
+                .padding(look::S4)
+                .width(Fill)
+                .style(look::scope_well)
+                .into();
             }
         };
         container(fact(words, ON_VIEW_SOFT).wrapping(Wrapping::Word))
@@ -2416,7 +2521,14 @@ impl App {
             fact(cut(&place, look::fits(room, look::SMALL)), ink),
         ];
         let lines = column![
-            card_name(&item.name, square, column_width, 1.0, None),
+            card_name(
+                &item.name,
+                square,
+                column_width,
+                1.0,
+                None,
+                self.sprite_for(item).map(|(kind, _)| kind),
+            ),
             look::sunk(facts, square)
         ];
         container(card(lines, square, Message::Open(Open::Thing(item.id.clone()))))
@@ -2479,7 +2591,14 @@ impl App {
         }
         let lit = if self.in_use(item) { self.lit() } else { 1.0 };
         let folded = self.folds.is_folded(item);
-        let named = card_name(&item.name, square, column_width, lit, Some((folds::key(item), folded)));
+        let named = card_name(
+            &item.name,
+            square,
+            column_width,
+            lit,
+            Some((folds::key(item), folded)),
+            self.sprite_for(item).map(|(kind, _)| kind),
+        );
         // A folded card shows only its dash and its name.
         let lines = if folded {
             column![named]
@@ -2501,7 +2620,7 @@ impl App {
             _ if !item.running => Square::Stopped,
             _ if doing.at_work => Square::AtWork,
             // An agent that is not at work has finished, and it is the person's turn.
-            Detail::Agent { worker: Some(_), .. } | Detail::Agent { pane: Some(_), .. } => Square::Waits,
+            _ if item.knows_waiting() => Square::Waits,
             _ => Square::Runs,
         }
     }
@@ -2539,7 +2658,7 @@ impl App {
                     .and_then(|said| said.lines().map(prose::plain).find(|line| !line.is_empty()))
                     .map(|line| (line, false)),
             ),
-            Detail::Agent { pane: Some(_), .. } => match item.since {
+            Detail::Agent { .. } if item.knows_waiting() => match item.since {
                 Some(since) => quiet(format!("waiting for you, {}", waited(since)), None),
                 None => quiet(item.now.clone(), None),
             },
@@ -2587,40 +2706,135 @@ impl App {
 
     // ---- the view of one thing -------------------------------------------------------------
 
+    /// Picks the Heron Studio pixel mascot matching `item` (agents by model/harness, local model
+    /// runtimes as the white llama; containers and VMs use none).
+    fn sprite_for(&self, item: &Item) -> Option<(studio::sprites::SpriteKind, studio::sprites::Pose)> {
+        use studio::sprites::{Pose, SpriteKind};
+        match &item.detail {
+            Detail::Agent {
+                harness, worker, asks, ..
+            } => {
+                let model = self
+                    .session_of(item)
+                    .and_then(|(_, words)| words.model.as_deref())
+                    .or_else(|| worker.as_ref().and_then(|w| w.model.as_deref()));
+                let pose = if !asks.is_empty() {
+                    Pose::Asking
+                } else if item.active {
+                    Pose::Working
+                } else {
+                    Pose::Waiting
+                };
+                Some((SpriteKind::for_agent(harness, model), pose))
+            }
+            Detail::Model { .. } => {
+                let pose = if item.active { Pose::Working } else { Pose::Waiting };
+                Some((SpriteKind::Local, pose))
+            }
+            Detail::Docker { .. } | Detail::Incus { .. } => None,
+        }
+    }
+
+    /// Synchronizes Studio's desk actors and RPG typewriter text with the current wall & sessions.
+    fn sync_studio(&mut self) {
+        let items: Vec<Item> = self.things().to_vec();
+        self.studio.sync(&items);
+        if let Some(primary_id) = self.studio.primary_id(&items)
+            && let Some(item) = items.iter().find(|item| item.id == primary_id)
+        {
+            let activity = studio::sim::Activity::of(item);
+            let words = self.session_of(item).map(|(_, w)| w);
+            let ask_head = match &item.detail {
+                Detail::Agent { asks, .. } => asks.first().map(|ask| self.headline(item, ask)),
+                _ => None,
+            };
+            let (key, text) = studio::dialogue_for(item, activity, words, ask_head);
+            self.studio.set_dialogue(&key, &text);
+        } else {
+            self.studio.clear_dialogue();
+        }
+    }
+
+    fn studio_act(&mut self, act: studio::Act) {
+        match act {
+            studio::Act::Step => {
+                let items = self.sight.as_ref().map_or(&[][..], |sight| &sight.items);
+                self.studio.step(items);
+                self.sync_studio();
+            }
+            studio::Act::Frame => {
+                let items = self.sight.as_ref().map_or(&[][..], |sight| &sight.items);
+                if self.studio.frame(items) {
+                    self.sync_studio();
+                }
+            }
+            studio::Act::Type => {
+                self.studio.step_typewriter();
+            }
+            studio::Act::Lock(id) => {
+                self.studio.locked = Some(id);
+                self.sync_studio();
+            }
+            studio::Act::CycleFocus => {
+                let items: Vec<Item> = self.things().to_vec();
+                self.studio.cycle_focus(&items);
+                self.sync_studio();
+            }
+            studio::Act::Tracking(mode) => self.studio.set_tracking(mode),
+            studio::Act::ToggleYoloProps => self.studio.toggle_yolo_props(),
+            studio::Act::ToggleScanlines => self.studio.toggle_scanlines(),
+        }
+    }
+
+    fn studio_page(&self, size: Size) -> Element<'_, Message> {
+        studio::view(
+            &self.studio,
+            self.mode,
+            self.things(),
+            &self.seen,
+            |item, ask| self.headline(item, ask),
+            size,
+        )
+    }
+
     /// The view of what was clicked: a sheet that stands off the paper. `beside`: the wall is
     /// to its left, and the wall's own margin is most of the room between the two.
     fn side<'a>(&'a self, open: &'a Open, width: f32, beside: bool) -> Element<'a, Message> {
         let left = if beside { 4.0 } else { VIEW_GAP };
         let room = width - left - VIEW_GAP - 2.0 * VIEW_PAD - look::SCROLLBAR_ROOM;
-        let (heading, body) = match open {
+        let (heading, portrait, body) = match open {
             Open::History => return self.history(width),
+            Open::Studio => return self.studio_page(Size::new(width, 800.0)),
             Open::Changes(item_id) => return self.changes_view(item_id, width),
-            Open::NewTask => (NEW_TASK.to_owned(), self.new_task()),
+            Open::NewTask => (NEW_TASK.to_owned(), None, self.new_task()),
             Open::Thing(key) => match self.find(key) {
-                Some(item) => (item.name.clone(), self.about(item, room)),
+                Some(item) => (item.name.clone(), self.sprite_for(item), self.about(item, room)),
                 None if self.starting.as_ref() == Some(key) => {
                     let mut starting = column![fact("It is starting.", ON_VIEW_SOFT)].spacing(look::S8);
                     if let Some(words) = said(&self.outcome, key) {
                         starting = starting.push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
                     }
-                    ("A new agent".to_owned(), starting.into())
+                    ("A new agent".to_owned(), None, starting.into())
                 }
                 // What was deleted from its own view still goes by its name there; what was
                 // opened from the log by the key it was filed under, a container's by its name.
                 None => match &self.vanished {
-                    Some((id, name)) => (name.clone(), self.gone(id, name, room)),
+                    Some((id, name)) => (name.clone(), None, self.gone(id, name, room)),
                     None => (
                         sight::docker_name(key).unwrap_or(key).to_owned(),
+                        None,
                         self.gone(key, key, room),
                     ),
                 },
             },
         };
-        let head = row![
-            title(heading, ON_VIEW).wrapping(Wrapping::WordOrGlyph).width(Fill),
-            press("Close", Press::Plain, Message::Close),
-        ]
-        .spacing(BETWEEN);
+        let mut head = Row::new().spacing(BETWEEN).align_y(Center);
+        if let Some((kind, _)) = portrait {
+            head = head.push(view_portrait(kind));
+        }
+        let head = head
+            .push(title(heading, ON_VIEW).wrapping(Wrapping::WordOrGlyph).width(Fill))
+            .push(press("Close", Press::Plain, Message::Close));
         let page = column![head, space().height(look::S12), body].padding(VIEW_PAD - VIEW_EDGE);
         let sheet = container(
             scrollable(page)
@@ -2734,7 +2948,7 @@ impl App {
                     session_file: Some(file),
                     ..
                 } = &item.detail
-                    && let Some(harness) = past::Harness::from_key(harness)
+                    && let Some(harness) = past::Harness::from_agent_harness(harness)
                 {
                     let whole = history_view::Act::Whole(harness, file.into());
                     page = page
@@ -3057,8 +3271,12 @@ impl App {
                 worker,
                 ..
             } => {
-                // A program Heron can start is called by its name: "Claude Code", not `claude`.
-                let program = Harness::from_key(harness).map_or_else(|| harness.clone(), |harness| harness.to_string());
+                // A program is called by its own name: "Claude Code", not `claude`.
+                let program = match harness.as_str() {
+                    "antigravity" => "Antigravity".to_owned(),
+                    "agy" => "Antigravity CLI".to_owned(),
+                    _ => Harness::from_key(harness).map_or_else(|| harness.clone(), |harness| harness.to_string()),
+                };
                 facts.push(("Program", plain(program)));
                 // What its session says it runs on, before what it was told to run on.
                 let model = words
@@ -3099,7 +3317,10 @@ impl App {
             Detail::Model { .. } => {}
         }
         if item.running {
-            facts.push(("Uses", plain(numbers(item, false).join(", "))));
+            let uses = numbers(item, false);
+            if !uses.is_empty() {
+                facts.push(("Uses", plain(uses.join(", "))));
+            }
         }
         let mut named = Column::new();
         for (name, value) in facts {
@@ -3914,7 +4135,13 @@ impl App {
                         pane,
                     },
                 ),
-                None => fact("Answer it in its terminal.", ON_VIEW_SOFT).into(),
+                None => {
+                    let place = match item.started_by.as_str() {
+                        "a terminal" => "Answer it in its terminal.".to_owned(),
+                        started => format!("Answer it in {started}."),
+                    };
+                    fact(place, ON_VIEW_SOFT).into()
+                }
             });
         }
         let reply = |pairs: Value| pairs.as_object().cloned();
@@ -4716,6 +4943,18 @@ fn faring<'a>(mut lines: Column<'a, Message>, health: &Health) -> Column<'a, Mes
 
 /// Keyboard shortcuts no widget took: Escape closes an open memory card; `n` on the wall jumps
 /// to the next agent that needs you (Alt+N, which does it anywhere, is `next_key`'s).
+fn studio_step(_: ()) -> Message {
+    Message::Studio(studio::Act::Step)
+}
+
+fn studio_frame(_: ()) -> Message {
+    Message::Studio(studio::Act::Frame)
+}
+
+fn studio_type(_: ()) -> Message {
+    Message::Studio(studio::Act::Type)
+}
+
 fn keys(event: keyboard::Event) -> Option<Message> {
     match event {
         keyboard::Event::KeyPressed {
@@ -4899,27 +5138,81 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// The first line of a card: the dash of what the thing is doing, its name, and the control
-/// that folds the card (`fold`: its key, and whether it is folded). `lit` is how far the dash
-/// shows: it blinks while the thing is in use.
+/// Mini `26×22 px` pixel mascot portrait set into a recessed hardware well on a wall or History card.
+fn card_portrait<'a>(kind: studio::sprites::SpriteKind) -> Element<'a, Message> {
+    let sprite = canvas(studio::scene::Portrait {
+        kind,
+        tick: 0,
+        pose: studio::sprites::Pose::Waiting,
+        carry: studio::sprites::Carry::None,
+    })
+    .width(22.0)
+    .height(18.0);
+    container(sprite)
+        .padding([2.0, 2.0])
+        .style(|_: &iced::Theme| container::Style {
+            background: Some(look::DEEP.into()),
+            border: iced::Border {
+                color: look::WELL,
+                width: 1.0,
+                radius: 2.0.into(),
+            },
+            snap: true,
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Framed `50×44 px` (2× pixel scale) mascot portrait at the top of an agent or local-model detail view.
+fn view_portrait<'a>(kind: studio::sprites::SpriteKind) -> Element<'a, Message> {
+    let sprite = canvas(studio::scene::Portrait {
+        kind,
+        tick: 0,
+        pose: studio::sprites::Pose::Waiting,
+        carry: studio::sprites::Carry::None,
+    })
+    .width(44.0)
+    .height(38.0);
+    container(sprite)
+        .padding([3.0, 3.0])
+        .style(|_: &iced::Theme| container::Style {
+            background: Some(look::DEEP.into()),
+            border: iced::Border {
+                color: ON_VIEW_SOFT.scale_alpha(0.35),
+                width: 1.0,
+                radius: look::ROUND_BUTTON.into(),
+            },
+            snap: true,
+            ..Default::default()
+        })
+        .into()
+}
+
+/// The first line of a card: the dash of what the thing is doing, an optional pixel mascot
+/// badge matching Heron Studio, its name, and the control that folds the card (`fold`: its key,
+/// and whether it is folded). `lit` is how far the dash shows: it blinks while in use.
 fn card_name<'a>(
     name_of: &str,
     of: Square,
     column_width: f32,
     lit: f32,
     fold: Option<(String, bool)>,
+    sprite: Option<studio::sprites::SpriteKind>,
 ) -> Element<'a, Message> {
     let control = fold.map(|(key, folded)| fold_control(key, folded, of));
-    let room = column_width - 2.0 * PAD - INDENT - if control.is_some() { FOLD + look::S8 } else { 0.0 };
-    row![
-        container(of.dash(lit)).width(INDENT).height(24).align_y(Center),
+    let badge_room = if sprite.is_some() { 26.0 + look::S8 } else { 0.0 };
+    let room = column_width - 2.0 * PAD - INDENT - badge_room - if control.is_some() { FOLD + look::S8 } else { 0.0 };
+    let mut line = row![container(of.dash(lit)).width(INDENT).height(24).align_y(Center)].align_y(Center);
+    if let Some(kind) = sprite {
+        line = line.push(card_portrait(kind)).push(space().width(look::S8));
+    }
+    line.push(
         container(name(cut(name_of, look::fits(room, look::BODY)), Tone::Card(of)))
             .width(Fill)
             .clip(true),
-    ]
+    )
     .push(control)
     .spacing(0)
-    .align_y(Center)
     .into()
 }
 
@@ -4956,10 +5249,18 @@ fn plates<'a>(numbers: Vec<String>, of: Square) -> Element<'a, Message> {
 }
 
 /// A card: on the wall, or of a session in History. Its face is a button that sends `opens`,
-/// the view it opens; its rim stands one pixel above the face.
+/// the view it opens; its rim stands one pixel above the face. Active and asking cards show
+/// crisp CCTV corner reticle ticks echoing Heron Studio.
 fn card<'a>(lines: Column<'a, Message>, of: Square, opens: Message) -> Element<'a, Message> {
-    let face = button(lines.spacing(look::S8))
-        .padding(PAD)
+    let body = container(lines.spacing(look::S8)).padding(PAD).width(Fill);
+    let content: Element<'a, Message> = match of {
+        Square::AtWork | Square::Asks => {
+            stack![body, canvas(graph::CctvCorners { of }).width(Fill).height(Fill)].into()
+        }
+        _ => body.into(),
+    };
+    let face = button(content)
+        .padding(0)
         .width(Fill)
         .style(look::card(of))
         .on_press(opens);
@@ -8382,5 +8683,157 @@ mod resting_tests {
         feed(&mut app, vec![Message::Folders(vec!["~/Projects/heron".to_owned()])]);
         assert!(!app.draft.folders_loading);
         assert!(shows(&app, "~/Projects/heron"));
+    }
+
+    #[test]
+    fn studio_opens_tracks_modes_and_closes_on_escape() {
+        let neon = Item {
+            id: "antigravity:neon-1".to_owned(),
+            source: Source::Process,
+            kind: Kind::Agent,
+            isolation: Isolation::Process,
+            name: "Studio Build".to_owned(),
+            running: true,
+            started_by: "Antigravity".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: "at work".to_owned(),
+            active: true,
+            since: None,
+            detail: Detail::Agent {
+                harness: "antigravity".to_owned(),
+                pid: 0,
+                folder: Some("/home/u/Projects/heron".to_owned()),
+                session_file: Some("/tmp/heron-test-neon.jsonl".to_owned()),
+                asks: Vec::new(),
+                last_deed: Some("edit dashboard/src/studio.rs".to_owned()),
+                worker: None,
+                pane: None,
+                helpers: Vec::new(),
+            },
+            ending: None,
+        };
+        let mut app = App::new(None, Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![neon],
+            ..Sight::default()
+        })));
+        let _ = app.update(Message::Open(Open::Studio));
+        let _ = app.update(Message::View((
+            Want::Session {
+                session_file: "/tmp/heron-test-neon.jsonl".to_owned(),
+            },
+            Seen::Session {
+                deeds: Vec::new(),
+                words: crate::sources::omp::Words {
+                    model: Some("gemini-4-neon-xhigh".to_owned()),
+                    said: None,
+                    thought: Some("Checking the 2.4x focus magnifier crop.".to_owned()),
+                },
+            },
+        )));
+        assert_eq!(app.open, Some(Open::Studio));
+        assert_eq!(app.studio.actors.len(), 1);
+        assert!(shows(&app, "Studio"));
+        assert!(shows(&app, "Active only"));
+        assert!(shows(&app, "GEMINI 4 NEON"));
+        assert!(!shows(&app, "YOLO props"));
+
+        // Switching to All reveals the YOLO props toggle.
+        let _ = app.update(Message::Studio(studio::Act::Tracking(studio::sim::TrackingMode::All)));
+        assert_eq!(app.studio.tracking, studio::sim::TrackingMode::All);
+        assert!(shows(&app, "YOLO props"));
+
+        // Stepping simulation and typewriter advances cleanly.
+        let _ = app.update(Message::Studio(studio::Act::Step));
+        let _ = app.update(Message::Studio(studio::Act::Type));
+        assert_eq!(app.studio.tick, 1);
+        assert!(app.studio.visible_dialogue().starts_with("Ch"));
+
+        // Escape closes Studio back to the wall.
+        let _ = app.update(Message::Uninspect);
+        assert_eq!(app.open, None);
+    }
+
+    #[test]
+    fn view_transitions_retain_surviving_seen_entries_and_studio_watches_seated_actors() {
+        let make_agent = |id: &str, name: &str, file: &str, active: bool| Item {
+            id: id.to_owned(),
+            source: Source::Process,
+            kind: Kind::Agent,
+            isolation: Isolation::Process,
+            name: name.to_owned(),
+            running: true,
+            started_by: "Antigravity".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: if active { "at work" } else { "waiting" }.to_owned(),
+            active,
+            since: None,
+            detail: Detail::Agent {
+                harness: "antigravity".to_owned(),
+                pid: 0,
+                folder: Some("/home/u/Projects/heron".to_owned()),
+                session_file: Some(file.to_owned()),
+                asks: Vec::new(),
+                last_deed: None,
+                worker: None,
+                pane: None,
+                helpers: Vec::new(),
+            },
+            ending: None,
+        };
+
+        let items: Vec<Item> = (1..=6)
+            .map(|n| {
+                make_agent(
+                    &format!("antigravity:s{n}"),
+                    &format!("B-Agent-{n}"),
+                    &format!("/tmp/heron-s{n}.jsonl"),
+                    false,
+                )
+            })
+            .collect();
+        let mut app = App::new(None, Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: items.clone(),
+            ..Sight::default()
+        })));
+        let _ = app.update(Message::Open(Open::Studio));
+        let session_want = Want::Session {
+            session_file: "/tmp/heron-s6.jsonl".to_owned(),
+        };
+        let _ = app.update(Message::View((
+            session_want.clone(),
+            Seen::Session {
+                deeds: Vec::new(),
+                words: crate::sources::omp::Words {
+                    model: Some("gemini-4-carbon-high".to_owned()),
+                    said: Some("All quiet.".to_owned()),
+                    thought: None,
+                },
+            },
+        )));
+
+        // Adding a 7th idle agent sorting alphabetically first ("A-New") must NOT drop seated s6's Want::Session.
+        let mut seven = vec![make_agent("antigravity:s7", "A-New", "/tmp/heron-s7.jsonl", false)];
+        seven.extend(items);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: seven,
+            ..Sight::default()
+        })));
+        assert!(app.active_wants().contains(&session_want));
+        assert!(!app.active_wants().contains(&Want::Session {
+            session_file: "/tmp/heron-s7.jsonl".to_owned()
+        }));
+
+        // Transitioning directly from Studio -> Thing(s6) must retain s6's cached Seen::Session.
+        let _ = app.update(Message::Open(Open::Thing("antigravity:s6".to_owned())));
+        assert!(app.seen.contains_key(&session_want));
+        assert!(shows(&app, "gemini-4-carbon-high"));
+
+        // Transitioning back Thing(s6) -> Studio must also retain s6's cached Seen::Session.
+        let _ = app.update(Message::Open(Open::Studio));
+        assert!(app.seen.contains_key(&session_want));
     }
 }

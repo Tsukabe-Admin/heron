@@ -155,13 +155,16 @@ fn form_of(arguments: &Value) -> Option<String> {
     Some(questions::form(&asked))
 }
 
-/// Which model the agent of a session runs on, and what it said last.
+/// Which model the agent of a session runs on, what it said last, and its newest thinking summary.
 #[derive(Clone, PartialEq, Default, Debug, serde::Serialize)]
 pub struct Words {
     /// The model of its last message: "anthropic/claude-opus-5-5".
     pub model: Option<String>,
     /// Its last message that has words in it, in Markdown, as it wrote it.
     pub said: Option<String>,
+    /// The newest thinking block summary, used by Studio's RPG dialogue box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought: Option<String>,
 }
 
 /// What `Words` says of the session in `session_file`, from the end of it: the last
@@ -192,9 +195,22 @@ fn words_in(tail: &str) -> Words {
         model: Option<String>,
     }
     let mut words = Words::default();
-    // Only the agent's own messages are read whole; the rest are passed over unread.
-    let theirs = tail.lines().rev().filter(|line| line.contains(r#""role":"assistant""#));
-    for message in theirs.filter_map(|line| serde_json::from_str::<Entry>(line).ok()?.message) {
+    let mut crossed_user = false;
+    // Only user/assistant messages are parsed; stop pulling `thought` once we cross a user turn
+    // so Turn 1's old reasoning never masks Turn 2's live tool calls in Studio.
+    for line in tail.lines().rev() {
+        let is_assistant = line.contains(r#""role":"assistant""#);
+        let is_user = line.contains(r#""role":"user""#);
+        if !is_assistant && !is_user {
+            continue;
+        }
+        let Some(message) = serde_json::from_str::<Entry>(line).ok().and_then(|e| e.message) else {
+            continue;
+        };
+        if message.role == "user" {
+            crossed_user = true;
+            continue;
+        }
         if message.role != "assistant" {
             continue;
         }
@@ -204,6 +220,19 @@ fn words_in(tail: &str) -> Words {
                 (None, model) => model,
                 (Some(_), None) => None,
             };
+        }
+        if !crossed_user && words.thought.is_none() {
+            // Walk content blocks in reverse so interleaved thinking surfaces the newest thought.
+            let thinking = message
+                .content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .rev()
+                .filter(|block| block["type"] == "thinking")
+                .filter_map(|block| block["thinking"].as_str())
+                .find_map(clean_thought);
+            words.thought = thinking;
         }
         let text: Vec<&str> = message
             .content
@@ -220,6 +249,26 @@ fn words_in(tail: &str) -> Words {
         }
     }
     words
+}
+
+/// Condenses raw reasoning text into a concise, single-line summary for Studio's dialogue box.
+pub(crate) fn clean_thought(raw: &str) -> Option<String> {
+    let cleaned: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+    const LIMIT: usize = 240;
+    let mut chars = cleaned.chars();
+    let head: String = chars.by_ref().take(LIMIT).collect();
+    if chars.next().is_some() {
+        let cut = head
+            .rfind(' ')
+            .filter(|&at| head[..at].chars().count() > LIMIT / 2)
+            .unwrap_or(head.len());
+        Some(format!("{}…", &head[..cut]))
+    } else {
+        Some(head)
+    }
 }
 
 /// The last `bytes` of a file as text, from the first whole line on.
@@ -416,13 +465,17 @@ mod tests {
     fn the_model_is_the_last_messages_and_the_words_the_last_ones_with_words() {
         let said = r#"{"type":"message","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-5-5","content":[{"type":"text","text":"Done: **the picker**.\n\n```sh\ncargo test\n```"}]}}"#;
         let user = r#"{"type":"message","message":{"role":"user","content":"and \"role\":\"assistant\" in words"}}"#;
-        let working = r#"{"type":"message","message":{"role":"assistant","provider":"anthropic","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"…"},{"type":"text","text":"  "},{"type":"toolCall","id":"t1","name":"bash","arguments":{}}]}}"#;
+        let working = r#"{"type":"message","message":{"role":"assistant","provider":"anthropic","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"Inspecting the picker layout before editing."},{"type":"text","text":"  "},{"type":"toolCall","id":"t1","name":"bash","arguments":{}}]}}"#;
         let words = words_in(&format!("{said}\n{user}\n{working}\n"));
         // The model was changed after its last words: the newer one is what it runs on.
         assert_eq!(words.model.as_deref(), Some("anthropic/claude-opus-5-5"));
         assert_eq!(
             words.said.as_deref(),
             Some("Done: **the picker**.\n\n```sh\ncargo test\n```")
+        );
+        assert_eq!(
+            words.thought.as_deref(),
+            Some("Inspecting the picker layout before editing.")
         );
         assert_eq!(words_in(&format!("{user}\n")), Words::default());
     }
@@ -443,5 +496,33 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(words.model.as_deref(), Some("anthropic/claude-opus-5-5"));
         assert_eq!(words.said.as_deref(), Some("Reading the log."));
+    }
+
+    #[test]
+    fn words_in_stops_thought_at_user_turn_and_picks_newest_interleaved_thinking() {
+        let turn1 = r#"{"type":"message","message":{"role":"assistant","provider":"anthropic","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"Old turn 1 thought."},{"type":"text","text":"Done turn 1."}]}}"#;
+        let user2 = r#"{"type":"message","message":{"role":"user","content":"Now do turn 2"}}"#;
+        let turn2_tool = r#"{"type":"message","message":{"role":"assistant","provider":"anthropic","model":"claude-opus-5-5","content":[{"type":"toolCall","id":"t2","name":"bash","arguments":{}}]}}"#;
+        let words = words_in(&format!("{turn1}\n{user2}\n{turn2_tool}\n"));
+        assert_eq!(words.thought, None);
+        assert_eq!(words.said.as_deref(), Some("Done turn 1."));
+
+        let interleaved = r#"{"type":"message","message":{"role":"assistant","provider":"anthropic","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"First thought."},{"type":"toolCall","id":"t3","name":"read","arguments":{}},{"type":"thinking","thinking":"Newest interleaved thought."}]}}"#;
+        let latest = words_in(&format!("{turn1}\n{user2}\n{interleaved}\n"));
+        assert_eq!(latest.thought.as_deref(), Some("Newest interleaved thought."));
+    }
+
+    #[test]
+    fn clean_thought_truncates_multibyte_utf8_by_char_count() {
+        // 45 3-byte Japanese chars (135 bytes) + space + 210 3-byte chars = 256 chars total.
+        let prefix = "あ".repeat(45);
+        let suffix = "い".repeat(210);
+        let cleaned = clean_thought(&format!("{prefix} {suffix}")).unwrap();
+        // Must NOT truncate down to 45 chars at byte 135; must preserve ~240 chars + ellipsis.
+        assert!(
+            cleaned.chars().count() >= 240,
+            "got {} chars: {cleaned}",
+            cleaned.chars().count()
+        );
     }
 }

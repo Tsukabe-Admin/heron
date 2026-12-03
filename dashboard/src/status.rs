@@ -26,7 +26,7 @@ use crate::{
     model::{Detail, Gauge, Meter, Sight},
     sight,
     sources::{
-        asks, gpu, omp,
+        antigravity, asks, gpu, omp,
         procs::{self, Procs},
         tern::{self, Pane},
         workers,
@@ -82,16 +82,11 @@ impl Now {
         let mut spilled_warnings = 0;
         for item in &sight.items {
             match &item.detail {
-                Detail::Agent {
-                    asks: open_asks,
-                    worker,
-                    pane,
-                    ..
-                } if item.running => {
+                Detail::Agent { asks: open_asks, .. } if item.running => {
                     agents += 1;
                     if !open_asks.is_empty() {
                         asks += 1;
-                    } else if !item.active && (worker.is_some() || pane.is_some()) {
+                    } else if !item.active && item.knows_waiting() {
                         waiting += 1;
                     }
                 }
@@ -144,16 +139,28 @@ impl Now {
     }
 
     /// A fast look taken by `heron --sample` when the window is closed: cards already read, plus
-    /// the agents found from `/proc`, Tern and worker reports (no Docker or Incus calls).
+    /// the agents found from `/proc`, Tern, Antigravity and worker reports (no Docker or Incus calls).
     pub fn from_quick_look(cards_now: &[gpu::Now], at: u64) -> Self {
         let panes = tern::panes().unwrap_or_default();
         let processes = procs::Scanner::default().look();
+        let antigravity_convs = if sight::antigravity_running(&processes) {
+            antigravity::conversations(at).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let questions = asks::questions();
-        let asking = |session_file: &str| omp::open_question(session_file).is_some();
+        let asking = |session_file: &str| {
+            if antigravity::is_transcript(session_file) {
+                antigravity::open_question(session_file).is_some()
+            } else {
+                omp::open_question(session_file).is_some()
+            }
+        };
         Self::quick(
             &workers::reports(),
             &panes,
             &processes,
+            &antigravity_convs,
             asking,
             &questions,
             cards_now,
@@ -162,12 +169,15 @@ impl Now {
     }
 
     /// `from_quick_look` from what was read, counting agents by the window's own rule: an agent
-    /// Heron started that has not ended, and a harness that runs in a terminal. `asking` says
-    /// whether the session in a file waits on an answer.
+    /// Heron started that has not ended, a harness that runs in a terminal, and live Antigravity
+    /// desktop conversations while Antigravity runs. `asking` says whether the session in a file
+    /// waits on an answer.
+    #[expect(clippy::too_many_arguments, reason = "testable snapshot inputs kept explicit")]
     fn quick(
         reports: &[Report],
         panes: &[Pane],
         processes: &Procs,
+        antigravity_convs: &[antigravity::Conversation],
         asking: impl Fn(&str) -> bool,
         questions: &[Question],
         cards_now: &[gpu::Now],
@@ -229,6 +239,18 @@ impl Now {
                 in_use = true;
             } else {
                 waiting += 1;
+            }
+        }
+        if sight::antigravity_running(processes) {
+            for conv in antigravity_convs {
+                agents += 1;
+                if conv.session_file.as_deref().is_some_and(&asking) {
+                    asks += 1;
+                } else if conv.active {
+                    in_use = true;
+                } else {
+                    waiting += 1;
+                }
             }
         }
         let mut site_envs: HashSet<Option<&str>> = HashSet::new();
@@ -541,6 +563,7 @@ mod tests {
             &[worker],
             &panes,
             &processes,
+            &[],
             |file| file == "/s/asks.jsonl",
             &[],
             &[],
@@ -661,6 +684,7 @@ mod tests {
             &[],
             &panes,
             &processes,
+            &[],
             |file| file == "/s/asks.jsonl",
             &questions,
             &[],
@@ -687,8 +711,59 @@ mod tests {
             last_output: 0,
         }];
         let one = [q("q-6", AskKind::Tool, None, Some("9"), "61:omp,60:omp")];
-        let quick = Now::quick(&[], &pane_9, &nested, |_| false, &one, &[], 9);
+        let quick = Now::quick(&[], &pane_9, &nested, &[], |_| false, &one, &[], 9);
         assert_eq!((quick.agents, quick.asks, quick.in_use), (2, 1, true));
+    }
+
+    #[test]
+    fn antigravity_desktop_conversations_count_only_while_app_runs() {
+        use crate::sources::{antigravity::Conversation, procs::About};
+
+        let convs = vec![
+            Conversation {
+                id: "c1".to_owned(),
+                title: "Working".to_owned(),
+                folder: Some("/home/u/heron".to_owned()),
+                session_file: Some("/a/c1/.system_generated/logs/transcript.jsonl".to_owned()),
+                active: true,
+                last_modified: 100,
+            },
+            Conversation {
+                id: "c2".to_owned(),
+                title: "Waiting".to_owned(),
+                folder: Some("/home/u/heron".to_owned()),
+                session_file: Some("/a/c2/.system_generated/logs/transcript.jsonl".to_owned()),
+                active: false,
+                last_modified: 90,
+            },
+            Conversation {
+                id: "c3".to_owned(),
+                title: "Asking".to_owned(),
+                folder: Some("/home/u/heron".to_owned()),
+                session_file: Some("/a/c3/.system_generated/logs/transcript.jsonl".to_owned()),
+                active: true,
+                last_modified: 95,
+            },
+        ];
+
+        // App not running: conversations are ignored.
+        let idle_procs = Procs::told(vec![]);
+        let off = Now::quick(&[], &[], &idle_procs, &convs, |_| false, &[], &[], 100);
+        assert_eq!((off.agents, off.asks, off.waiting, off.in_use), (0, 0, 0, false));
+
+        // App running: one active (in_use), one waiting, one asking.
+        let running_procs = Procs::told(vec![(400, 1, "antigravity", false, About::default())]);
+        let on = Now::quick(
+            &[],
+            &[],
+            &running_procs,
+            &convs,
+            |file| file.contains("/c3/"),
+            &[],
+            &[],
+            100,
+        );
+        assert_eq!((on.agents, on.asks, on.waiting, on.in_use), (3, 1, 1, true));
     }
 
     #[test]
