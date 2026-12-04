@@ -58,19 +58,19 @@ const STAGE: Size = Size::new(1220.0, 522.0);
 const STAGE_LARGE: Size = Size::new(2340.0, 1022.0);
 
 /// One headless renderer at a time: two at once on the graphics card end the test program.
-static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-const BOTH: [(Mode, &str); 2] = [(Mode::Dark, "night"), (Mode::LightGrey, "day")];
+pub(crate) const BOTH: [(Mode, &str); 2] = [(Mode::Dark, "night"), (Mode::LightGrey, "day")];
 
 /// Draws views to PNG files.
-struct Camera {
+pub(crate) struct Camera {
     renderer: iced::Renderer,
     dir: PathBuf,
     log: fs::File,
 }
 
 impl Camera {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         for font in FONTS {
             font_system()
                 .write()
@@ -131,7 +131,7 @@ impl Camera {
         .expect("the picture written");
     }
 
-    fn shoot<M>(&mut self, name: &str, mode: Mode, size: Size, element: Element<'_, M>) {
+    pub(crate) fn shoot<M>(&mut self, name: &str, mode: Mode, size: Size, element: Element<'_, M>) {
         let rgba = self.render(mode, size, element);
         self.save(name, size, &rgba);
     }

@@ -5,7 +5,7 @@
 
 mod overlay;
 #[cfg(test)]
-mod pictures;
+pub(crate) mod pictures;
 pub mod room;
 pub mod scene;
 pub mod sim;

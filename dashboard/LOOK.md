@@ -15,11 +15,12 @@ in both.
    one), and a line of light along its top. Active (`at work`) and asking (`asks you`) cards wear
    crisp `8 px` CCTV corner reticle ticks echoing Heron Studio, and agent/local-model cards show
    their `20×16` Studio pixel mascot in a small recessed portrait beside their dash. Space
-   separates cards; there are no dividers between columns, and one hairline in the colour of a
+   separates cards; there are no dividers between them, and one hairline in the colour of a
    groove above the key at the foot, where the cards scroll away under it.
 2. **A colour says one thing, everywhere on the wall.** The key at the foot of the wall says it
    in words, always, so that nobody has to remember it. The one place where colours name
-   something else is the panel at the top (rule 13), which names its colours itself.
+   something else is the panel (rule 13), with its readout in the bar of the tabs: it names its
+   colours itself.
 
    | Colour | Says |
    | --- | --- |
@@ -41,8 +42,8 @@ in both.
 4. **Every text can be read.** Each ink has a contrast of at least 4.5 to 1 against what it
    stands on, as it is drawn, also under the pointer. That is why red carries no words:
    neither ink reaches that on it.
-5. **Three text sizes at most.** Large is for the name of a part of the wall and the name a
-   view is about. Body is for names of things. Small is for facts, for the words on a button,
+5. **Three text sizes at most.** Large is for the name a view is about. Body is for names: of
+   things, of the wall's tabs and of its parts. Small is for facts, for the words on a button,
    and for the first fact of a card, which says what the thing is doing in a heavier weight.
 6. **Two crisp typefaces, each with a clear job.** Nunito ExtraBold for names, titles, card
    status lines and buttons, paired with Nunito SemiBold for facts — clean and geometric to match
@@ -63,7 +64,8 @@ in both.
    pressed the navy is pressed in, as deep as a hollow.
 10. **Nothing moves by itself, but for the panel and what is in use.** The window is still
     until something on this PC changes or the pointer comes. The waves of the panel move on by
-    one step every two seconds; the text cursor blinks in a field. While something is really
+    one step every two seconds, and the numbers of its readout with them; the text cursor blinks
+    in a field. While something is really
     in use, a small round light beside the name "Heron" fades slowly out and back, and so does
     the dash before the name of each thing in use: a glance tells that work is going on, and
     where. In use is measured, never guessed: an agent at work; a sandbox with a command
@@ -136,9 +138,21 @@ in both.
     log a click on it opens that sandbox, and its floor lightens under the pointer. What a
     console or a log printed lies in a code box: the well, a step deeper than a hollow and less
     round (6), in JetBrains Mono.
-13. **The panel at the top is the PC's own instruments**, styled as a 1980s Japanese studio
+13. **The panel is the PC's own instruments, on "This PC"**, styled as a 1980s Japanese studio
     rack unit: a raised navy panel with a crisp `1 px` cool bevel, in two groups, each under its
-    heading, and under both the span its columns reach back over. "How busy", with its legend at
+    heading, and under both the span its columns reach back over.
+
+    **On the wall the panel lies folded into a readout**, at the right of the bar of the tabs
+    (rule 25): a small raised plate of the panel's navy that says "This PC" and, after a square
+    of its colour, how busy the processor and each graphics card are now and how much of each
+    one's memory is in use, "CPU 12% · 14.6 GB", "Card 0 27% · 3.0 GB"; in a wall too narrow
+    for that, without the memory, and under the tabs where there is no room beside them. A
+    graphics card's warning (its yellow plate, below) or a model in the PC's memory (rule 12) puts a
+    yellow plate on it, "1 warns". A click opens "This PC": the panel in full, and under it
+    the model runtimes, which are what holds the cards' memory. While "This PC" is open the
+    readout lies pressed in, as deep as a hollow.
+
+    "How busy", with its legend at
     the right of the heading (each colour with its newest value): how busy the processor and each
     graphics card were, rendered inside a recessed `WELL` oscilloscope screen as **separate
     horizontal Pixel LED lanes** (one recessed `DEEP` track per device — `CPU`, `Card 0`, `Card 1`
@@ -159,8 +173,6 @@ in both.
     and the PC's memory, mint card 0, yellow card 1. Under a card's dial a line says how warm it
     is and what it draws, "45 °C, 76 W"; past 85 °C, when the card slows itself down to protect
     itself, or at 95 % of its memory, that line is a yellow plate instead ("87 °C", "96% full").
-    At the right of "Memory in use", "Keeping the PC awake" while Heron holds the PC from
-    sleeping (rule 10's "in use").
 
     **The span** is four choices built like History's (rule 21), "5 min", "1 h", "24 h" and
     "7 days"; the one picked lies pressed in. The window opens on "5 min", the live view: a
@@ -176,7 +188,7 @@ in both.
     first and "now". While what was written down is read, and where nothing was, the waves'
     place says so in the softer ink. In a window under 700 pixels tall the panel is lower:
     the waves lose their time labels (the heading says the span instead, "How busy, 24 h")
-    and the dials their totals, so that the cards still show under it.
+    and the dials their totals, so that the model runtimes still show under it.
 14. **Tight hardware corners, sharper inside**: 6 for a view sheet, 4 for a card or panel, 3 for
     a button, a field or a card's hollow, 2 for a plate in a hollow. What lies inside another
     thing is never rounder than it.
@@ -253,8 +265,8 @@ in both.
 23. **Heron's own questions ask like an agent's, and nudge no answer.** Its sandbox server asks
     before a tool call the user's rules say to ask about ("Give a new sandbox the whole
     internet?"); its site filter asks when a sandbox tries a site it was not given ("Wants to
-    reach pypi.org"). Each is a yellow card under "Asks you", named after the agent or the
-    sandbox that asks, "asked 2 min ago, answer it here"; the sandbox's own card turns the
+    reach pypi.org"). Each is a yellow row under "Asks you" (rule 25), named after the agent or
+    the sandbox that asks, "asked 2 min ago, answer it here"; the sandbox's own card turns the
     asking yellow too. In the view, under "It asks you", the question's words lie in a hollow:
     the title, then what it is about in the softer ink. Under it one plain line says when it
     ends ("Refused by itself in 9 min if you do not answer") or how often the sandbox tried
@@ -298,14 +310,55 @@ in both.
     mascot's colour and the colour of what the agent is doing are squares beside words in the
     view's ink (rule 3), as in the panel's legends.
 
+25. **The wall is a monitoring station: what asks, then a tab for each kind of thing, then its
+    cards in a grid.** It takes three habits from the software that camera stations run,
+    because each does a job here, and none of their costume (no camera numbers, no "REC", no
+    scanlines: rule 10 and "Not allowed" stand). Studio (rule 24) is the camera picture, to
+    watch; the wall is the desk, where every thing is a card with its facts, to read and to
+    act on.
+
+    **What asks stays in sight.** Under the top line, "Asks you": a row as wide as the wall
+    for each open question, oldest first, yellow like the card of what asks (navy while its
+    view is open): the dash and the name of what asks, the question in the heavier weight,
+    and at the right since when and where it is answered. The names take one width, so the
+    questions line up. The rows do not scroll away with the cards and are there whichever
+    tab is open. Two rows at most (one in a window under 700 pixels tall), then "And 3 more:
+    press n for the next one."
+
+    **A tab for each kind of thing**, in one bar: "Agents", "Containers" (Incus sandboxes and
+    other Incus containers, and Docker containers: a card says which it is) and "Virtual
+    machines", which is "VMs" in a wall narrower than 1150 pixels, so that the readout keeps
+    its place beside the tabs; at the bar's right the readout that opens "This PC" (rule 13).
+    A tab says its name in the body size and, in the softer ink, how many things it holds,
+    running or not: as many as it has cards. The open one is
+    filled with the wall's ink, as the mode picked is at the foot (rule 16); the others lie
+    flat and lighten under the pointer. The window opens on the agents. A tab that holds
+    something asking wears a yellow plate, "1 asks", "2 ask": yellow says the same as
+    everywhere (rule 2), also on a tab that is not open. Opening a thing by any way (a row of
+    "Asks you", a notification, `n`, the command line) shows the tab it is on. `n` goes to the
+    next thing that needs you: open questions first, an agent's or a sandbox's, then agents
+    that wait for you.
+
+    **The cards of the open tab stand in a grid**, as many in a row as fit at 340 pixels or
+    more each (three in the window Heron opens with, two beside an open view and in the
+    narrowest window, four at most), under one line in the softer ink that says how far the
+    tab's things are kept apart from the rest of the PC ("On this PC: an agent sees your files
+    and your network."). Every card of what runs keeps room for three lines of facts and a
+    row of plates, used or not, so the cards of a row are equally tall and a thing is found by
+    where it stands. Cards never change places by themselves. An agent that ended by itself
+    stays among the agents; a container or a virtual machine that does not run steps back
+    under "Not running", as a card of one line. A tab with nothing on it says in one line what
+    would show up there and how ("No virtual machine. One shows up here when an agent asks the
+    sandbox server for a whole computer."); no empty cards are drawn.
+
 ## Not allowed
 
 - A colour that is not in rule 2 or one of the tones named in `src/look.rs`, or one of them
   used for anything but what rule 2 says. No colour for decoration or for emphasis.
 - Words on red.
 - A coloured shadow; a glow anywhere; a shadow under something that cannot be clicked, other
-  than the view, the card over the window, the panel and the plates in a card's hollow; a
-  gradient but in a wave's body or a day's bar of Usage; a frame around a card.
+  than the view, the card over the window, the panel and the plates in a card's hollow and on a
+  tab; a gradient but in a wave's body or a day's bar of Usage; a frame around a card.
 - The logo's lettering in the window.
 - Kanji or kana as decoration; sun, wave or blossom motifs; brush typefaces.
 - ASCII boxes, brackets as buttons, meters drawn with characters.
@@ -348,12 +401,18 @@ apart, code set as code, the model in use named, and an agent's text "the same f
 uses": the views of rule 12 and the Markdown of rule 20.
 
 - **Layout:** at the top of the wall the app's picture and name (with the light of rule 10
-  beside it while something is in use), one line that says what is going on, and the two
-  ways to something new: "Give an agent a task" and "History"; under them the panel, the
-  waves taking about three fifths of its width and the dials the rest, and under both, at the
-  left, the four choices of the span. Then, when an agent asks something, a row with one card
-  for each question. Then three columns, one for each way a thing can be kept apart from the
-  rest of the PC; further right means further apart.
+  beside it while something is in use), one line that says what is going on ("2 agents ·
+  keeping the PC awake · press n for next": how many agents there are, that Heron holds the
+  PC from sleeping while it does, rule 10's "in use", and the key to what needs you), and the ways to
+  other views: "Give an agent a task", "Studio" and "History". Then, when something asks, a
+  row for each question. Then the bar of the tabs with the panel's readout at its right, and
+  under it the cards of the open tab in a grid (rule 25). The panel itself, the waves taking
+  about three fifths of its width and the dials the rest, and under both, at the left, the
+  four choices of the span, is on "This PC", with the model runtimes under it. Until
+  2026-12-03 the wall was the panel and under it three columns, one for each way a thing can
+  be kept apart from the rest of the PC; measured, the first card started 59 % of the way
+  down the window, and two thirds of the room under the panel went to things that were not
+  running (`pictures/wall-before-*.png`, `pictures/studies/wall-*.png`).
   At the foot, the key. The view of a clicked thing is a navy sheet at the right, standing
   higher than the cards; in a window narrower than 1150 pixels it takes the place of the wall.
   The view of a sandbox or a Docker container lists what it may use as fields, with "Save
@@ -421,8 +480,12 @@ Iced's own simulator from real data at twice the size, and halved, four pixels i
 before it is measured, since the measurer counts in the window's own pixels. Studio's states
 do not come on cue from real agents: `HERON_PICTURES=<folder> cargo test -p heron
 studio::pictures -- --ignored` stages pretend ones through the real simulation and draws the
-real view at the window's own size (`pictures/studio/`). The ones it last passed on are in
-`pictures/`.
+real view at the window's own size (`pictures/studio/`). The wall's states do not come on cue
+either (twelve agents, a question, a virtual machine): `HERON_PICTURES=<folder> cargo test -p
+heron app::pictures -- --ignored` stages pretend things, feeds them to the window as a look at
+the PC and draws the real view at 1280×800, 900×800, 1280×640 and 900×560 in both modes
+(`pictures/wall/`, where `before-*.png` are the same states on the wall as it was until
+2026-12-03). The ones it last passed on are in `pictures/`.
 
 Eleven tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
 ink on every ground it is used on, in both modes, at rest, under the pointer, pressed and in
@@ -439,10 +502,16 @@ busy one in full. Rule 24 has its own in `src/studio/`: one in `sim.rs` walks ev
 from all six desks, the way back and a wake-up at every step, and fails if a sprite's box
 ever enters a furniture box or leaves the floor; `room.rs` holds every walkway against the
 furniture; `scene.rs` that the scale is a whole number and only spare rows are cut;
-`overlay.rs` that a label takes a free place and a line goes round a desk.
+`overlay.rs` that a label takes a free place and a line goes round a desk. Rule 25 has three
+in `src/app.rs`: that a tab shows only its kind, and says what would show up while it holds
+nothing; that a question on a tab that is not open shows as a row of "Asks you" and as a
+plate on its own tab, and that its row opens its view and shows its tab; and that `n` goes to
+the next thing that needs you and shows the tab it is on.
 On the navy panel, mint and pink are only ever drawn, never written, and the measurer leaves
 them out, also where they blend into the navy at a ring's soft edge; a window too short to
-show whole lines at its foot is measured without them. While a card stands open over the
+show whole lines at its foot is measured without them. The scroller of a scroll bar is no
+letter: taken for one, it joins the corner ticks and fold marks of the cards beside it into
+a run of "text". While a card stands open over the
 window, the measurer knows every colour under the scrim, and leaves out the text there: it
 is not there to be read.
 

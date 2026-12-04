@@ -11,8 +11,11 @@
 mod changes_view;
 mod history_view;
 mod next_key;
+#[cfg(test)]
+mod pictures;
 mod rule_ask;
 mod tell_view;
+mod wall;
 
 pub use history_view::{Sources, Start};
 
@@ -83,6 +86,9 @@ const PAD: f32 = look::S16;
 const INDENT: f32 = look::S20;
 /// How wide a card's fold control is: its 12 pixel mark with 4 around it.
 const FOLD: f32 = look::S20;
+/// How tall a row of plates in a card's hollow is: a small line, the plate's own padding, the
+/// light along its top, and the room above it.
+const PLATES: f32 = look::SMALL_LINE + 2.0 * look::PLATE_PAD[0] + 1.0 + look::S4;
 /// How large the app's picture is at the top of the wall.
 const ICON: f32 = 32.0;
 /// How tall the waves of the panel at the top of the wall are, and how wide a dial is; and
@@ -122,8 +128,8 @@ const HISTORY: &str = "History";
 const STUDIO_STEP_MS: u64 = 300;
 const STUDIO_FRAME_MS: u64 = STUDIO_STEP_MS / studio::sim::FRAMES_PER_STEP as u64;
 const STUDIO_TYPE_MS: u64 = 35;
-/// What the panel says while the PC is kept awake.
-const AWAKE: &str = "Keeping the PC awake";
+/// What the wall's top line says while the PC is kept awake.
+const AWAKE: &str = "keeping the PC awake";
 /// The button that has Ollama let go of a model.
 const UNLOAD: &str = "Unload";
 /// The button that has Ollama load a model again, where it would then go onto a graphics card;
@@ -146,21 +152,6 @@ const SNAPSHOT_NAMES: &str =
     "Name it with 1 to 40 lowercase letters, digits or hyphens, not starting with a hyphen, like before-update.";
 /// How many entries of a folder the Files part of a sandbox's view lists.
 const FILES_SHOWN: usize = 100;
-
-/// The three ways of being kept apart, least first: the heading of each column.
-const DEPTHS: [(Isolation, &str, &str); 3] = [
-    (Isolation::Process, "On this PC", "sees your files and your network"),
-    (
-        Isolation::Container,
-        "In a container",
-        "its own files, this PC's kernel",
-    ),
-    (
-        Isolation::Vm,
-        "In a virtual machine",
-        "its own kernel, a whole computer",
-    ),
-];
 
 /// What the view beside the wall shows.
 #[derive(Clone, PartialEq, Debug)]
@@ -199,6 +190,8 @@ pub enum Message {
     Tick,
     Open(Open),
     Close,
+    /// Shows another tab of the wall.
+    Tab(wall::Tab),
     /// A change to the answer to a question, by the question's key.
     Answering(String, form::Change),
     /// Typing an answer that is written rather than picked, by the question's key.
@@ -396,6 +389,8 @@ pub struct App {
     sight: Option<Sight>,
     history: History,
     open: Option<Open>,
+    /// The tab of the wall that is shown.
+    tab: wall::Tab,
     /// What the open view's own sources said last.
     seen: HashMap<Want, Seen>,
     screen: Option<((String, String), image::Handle)>,
@@ -631,6 +626,7 @@ impl App {
             sight: None,
             history: History::default(),
             open,
+            tab: wall::Tab::default(),
             seen: HashMap::new(),
             screen: None,
             icon: image::Handle::from_bytes(include_bytes!("../assets/heron-icon-64.png").as_slice()),
@@ -861,6 +857,10 @@ impl App {
                 }
                 self.sight = Some(sight);
                 self.keep_questions();
+                // Opened from the command line by name: its tab is known only now.
+                if first && let Some(Open::Thing(key)) = self.open.clone() {
+                    self.show_tab_of(&key);
+                }
                 if self.starting.as_deref().is_some_and(|id| self.find(id).is_some()) {
                     self.starting = None;
                 }
@@ -1108,6 +1108,7 @@ impl App {
                 match &open {
                     Open::Thing(id) => {
                         self.unseen.remove(id);
+                        self.show_tab_of(id);
                     }
                     Open::Changes(id) => self.changes_page.enter(id),
                     Open::NewTask | Open::History | Open::Studio => {}
@@ -1148,6 +1149,10 @@ impl App {
             Message::Close => {
                 self.open = None;
                 self.leave_view();
+                Task::none()
+            }
+            Message::Tab(tab) => {
+                self.tab = tab;
                 Task::none()
             }
             Message::Past(act) => self.history_act(act),
@@ -1951,23 +1956,25 @@ impl App {
         }))
     }
 
-    /// Agents that need your attention, in order: open questions first (oldest first), then
-    /// unseen or waiting agents (unseen first, then oldest first).
+    /// What needs your attention, in order: open questions first (oldest first), an agent's or a
+    /// sandbox's; then unseen or waiting agents (unseen first, then oldest first).
     fn needs_you(&self) -> Vec<&Item> {
         let mut waiting: Vec<(u8, u64, &Item)> = self
             .things()
             .iter()
             .filter_map(|item| {
-                let Detail::Agent { asks, .. } = &item.detail else {
-                    return None;
+                let asks = match &item.detail {
+                    Detail::Agent { asks, .. } | Detail::Incus { asks, .. } => asks,
+                    _ => return None,
                 };
+                let is_agent = item.kind == Kind::Agent;
                 let unseen = self.unseen.contains(&item.id);
                 if !asks.is_empty() {
                     let oldest = asks.iter().map(|ask| ask.at).min().unwrap_or(u64::MAX);
                     Some((0, oldest, item))
-                } else if unseen {
+                } else if is_agent && unseen {
                     Some((1, item.since.unwrap_or(u64::MAX), item))
-                } else if item.running && !item.active && item.knows_waiting() {
+                } else if is_agent && item.running && !item.active && item.knows_waiting() {
                     Some((2, item.since.unwrap_or(u64::MAX), item))
                 } else {
                     None
@@ -2103,13 +2110,7 @@ impl App {
 
     fn page(&self, size: Size) -> Element<'_, Message> {
         let short = size.height < SHORT;
-        let wall = |width| {
-            column![
-                self.head(width, short),
-                container(self.wall(width)).height(Fill),
-                self.key(width)
-            ]
-        };
+        let wall = |width| self.wall(width, short);
         let page: Element<'_, Message> = match &self.open {
             None => wall(size.width).into(),
             // History, Studio and Changes take the whole window, as a view does in a narrow one.
@@ -2155,16 +2156,13 @@ impl App {
 
     // ---- the wall --------------------------------------------------------------------------
 
-    /// The top of the wall: the app, what is going on in one line, the ways to other views,
-    /// and under them the panel, smaller in a `short` window.
-    fn head(&self, width: f32, short: bool) -> Element<'_, Message> {
+    /// The first line of the wall: the app, what is going on in one line, and the ways to
+    /// other views.
+    fn top_line(&self, width: f32) -> Element<'_, Message> {
         let buttons = look::takes(NEW_TASK.len() + STUDIO.len() + HISTORY.len(), look::SMALL) + 6.0 * BUTTON_PAD;
         let room = width - 2.0 * MARGIN - ICON - buttons - 4.0 * BETWEEN;
-        let mut subtitle = self.summary();
-        if self.open.is_none() && !self.needs_you().is_empty() {
-            subtitle.push_str(" · press n for next");
-        }
-        let top = row![
+        let subtitle = self.subtitle();
+        row![
             image(self.icon.clone()).width(ICON).height(ICON),
             column![
                 self.named(),
@@ -2176,14 +2174,22 @@ impl App {
             press(HISTORY, Press::Second, Message::Open(Open::History)),
         ]
         .spacing(BETWEEN)
-        .align_y(Center);
-        let mut head = column![top].spacing(look::S16);
-        if let Some(sight) = &self.sight {
-            head = head.push(self.panel(sight, short, width));
+        .align_y(Center)
+        .into()
+    }
+
+    /// What the top line says under the app's name: what is going on, that the PC is kept
+    /// awake while it is, and the key to what needs you while something does.
+    fn subtitle(&self) -> String {
+        let mut subtitle = self.summary();
+        if self.awake.is_held() {
+            subtitle.push_str(" · ");
+            subtitle.push_str(AWAKE);
         }
-        container(head)
-            .padding(Padding::new(MARGIN).top(look::S16).bottom(0))
-            .into()
+        if self.open.is_none() && !self.needs_you().is_empty() {
+            subtitle.push_str(" · press n for next");
+        }
+        subtitle
     }
 
     /// The panel under the top line, in two groups, each with its heading: how busy the
@@ -2193,9 +2199,8 @@ impl App {
     /// window holds itself, or the last hour, 24 hours or 7 days of what was written down; over
     /// those the memories are waves too, in place of the dials. In a `short` window the waves
     /// are lower and lose their time labels, and the dials are smaller and lose their totals,
-    /// so that the cards still show under the panel. A card is named in full in the legend
-    /// where `width`, the wall's, leaves room for that. While the PC is kept awake, the
-    /// memory's heading says so at its right, shorter where there is no room.
+    /// so that what is under the panel still shows. A card is named in full in the legend
+    /// where `width`, the wall's, leaves room for that.
     fn panel<'a>(&'a self, sight: &'a Sight, short: bool, width: f32) -> Element<'a, Message> {
         let now = |trace: &Trace| {
             trace
@@ -2262,15 +2267,7 @@ impl App {
             .meters
             .iter()
             .map(|meter| dial(meter, Self::gauge_colour(meter.gauge), short, under_room));
-        let mut memory_heading = row![name("Memory in use", ON_VIEW)].align_y(Center);
-        if self.awake.is_held() {
-            let fits = |words: &str| {
-                look::takes("Memory in use".len(), look::BODY) + look::S16 + look::takes(words.len(), look::SMALL)
-                    <= memory_room
-            };
-            let words = if fits(AWAKE) { AWAKE } else { "Kept awake" };
-            memory_heading = memory_heading.push(space().width(Fill)).push(fact(words, ON_VIEW_SOFT));
-        }
+        let memory_heading = name("Memory in use", ON_VIEW);
         let memory_face = match self.span {
             Span::Live => Row::with_children(dials).spacing(look::S8).into(),
             _ => {
@@ -2444,100 +2441,10 @@ impl App {
         }
     }
 
-    fn wall(&self, width: f32) -> Element<'_, Message> {
-        let column_width = (width - 2.0 * MARGIN - 2.0 * GUTTER) / 3.0;
-        let heads = DEPTHS.map(|(_, heading, explanation)| {
-            column![
-                container(title(heading, Tone::Ink)).clip(true),
-                container(fact(explanation, Tone::Soft)).clip(true),
-            ]
-            .width(Fill)
-            .into()
-        });
-        let depths = DEPTHS.map(|(isolation, ..)| {
-            let mut depth = Column::new().spacing(GUTTER).width(Fill);
-            let mut any = false;
-            for item in self.things().iter().filter(|item| item.isolation == isolation) {
-                any = true;
-                depth = depth.push(self.thing(item, column_width));
-            }
-            if !any && self.sight.is_some() {
-                depth = depth.push(fact("Nothing here right now.", Tone::Soft));
-            }
-            depth.into()
-        });
-        let mut page = Column::new();
-        if let Some(asking) = self.asking(column_width) {
-            page = page.push(asking).push(space().height(SECTION));
-        }
-        page = page
-            .push(Row::with_children(heads).spacing(GUTTER))
-            .push(space().height(look::S16))
-            .push(Row::with_children(depths).spacing(GUTTER));
-        // Room under the last card for the shadow it throws.
-        scrollable(page.padding(Padding::new(MARGIN).top(SECTION).bottom(SECTION)))
-            .direction(look::scrollbar_over())
-            .width(Fill)
-            .height(Fill)
-            .style(look::scroll(Tone::Ink))
-            .into()
-    }
-
-    /// The agents that wait on an answer, above the columns and as wide as one each: what
-    /// asks for the person in front of the window comes first.
-    fn asking(&self, column_width: f32) -> Option<Element<'_, Message>> {
-        let mut questions = self.questions().peekable();
-        questions.peek()?;
-        let mut rows = Column::new().spacing(GUTTER);
-        while questions.peek().is_some() {
-            let three = questions
-                .by_ref()
-                .take(3)
-                .map(|(item, ask)| self.question_entry(item, ask, column_width));
-            rows = rows.push(Row::with_children(three).spacing(GUTTER));
-        }
-        // As far from its cards as the headings of the columns are from theirs.
-        Some(column![title("Asks you", Tone::Ink), rows].spacing(look::S16).into())
-    }
-
-    /// One question above the wall: who asks, what, since when, and where it is answered.
-    fn question_entry<'a>(&'a self, item: &'a Item, ask: &'a Ask, column_width: f32) -> Element<'a, Message> {
-        let room = column_width - 2.0 * PAD - 2.0 * look::HOLLOW_PAD[1];
-        let is_open = self.open_thing().is_some_and(|open| open.id == item.id);
-        let square = if is_open { Square::Open } else { Square::Asks };
-        let ink = Tone::Card(square);
-        let words = self.headline(item, ask);
-        let asked = match look::span(self.now_secs().saturating_sub(ask.at)) {
-            ago if ago.starts_with("under") => "asked just now".to_owned(),
-            ago => format!("asked {ago} ago"),
-        };
-        let place = match &item.detail {
-            _ if matches!(ask.prompt, Prompt::Rule { .. }) => format!("{asked}, answer it here"),
-            Detail::Agent { worker: Some(_), .. } => format!("{asked}, answer it here"),
-            _ => format!("{asked}, answer it in {}", item.started_by),
-        };
-        let facts = column![
-            look::status(cut(&words, look::fits(room, look::SMALL)), ink),
-            fact(cut(&place, look::fits(room, look::SMALL)), ink),
-        ];
-        let lines = column![
-            card_name(
-                &item.name,
-                square,
-                column_width,
-                1.0,
-                None,
-                self.sprite_for(item).map(|(kind, _)| kind),
-            ),
-            look::sunk(facts, square)
-        ];
-        container(card(lines, square, Message::Open(Open::Thing(item.id.clone()))))
-            .width(column_width)
-            .into()
-    }
-
     /// One thing on the wall: a card in the colour of what it is doing. A click opens its view.
-    fn thing<'a>(&'a self, item: &'a Item, column_width: f32) -> Element<'a, Message> {
+    /// `even`: its hollow keeps room for three lines of facts and a row of plates, used or
+    /// not, so that the cards of a row of the wall's grid are equally tall.
+    fn thing<'a>(&'a self, item: &'a Item, column_width: f32, even: bool) -> Element<'a, Message> {
         let room = column_width - 2.0 * PAD - 2.0 * look::HOLLOW_PAD[1];
         let doing = self.doing(item);
         let square = self.square(item, &doing);
@@ -2550,22 +2457,30 @@ impl App {
             ),
             ink,
         )];
-        if let Some((note, is_typed)) = doing.note {
-            facts = facts.push(match is_typed {
-                true => typed(cut(&note, look::fits_typed(room)), ink),
-                false => fact(cut(&note, look::fits(room, look::SMALL)), ink),
-            });
+        // In an `even` card each fact has its own row, empty when there is none: what a thing
+        // did last, who started it and what it uses stand at the same height in every card.
+        let blank = || space().height(look::SMALL_LINE);
+        match doing.note {
+            Some((note, true)) => facts = facts.push(typed(cut(&note, look::fits_typed(room)), ink)),
+            Some((note, false)) => facts = facts.push(fact(cut(&note, look::fits(room, look::SMALL)), ink)),
+            None if even => facts = facts.push(blank()),
+            None => {}
         }
-        let unseen = self.unseen.contains(&item.id);
         if item.running {
             facts = facts.push(fact(cut(&who(item), look::fits(room, look::SMALL)), ink));
-            let mut uses = numbers(item, true);
-            if unseen {
-                uses.push("new".to_owned());
-            }
-            if !uses.is_empty() {
-                facts = facts.push(plates(uses, square));
-            }
+        } else if even {
+            facts = facts.push(blank());
+        }
+        let mut uses = if item.running { numbers(item, true) } else { Vec::new() };
+        if self.unseen.contains(&item.id) {
+            uses.push("new".to_owned());
+        }
+        match uses.is_empty() {
+            false => facts = facts.push(plates(uses, square)),
+            true if even => facts = facts.push(space().height(PLATES)),
+            true => {}
+        }
+        if item.running {
             // A model in the PC's memory: the most of one that warns on a yellow plate, and the
             // most of one accepted there on a plate like those of what the runtime uses. Each
             // has a line of its own: beside the numbers there is no room left on a card.
@@ -2586,8 +2501,6 @@ impl App {
             if let Some(spill) = most(false) {
                 facts = facts.push(plates(vec![spill.brief()], square));
             }
-        } else if unseen {
-            facts = facts.push(plates(vec!["new".to_owned()], square));
         }
         let lit = if self.in_use(item) { self.lit() } else { 1.0 };
         let folded = self.folds.is_folded(item);
@@ -5808,6 +5721,7 @@ mod tests {
             items: vec![sandbox("debian-13-abc123")],
             ..Sight::default()
         })));
+        let _ = app.update(Message::Tab(wall::Tab::Containers));
         // A sandbox that is gone is not on the wall, only in the log of what was done.
         let gone = json!({"time": "2026-11-20T21:00:00.000Z", "event": "call", "call_id": "a", "session": "s", "client": "omp 1",
             "tool": "exec", "arguments": {"env_id": "debian-13-gone00", "command": "uname -r"}});
@@ -5980,7 +5894,166 @@ mod tests {
         assert!(matches!(&to_light[..], [Message::Look(Mode::LightGrey)]));
     }
 
-    /// A panel of how busy the processor and card 0 are, and the memory of both.
+    /// A sandbox that waits on a yes to reach a site, asked `at`.
+    fn asking_sandbox(at: u64) -> Item {
+        let mut item = sandbox("debian-13-abc123");
+        if let Detail::Incus { asks, .. } = &mut item.detail {
+            asks.push(Ask {
+                id: Some("q-1".to_owned()),
+                at,
+                prompt: Prompt::Rule {
+                    socket: String::new(),
+                    title: "Wants to reach pypi.org".to_owned(),
+                    detail: String::new(),
+                    choices: Vec::new(),
+                    note: false,
+                    gives_up_at: None,
+                    tries: Some(3),
+                    last_tried_at: Some(at),
+                },
+            });
+        }
+        item
+    }
+
+    /// Where the window draws the words `text`.
+    fn place_of(app: &App, text: &str) -> iced::Rectangle {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut window = iced_test::simulator(app.view());
+        let found = window.find(text);
+        found
+            .unwrap_or_else(|error| panic!("the window does not show {text:?}: {error:?}"))
+            .bounds()
+    }
+
+    #[test]
+    fn a_tab_shows_only_its_kind() {
+        use wall::Tab;
+        let mut vm = sandbox("debian-13-vm-77e0a1");
+        vm.isolation = Isolation::Vm;
+        let mut app = App::new(None, Mode::LightGrey);
+        // The Docker container does not run: it is on its tab all the same, and counted there.
+        let mut stopped = docker("shop-db-1", None);
+        stopped.running = false;
+        let _ = app.update(sight_of(vec![
+            worker_that(true),
+            ollama("ollama"),
+            sandbox("debian-13-abc123"),
+            stopped,
+            vm,
+        ]));
+        let on: [(Tab, &[&str]); 4] = [
+            (Tab::Agents, &["Pick a colour"]),
+            (Tab::Containers, &["debian-13-abc123", "shop-db-1"]),
+            (Tab::Vms, &["debian-13-vm-77e0a1"]),
+            (Tab::Pc, &["Ollama"]),
+        ];
+        // The window opens on the agents.
+        assert_eq!(app.tab, Tab::Agents);
+        for (tab, _) in on {
+            let _ = app.update(Message::Tab(tab));
+            for (other, names) in on {
+                for name in names {
+                    assert_eq!(shows(&app, name), other == tab, "{name} while {tab:?} is open");
+                }
+            }
+        }
+        // A tab's name, and the readout for "This PC", are what is clicked.
+        for (tab, _) in on {
+            let _ = app.update(Message::Tab(Tab::Agents));
+            if tab != Tab::Agents {
+                // The simulator's window is a narrow one: the virtual machines' tab says "VMs".
+                let clicked = clicks(&app, tab.words(true));
+                assert!(matches!(&clicked[..], [Message::Tab(shown)] if *shown == tab));
+            }
+        }
+        // A tab says how many things it holds, running or not: two containers, between the
+        // tab's name and the next tab.
+        let (containers, held, machines) = (place_of(&app, "Containers"), place_of(&app, "2"), place_of(&app, "VMs"));
+        assert!(
+            containers.x < held.x && held.x < machines.x,
+            "the count 2 is at {held:?}"
+        );
+        // In a wide window the virtual machines' tab says its name in full.
+        {
+            let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut wide =
+                iced_test::Simulator::with_size(iced::Settings::default(), Size::new(1600.0, 900.0), app.view());
+            assert!(wide.find("Virtual machines").is_ok() && wide.find("VMs").is_err());
+        }
+        // With nothing of its kind on the PC, a tab says what would show up there.
+        let _ = app.update(sight_of(vec![worker_that(true)]));
+        let _ = app.update(Message::Tab(Tab::Vms));
+        assert!(shows(&app, Tab::Vms.nothing()));
+    }
+
+    #[test]
+    fn a_question_on_a_hidden_tab_shows_on_that_tab_and_in_asks_you() {
+        use wall::Tab;
+        let item = asking_sandbox(heron_core::incus::now() - 20);
+        let its_card = who(&item);
+        let mut app = App::new(None, Mode::LightGrey);
+        let _ = app.update(sight_of(vec![worker_that(true), item]));
+        // The agents are open, and the sandbox's card is not among them.
+        assert_eq!(app.tab, Tab::Agents);
+        assert!(!shows(&app, &its_card));
+        // Its question is: in a row of "Asks you", and as a plate on the tab it is on.
+        assert!(shows(&app, "Asks you") && shows(&app, "Wants to reach pypi.org"));
+        let plate = place_of(&app, "1 asks");
+        let (containers, machines) = (place_of(&app, "Containers"), place_of(&app, "VMs"));
+        assert!(
+            containers.x < plate.x && plate.x < machines.x && (plate.center_y() - containers.center_y()).abs() < 8.0,
+            "the plate at {plate:?} is not on the Containers tab at {containers:?}"
+        );
+        // The row opens the sandbox's view, and the wall shows its tab and its card.
+        let opened = clicks(&app, "Wants to reach pypi.org");
+        assert!(matches!(&opened[..], [Message::Open(Open::Thing(key))] if key == "incus:ai-sandbox/debian-13-abc123"));
+        feed(&mut app, opened);
+        assert_eq!(app.tab, Tab::Containers);
+        let _ = app.update(Message::Close);
+        assert!(shows(&app, &its_card) && shows(&app, "Asks you"));
+        // Answered, the row and the plate go.
+        let _ = app.update(sight_of(vec![worker_that(true), sandbox("debian-13-abc123")]));
+        assert!(!shows(&app, "Asks you") && !shows(&app, "1 asks"));
+    }
+
+    #[test]
+    fn n_goes_to_the_next_thing_that_needs_you_and_shows_its_tab() {
+        use wall::Tab;
+        let n = keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("n".into()),
+            modified_key: keyboard::Key::Character("n".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyN),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some("n".into()),
+            repeat: false,
+        };
+        assert!(matches!(keys(n), Some(Message::NextNeedsYou { bare: true })));
+        let mut app = App::new(None, Mode::LightGrey);
+        // An agent that waits for you, and a sandbox that asks: the question comes first.
+        let _ = app.update(sight_of(vec![
+            worker_that(false),
+            asking_sandbox(heron_core::incus::now() - 20),
+        ]));
+        let _ = app.update(Message::Tab(Tab::Pc));
+        let _ = app.update(Message::NextNeedsYou { bare: true });
+        assert_eq!(
+            app.open,
+            Some(Open::Thing("incus:ai-sandbox/debian-13-abc123".to_owned()))
+        );
+        assert_eq!(app.tab, Tab::Containers);
+        // Alt+N from its view: on to the agent, and to the agents' tab.
+        let _ = app.update(Message::NextNeedsYou { bare: false });
+        assert_eq!(app.open, Some(Open::Thing("worker:ab12".to_owned())));
+        assert_eq!(app.tab, Tab::Agents);
+        // And round again.
+        let _ = app.update(Message::NextNeedsYou { bare: false });
+        assert_eq!(app.tab, Tab::Containers);
+    }
+
+    /// A panel of how busy the processor and card 0 are, and the memory of both, with "This
+    /// PC" open, where the panel is.
     fn with_panel() -> App {
         let mut app = App::new(None, Mode::LightGrey);
         let trace = |name: &str, card, percent: &[u8]| Trace {
@@ -6000,6 +6073,7 @@ mod tests {
             ],
             ..Sight::default()
         })));
+        app.tab = wall::Tab::Pc;
         app
     }
 
@@ -6288,6 +6362,7 @@ mod tests {
             items: vec![item],
             ..Sight::default()
         })));
+        let _ = app.update(Message::Tab(wall::Tab::Containers));
         assert!(shows(&app, &made_by));
         let fold = {
             let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6471,6 +6546,7 @@ mod tests {
             meters: vec![Meter::new(Gauge::Ram, "RAM", 11_878, 30_983)],
             ..Sight::default()
         })));
+        let _ = app.update(Message::Tab(wall::Tab::Containers));
         // How far the wall, the first thing that scrolls, is scrolled down.
         let wall = |ui: &mut Ui<'_>, renderer: &iced::Renderer| {
             let scrolled = |candidate: selector::Candidate<'_>| match candidate {
@@ -7137,22 +7213,23 @@ mod tests {
     }
 
     #[test]
-    fn the_pc_is_kept_awake_while_something_is_in_use_and_the_panel_says_so() {
+    fn the_pc_is_kept_awake_while_something_is_in_use_and_the_top_line_says_so() {
         let mut app = App::new(None, Mode::LightGrey);
         assert!(!app.awake.is_held());
         let _ = app.update(sight_of(vec![worker_that(true)]));
         assert!(app.awake.is_held() && app.awake.is_for(["Pick a colour"].into_iter()));
-        assert!(shows(&app, AWAKE));
+        assert_eq!(app.subtitle(), "1 agent · keeping the PC awake");
+        assert!(shows(&app, &app.subtitle()));
         // Switched off, the lock goes at once.
         let _ = app.update(Message::Switch(Switch::Awake));
         assert!(!app.awake.is_held());
-        assert!(!shows(&app, AWAKE));
+        assert!(!app.subtitle().contains(AWAKE));
         let _ = app.update(Message::Switch(Switch::Awake));
         assert!(app.awake.is_held());
         // The agent has finished: nothing is in use, and the lock goes.
         let _ = app.update(sight_of(vec![worker_that(false)]));
         assert!(!app.awake.is_held());
-        assert!(!shows(&app, AWAKE));
+        assert!(!app.subtitle().contains(AWAKE));
     }
 
     /// Ollama as a service of the system, holding one model.
@@ -7347,6 +7424,9 @@ mod tests {
         let mut app = App::new(None, Mode::LightGrey);
         let both = vec![spilled("bge-m3", 1234, 93), spilled("phi4:14b", 9357, 48)];
         let _ = app.update(sight_of(vec![ollama_holding(both)]));
+        // The readout says so whichever tab is open; the runtime's card is on "This PC".
+        assert!(shows(&app, "1 warns"));
+        let _ = app.update(Message::Tab(wall::Tab::Pc));
         // The one with the most of it there.
         assert!(shows(&app, "93% in RAM: slower"));
         let accept = |model: &str, percent| Message::Accept {
@@ -7362,6 +7442,7 @@ mod tests {
         let _ = app.update(accept("phi4:14b", 48));
         assert!(shows(&app, "93% in RAM"));
         assert!(!shows(&app, "48% in RAM: slower"));
+        assert!(!shows(&app, "1 warns"));
         // Taken back, it warns as before.
         let _ = app.update(Message::WarnAgain {
             runtime: "ollama".to_owned(),
@@ -7555,6 +7636,7 @@ mod tests {
             ],
             ..Sight::default()
         })));
+        let _ = panel.update(Message::Tab(wall::Tab::Pc));
         assert!(shows(&panel, "44 °C, 73 W"));
         // Under a dial as narrow as the simulator's window leaves, the warning in its fewest words.
         assert!(shows(&panel, "88 °C"));
@@ -7908,6 +7990,9 @@ mod resting_tests {
         })));
         assert!(app.unseen.contains("a1") && app.unseen.contains("a2"));
         assert!(shows(&app, "new"));
+        // The card's warning: on the readout whichever tab is open, and in full on "This PC".
+        assert!(shows(&app, "1 warns"));
+        let _ = app.update(Message::Tab(wall::Tab::Pc));
         assert!(shows(&app, "96% full"));
         // On a 24 h span where dials are hidden, the card warning still shows.
         let _ = app.update(Message::Span(Span::Day));
@@ -7915,6 +8000,7 @@ mod resting_tests {
         // `n` on the wall opens Beta first (questions before waiting) and clears Beta's unseen mark.
         let _ = app.update(Message::NextNeedsYou { bare: true });
         assert_eq!(app.open, Some(Open::Thing("a2".to_owned())));
+        assert_eq!(app.tab, wall::Tab::Agents, "the wall shows the tab of what was opened");
         assert!(!app.unseen.contains("a2") && app.unseen.contains("a1"));
         // While a view is open, bare `n` is ignored (so typing works), while `Alt+N` moves on to Alpha.
         let _ = app.update(Message::NextNeedsYou { bare: true });

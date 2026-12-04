@@ -306,6 +306,11 @@ def measure(path, screen):
             continue
         if bottom - top >= RING_SIDE and right - left >= PICTURE_SIDE:
             continue
+        # The scroller of a scroll bar: a line this tall and thinner than a sample is no letter.
+        # Taken for one, it joins whatever stands beside it over its whole height (the corner
+        # ticks and fold marks of the cards in the wall's last column) into one run of "text".
+        if bottom - top >= RING_SIDE and right - left + 1 < SAMPLE_SIDE:
+            continue
         if min(bottom - top, right - left) + 1 >= SAMPLE_SIDE and filled >= 0.9:
             continue
         if top == 0 or left == 0 or bottom == height - 1 or right == width - 1:
