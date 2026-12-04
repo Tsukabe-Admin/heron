@@ -68,10 +68,15 @@ pub struct Item {
 
 impl Item {
     /// Whether Heron knows this agent has finished its turn and waits for the user, rather than
-    /// merely having a quiet processor.
+    /// merely having a quiet processor: it started it, the agent runs in Tern, or the agent
+    /// says so itself (Antigravity; Claude Code in its state file).
     pub fn knows_waiting(&self) -> bool {
         match &self.detail {
-            Detail::Agent { worker: Some(_), .. } | Detail::Agent { pane: Some(_), .. } => true,
+            Detail::Agent { worker: Some(_), .. }
+            | Detail::Agent { pane: Some(_), .. }
+            | Detail::Agent {
+                state_file: Some(_), ..
+            } => true,
             Detail::Agent { harness, .. } => harness == "antigravity",
             _ => false,
         }
@@ -249,6 +254,10 @@ pub enum Detail {
         folder: Option<String>,
         /// The Tern pane it runs in.
         pane: Option<u64>,
+        /// Where the agent itself says whether it works, waits or asks, in any terminal: the
+        /// file Claude Code keeps the state of its session in.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        state_file: Option<String>,
         session_file: Option<String>,
         /// The last command it ran or file it changed: "bash cargo test".
         last_deed: Option<String>,
@@ -462,8 +471,24 @@ pub fn fit(file_mib: u64, free: &[(u32, u64)], ram_free: Option<u64>) -> String 
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct SourceState {
     pub name: &'static str,
-    /// `None`: it answered. Otherwise why its part of the wall is empty.
+    /// `None`: it answered. Otherwise why its part of the wall is empty: `NOT_INSTALLED` when
+    /// its program is not on this PC.
     pub missing: Option<String>,
+}
+
+/// What a source says that could not be asked because its program is not on this PC.
+pub const NOT_INSTALLED: &str = "not installed";
+
+impl SourceState {
+    /// Its program is not on this PC: nothing is wrong, there is only nothing of it to show.
+    pub fn is_absent(&self) -> bool {
+        self.missing.as_deref() == Some(NOT_INSTALLED)
+    }
+
+    /// It is on this PC, and did not answer.
+    pub fn failed(&self) -> Option<&str> {
+        self.missing.as_deref().filter(|why| *why != NOT_INSTALLED)
+    }
 }
 
 /// Which memory a dial shows: the PC's own, or that of the graphics card with this index.

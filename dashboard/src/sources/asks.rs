@@ -134,6 +134,7 @@ fn stand_in(question: &Question, ask: Ask) -> Item {
         active: false,
         since: Some(question.asked_at),
         detail: Detail::Agent {
+            state_file: None,
             harness: client
                 .as_deref()
                 .and_then(|client| client.split(' ').next())
@@ -196,6 +197,7 @@ mod tests {
 
     fn agent(pid: u32, pane: Option<u64>) -> Detail {
         Detail::Agent {
+            state_file: None,
             harness: "omp".to_owned(),
             pid,
             folder: None,

@@ -16,7 +16,7 @@ use crate::{
         two_digits,
     },
     sources::{
-        antigravity, asks,
+        antigravity, asks, claude,
         docker::{self, Container},
         gpu,
         omp::Deed,
@@ -67,6 +67,8 @@ pub struct Facts {
     pub deeds: HashMap<String, Deed>,
     /// The question each OMP session in Tern waits on an answer to, by session file.
     pub questions: HashMap<String, Ask>,
+    /// What each session of Claude Code says it is doing, by its process.
+    pub claude: HashMap<u32, claude::State>,
     /// The agents Heron started, as their keepers report them.
     pub workers: Vec<Report>,
     /// Live or recently active conversations of the Antigravity desktop app.
@@ -90,6 +92,7 @@ impl Default for Facts {
             load: HashMap::new(),
             deeds: HashMap::new(),
             questions: HashMap::new(),
+            claude: HashMap::new(),
             workers: Vec::new(),
             antigravity: Vec::new(),
             rule_asks: Vec::new(),
@@ -139,6 +142,11 @@ pub fn runtime_roots(procs: &Procs, gpu: &[gpu::App]) -> Vec<u32> {
 
 pub(crate) fn is_agent(proc: &Proc) -> bool {
     proc.has_terminal && HARNESSES.contains(&proc.name.as_str())
+}
+
+/// Whether `proc` is a session of Claude Code in a terminal, which writes down what it does.
+pub(crate) fn is_claude(proc: &Proc) -> bool {
+    is_agent(proc) && proc.name == "claude"
 }
 
 /// Whether the Antigravity desktop application (or its standalone desktop language server) is
@@ -214,15 +222,23 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
         });
         let tree = procs.tree(proc.pid);
         let deed = session_file.as_ref().and_then(|file| facts.deeds.get(file));
-        let question = session_file.as_ref().and_then(|file| facts.questions.get(file));
+        // Claude Code says itself what it does, in whatever terminal.
+        let claude = facts.claude.get(&proc.pid).filter(|_| is_claude(proc));
+        let question = session_file
+            .as_ref()
+            .and_then(|file| facts.questions.get(file))
+            .cloned()
+            .or_else(|| claude.and_then(claude::State::ask));
         let uses = uses_of(&tree, true);
-        // Outside Tern nobody says whether the agent is at work; a busy processor has to do.
-        // One that waits on an answer is not at work, whatever its terminal says.
+        // Elsewhere, outside Tern nobody says whether the agent is at work; a busy processor
+        // has to do. One that waits on an answer is not at work, whatever its terminal says.
         let active = question.is_none()
-            && pane.map_or(
-                uses.cpu_percent.is_some_and(|percent| percent >= BUSY_PERCENT),
-                |pane| pane.working,
-            );
+            && match (claude, pane) {
+                (Some(state), _) => state.status == claude::Status::Busy,
+                (None, Some(pane)) => pane.working,
+                (None, None) => uses.cpu_percent.is_some_and(|percent| percent >= BUSY_PERCENT),
+            };
+        let says = pane.is_some() || claude.is_some();
         items.push(Item {
             id: format!("process:{}", proc.pid),
             source: Source::Process,
@@ -240,15 +256,17 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
             },
             owner: None,
             uses,
-            now: match (question, active, pane) {
+            now: match (&question, active, says) {
                 (Some(_), ..) => "asks you something".to_owned(),
                 (None, true, _) => "working".to_owned(),
-                (None, false, Some(_)) => "waiting for you".to_owned(),
-                (None, false, None) => "quiet".to_owned(),
+                (None, false, true) => "waiting for you".to_owned(),
+                (None, false, false) => "quiet".to_owned(),
             },
             active,
             since: question
+                .as_ref()
                 .map(|ask| ask.at)
+                .or(claude.map(|state| state.since))
                 .or(pane.map(|pane| pane.last_output))
                 .or(deed.map(|deed| deed.at)),
             detail: Detail::Agent {
@@ -256,10 +274,11 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                 pid: proc.pid,
                 folder,
                 pane: pane.map(|pane| pane.id),
+                state_file: claude.map(|state| state.file.to_string_lossy().into_owned()),
                 session_file,
                 last_deed: deed.map(|deed| format!("{} {}", deed.tool, deed.what)),
                 helpers: helpers_of(proc.pid),
-                asks: question.cloned().into_iter().collect(),
+                asks: question.into_iter().collect(),
                 worker: None,
             },
             ending: Some(Ending::Process {
@@ -302,6 +321,7 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
             active: matches!(report.phase, Phase::Starting | Phase::Working) && !asking,
             since: Some(report.asks.first().map_or(report.since, |ask| ask.at)),
             detail: Detail::Agent {
+                state_file: None,
                 harness: report.harness.key().to_owned(),
                 pid: report.pid.unwrap_or(0),
                 folder: Some(report.folder.clone()),
@@ -360,6 +380,7 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                     .map(|ask| ask.at)
                     .or((conv.last_modified > 0).then_some(conv.last_modified)),
                 detail: Detail::Agent {
+                    state_file: None,
                     harness: "antigravity".to_owned(),
                     pid: 0,
                     folder: conv.folder.clone(),
@@ -782,6 +803,7 @@ mod tests {
             load: HashMap::new(),
             deeds: HashMap::new(),
             questions: HashMap::new(),
+            claude: HashMap::new(),
             workers: Vec::new(),
             antigravity: Vec::new(),
             rule_asks: Vec::new(),
@@ -903,6 +925,52 @@ mod tests {
             ("worker:ab12", "Heron", "asks you something", false)
         );
         assert_eq!(worker.ending, Some(Ending::Worker { id: "ab12".to_owned() }));
+    }
+
+    /// Claude Code says itself, in any terminal, whether it works, waits for you or asks. Of one
+    /// whose state cannot be read only its processor tells, as of any agent outside Tern.
+    #[test]
+    fn claude_code_in_any_terminal_says_whether_it_works_waits_or_asks() {
+        use crate::{
+            model::Prompt,
+            sources::claude::{State, Status},
+        };
+        let scope = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-kitty.scope";
+        let claude = |pid| (pid, 1, "claude", true, about("claude", scope, None));
+        let mut facts = Facts {
+            procs: Procs::told(vec![claude(40), claude(41), claude(42), claude(43)]),
+            ..Facts::default()
+        };
+        let state = |status, waiting_for: Option<&str>| State {
+            status,
+            waiting_for: waiting_for.map(str::to_owned),
+            since: 940,
+            file: std::path::PathBuf::from("/home/u/.claude/sessions/40.json"),
+        };
+        facts.claude.insert(40, state(Status::Busy, None));
+        facts.claude.insert(41, state(Status::Idle, None));
+        facts.claude.insert(42, state(Status::Asks, Some("permission prompt")));
+        let items = assemble(&facts);
+        let by = |pid: u32| {
+            let id = format!("process:{pid}");
+            items.iter().find(|item| item.id == id).expect("the agent")
+        };
+        let seen = |pid| {
+            let item = by(pid);
+            (item.now.as_str(), item.active, item.knows_waiting(), item.since)
+        };
+        assert_eq!(seen(40), ("working", true, true, Some(940)));
+        assert_eq!(seen(41), ("waiting for you", false, true, Some(940)));
+        assert_eq!(seen(42), ("asks you something", false, true, Some(940)));
+        assert_eq!(seen(43), ("quiet", false, false, None));
+        let Detail::Agent { asks, .. } = &by(42).detail else {
+            panic!("an agent");
+        };
+        assert!(matches!(
+            &asks[..],
+            [Ask { id: None, at: 940, prompt: Prompt::Confirm { title, .. } }] if title == "It asks for your permission"
+        ));
+        assert_eq!(by(42).started_by, "a terminal");
     }
 
     /// A Claude Code agent Heron started is named by its program, and its transcript is not

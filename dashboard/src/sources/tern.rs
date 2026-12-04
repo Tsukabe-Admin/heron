@@ -3,17 +3,15 @@
 
 use std::{
     collections::HashMap,
-    fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
-use serde_json::Value;
 
-use crate::sources::{feed, omp};
+use crate::sources::{claude, feed, omp};
 
 /// The kinds of `tern events` after which the panes are read again. Every `tern` command,
 /// this program's own included, also makes a `client_connected` and a `client_left` event:
@@ -172,56 +170,13 @@ pub fn typing(agent: &Agent) -> Typing {
             },
             _ => Typing::Unknown,
         },
-        "claude" => match claude_folder(agent.pid) {
-            Some(folder) => claude_typing(&folder.join("sessions").join(format!("{}.json", agent.pid)), agent.pid),
+        "claude" => match claude::state_file(agent.pid).and_then(|file| claude::read(&file, agent.pid)) {
+            Some(state) if state.status == claude::Status::Asks => Typing::Asks,
+            Some(_) => Typing::Free,
             None => Typing::Unknown,
         },
         _ => Typing::Unknown,
     }
-}
-
-/// Claude Code writes the state of each session it runs to `<its folder>/sessions/<pid>.json`
-/// (what `claude agents` lists): `status` "busy" or "idle"; "waiting", with `waitingFor` ("dialog
-/// open", "permission prompt", "input needed", …), while a dialog or a question is open. Read
-/// from its program (2.1.328); anything else is not known.
-pub fn claude_typing(file: &Path, pid: u32) -> Typing {
-    let Ok(state) = fs::read(file)
-        .map_err(drop)
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(drop))
-    else {
-        return Typing::Unknown;
-    };
-    if state["pid"].as_u64() != Some(u64::from(pid)) {
-        return Typing::Unknown;
-    }
-    let waits = !state["waitingFor"].is_null();
-    match state["status"].as_str() {
-        Some("waiting") => Typing::Asks,
-        _ if waits => Typing::Asks,
-        Some("idle" | "busy") => Typing::Free,
-        _ => Typing::Unknown,
-    }
-}
-
-/// Where the Claude Code of process `pid` keeps its things: its `CLAUDE_CONFIG_DIR`, else
-/// `.claude` in its home.
-fn claude_folder(pid: u32) -> Option<PathBuf> {
-    let environment = fs::read(format!("/proc/{pid}/environ")).ok()?;
-    let words = environment
-        .split(|byte| *byte == 0)
-        .filter_map(|word| std::str::from_utf8(word).ok());
-    let (mut config, mut home) = (None, None);
-    for word in words {
-        if let Some(folder) = word
-            .strip_prefix("CLAUDE_CONFIG_DIR=")
-            .filter(|folder| !folder.is_empty())
-        {
-            config = Some(PathBuf::from(folder));
-        } else if let Some(folder) = word.strip_prefix("HOME=") {
-            home = Some(Path::new(folder).join(".claude"));
-        }
-    }
-    config.or(home)
 }
 
 /// Types `text` into the pane of `agent` as if the user typed it there, only when Heron can
@@ -271,6 +226,8 @@ fn tell_with(tern: impl Fn() -> Command, mut typing: impl FnMut() -> Typing, pan
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -286,31 +243,6 @@ mod tests {
         assert!(panes[0].working);
         assert_eq!(panes[0].last_output, 998);
         assert_eq!((panes[1].tab, panes[1].session_file.clone()), (Some(5), None));
-    }
-
-    #[test]
-    fn claude_code_is_typed_to_only_while_it_shows_no_dialog() {
-        let folder = std::env::temp_dir().join(format!("heron-claude-state-{}", std::process::id()));
-        fs::create_dir_all(&folder).unwrap();
-        let state = |json: &str| {
-            let file = folder.join("4242.json");
-            fs::write(&file, json).unwrap();
-            claude_typing(&file, 4242)
-        };
-        let seen = [
-            state(r#"{"pid": 4242, "sessionId": "s", "status": "idle", "statusUpdatedAt": 1}"#),
-            state(r#"{"pid": 4242, "status": "busy"}"#),
-            state(r#"{"pid": 4242, "status": "waiting", "waitingFor": "permission prompt"}"#),
-            state(r#"{"pid": 4242, "status": "idle", "waitingFor": "dialog open"}"#),
-            // Another process's, whose number this one has now; a state not known; half a file.
-            state(r#"{"pid": 7, "status": "idle"}"#),
-            state(r#"{"pid": 4242, "status": "shell"}"#),
-            state(r#"{"pid": 42"#),
-        ];
-        assert_eq!(claude_typing(&folder.join("gone.json"), 4242), Typing::Unknown);
-        fs::remove_dir_all(&folder).unwrap();
-        use Typing::{Asks, Free, Unknown};
-        assert_eq!(seen, [Free, Free, Asks, Asks, Unknown, Unknown, Unknown]);
     }
 
     /// An OMP agent is typed to only when its session can be read, and shows no question.

@@ -2392,20 +2392,19 @@ impl App {
         )
     }
 
-    /// What is going on, in one line: what could not be looked at, else how many agents there
-    /// are and how much of their shared budget the sandboxes use.
+    /// What is going on, in one line: how many agents there are, how much of their shared
+    /// budget the sandboxes use, and what did not answer. What is not on this PC is no fault
+    /// (its tab says so), and neither is Ollama not running.
     fn summary(&self) -> String {
         let Some(sight) = &self.sight else {
             return "Looking at what runs on this PC".to_owned();
         };
-        // Ollama not running is no fault, and its place on the wall says so already.
-        let silent = sight.sources.iter().filter(|source| source.name != "ollama");
-        let silent: Vec<String> = silent
-            .filter_map(|source| Some(format!("{}: {}", source.name, source.missing.as_ref()?)))
+        let failed: Vec<String> = sight
+            .sources
+            .iter()
+            .filter(|source| source.name != "ollama" && source.failed().is_some())
+            .map(|source| wall::said(source.name))
             .collect();
-        if !silent.is_empty() {
-            return format!("Could not look at {}", silent.join("; "));
-        }
         let agents = sight
             .items
             .iter()
@@ -2429,7 +2428,7 @@ impl App {
             max_memory_mib,
             max_disk_gib,
         } = self.budget;
-        match used.sandboxes {
+        let line = match used.sandboxes {
             0 => agents,
             sandboxes => format!(
                 "{agents}. Sandboxes use {sandboxes} of {max_sandboxes} places, {} of {max_cpus} CPUs, {} of {} GB memory, {} of {max_disk_gib} GB disk",
@@ -2438,6 +2437,11 @@ impl App {
                 max_memory_mib >> 10,
                 used.disk_gib
             ),
+        };
+        match failed.as_slice() {
+            [] => line,
+            [one] => format!("{line} · {one} did not answer"),
+            [some @ .., last] => format!("{line} · {} and {last} did not answer", some.join(", ")),
         }
     }
 
@@ -4037,6 +4041,10 @@ impl App {
                         lines.push(container(wrapped(line, tone)).padding(Padding::ZERO.left(12.0 * f32::from(depth))));
                 }
                 page = page.push(look::sunk(lines, Square::Open));
+            } else if !matches!(ask.prompt, Prompt::Form { .. }) {
+                // A question it asks in its own terminal, in a few words: what Claude Code
+                // waits for, or the title of a pick.
+                page = page.push(look::sunk(wrapped(self.headline(item, ask), ON_VIEW), Square::Open));
             }
             page = page.push(space().height(look::S12));
             return page.push(match pane {
@@ -5678,6 +5686,7 @@ mod tests {
             active: false,
             since: Some(1_795_306_134),
             detail: Detail::Agent {
+                state_file: None,
                 harness: "omp".to_owned(),
                 pid: 4242,
                 folder: Some("/home/u/work".to_owned()),
@@ -5892,6 +5901,138 @@ mod tests {
         assert!(dark.theme().extended_palette().is_dark);
         let to_light = clicks(&dark, "Light grey");
         assert!(matches!(&to_light[..], [Message::Look(Mode::LightGrey)]));
+    }
+
+    /// A session of Claude Code in a plain terminal, that says itself that it waits for you
+    /// or, with `asks`, what it asks.
+    fn claude_in_a_terminal(asks: Option<&str>) -> Item {
+        let now = heron_core::incus::now();
+        Item {
+            id: "process:4242".to_owned(),
+            source: Source::Process,
+            kind: Kind::Agent,
+            isolation: Isolation::Process,
+            name: "claude in parser".to_owned(),
+            running: true,
+            started_by: "a terminal".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: if asks.is_some() {
+                "asks you something"
+            } else {
+                "waiting for you"
+            }
+            .to_owned(),
+            active: false,
+            since: Some(now - 20),
+            detail: Detail::Agent {
+                harness: "claude".to_owned(),
+                pid: 4242,
+                folder: Some("/home/u/parser".to_owned()),
+                pane: None,
+                state_file: Some("/home/u/.claude/sessions/4242.json".to_owned()),
+                session_file: None,
+                last_deed: None,
+                helpers: Vec::new(),
+                asks: asks
+                    .map(|title| Ask {
+                        id: None,
+                        at: now - 20,
+                        prompt: Prompt::Confirm {
+                            title: title.to_owned(),
+                            message: String::new(),
+                        },
+                    })
+                    .into_iter()
+                    .collect(),
+                worker: None,
+            },
+            ending: None,
+        }
+    }
+
+    #[test]
+    fn claude_code_in_any_terminal_turns_pink_when_it_waits_and_yellow_when_it_asks() {
+        let square = |app: &App, item: &Item| app.square(item, &app.doing(item));
+        let mut app = App::new(None, Mode::LightGrey);
+        let waits = claude_in_a_terminal(None);
+        let _ = app.update(sight_of(vec![waits.clone()]));
+        assert_eq!(square(&app, &waits), Square::Waits);
+        assert!(app.needs_you().iter().any(|item| item.id == waits.id));
+        assert!(shows(&app, "agent, waiting for you, under a minute"));
+        // Without its own word, a quiet one is only quiet: it runs, and nothing needs you.
+        let mut unknown = waits.clone();
+        if let Detail::Agent { state_file, .. } = &mut unknown.detail {
+            *state_file = None;
+        }
+        unknown.now = "quiet".to_owned();
+        let _ = app.update(sight_of(vec![unknown.clone()]));
+        assert_eq!(square(&app, &unknown), Square::Runs);
+        assert!(app.needs_you().is_empty());
+        // It asks: a row of "Asks you", answered in its terminal, and its view says what for.
+        let asks = claude_in_a_terminal(Some("It asks for your permission"));
+        let _ = app.update(sight_of(vec![asks.clone()]));
+        assert_eq!(square(&app, &asks), Square::Asks);
+        assert!(shows(&app, "Asks you") && shows(&app, "asked just now, answer it in a terminal"));
+        let _ = app.update(Message::NextNeedsYou { bare: true });
+        assert_eq!(app.open, Some(Open::Thing(asks.id.clone())));
+        assert!(shows(&app, "It asks for your permission") && shows(&app, "Answer it in its terminal."));
+    }
+
+    #[test]
+    fn a_program_not_on_this_pc_leaves_the_top_line_alone_and_its_tab_says_so() {
+        use crate::model::{NOT_INSTALLED, SourceState};
+        use wall::Tab;
+        let state = |name, missing: Option<&str>| SourceState {
+            name,
+            missing: missing.map(str::to_owned),
+        };
+        let sees = |app: &mut App, docker: Option<&str>, incus: Option<&str>| {
+            let _ = app.update(Message::Watch(Update::Sight(Sight {
+                items: vec![worker_that(true)],
+                sources: vec![
+                    state("processes", None),
+                    state("tern", Some(NOT_INSTALLED)),
+                    state("incus", incus),
+                    state("docker", docker),
+                    state("ollama", Some("not running")),
+                    state("graphics cards", Some(NOT_INSTALLED)),
+                ],
+                ..Sight::default()
+            })));
+        };
+        let mut app = App::new(None, Mode::LightGrey);
+        // Nothing but the agents: what is not installed says nothing in the top line.
+        sees(&mut app, Some(NOT_INSTALLED), Some(NOT_INSTALLED));
+        assert_eq!(app.summary(), "1 agent");
+        let incus = "Incus is not installed: Heron's sandboxes and virtual machines need it.";
+        let cards = "nvidia-smi is not installed: Heron reads graphics cards with NVIDIA's own tool only.";
+        // Each tab says what it cannot show, and only that.
+        let lines = [incus, "Docker is not installed.", cards];
+        let on: [(Tab, &[&str]); 4] = [
+            (Tab::Agents, &[]),
+            (Tab::Containers, &[incus, "Docker is not installed."]),
+            (Tab::Vms, &[incus]),
+            (Tab::Pc, &[cards]),
+        ];
+        for (tab, said) in on {
+            let _ = app.update(Message::Tab(tab));
+            for line in lines {
+                assert_eq!(shows(&app, line), said.contains(&line), "{line:?} on {tab:?}");
+            }
+        }
+        let _ = app.update(Message::Tab(Tab::Vms));
+        assert!(shows(&app, Tab::Vms.nothing()));
+        // Installed and not answering: the top line names it, the tab says why.
+        sees(&mut app, Some("Cannot connect to the Docker daemon"), None);
+        assert_eq!(app.summary(), "1 agent · Docker did not answer");
+        let _ = app.update(Message::Tab(Tab::Containers));
+        assert!(shows(
+            &app,
+            "Docker did not answer: Cannot connect to the Docker daemon"
+        ));
+        sees(&mut app, Some("Cannot connect"), Some("permission denied"));
+        assert_eq!(app.summary(), "1 agent · Incus and Docker did not answer");
     }
 
     /// A sandbox that waits on a yes to reach a site, asked `at`.
@@ -7949,6 +8090,7 @@ mod resting_tests {
             active: true,
             since: Some(100),
             detail: Detail::Agent {
+                state_file: None,
                 harness: "omp".to_owned(),
                 pid: 1,
                 folder: None,
@@ -8070,6 +8212,7 @@ mod resting_tests {
             active: false,
             since: Some(100),
             detail: Detail::Agent {
+                state_file: None,
                 harness: "omp".to_owned(),
                 pid: 42,
                 folder: Some("/tmp/copy-1".to_owned()),
@@ -8213,6 +8356,7 @@ mod resting_tests {
             active: false,
             since: Some(100),
             detail: Detail::Agent {
+                state_file: None,
                 harness: "omp".to_owned(),
                 pid: 42,
                 folder: Some(folder.to_owned()),
@@ -8787,6 +8931,7 @@ mod resting_tests {
             active: true,
             since: None,
             detail: Detail::Agent {
+                state_file: None,
                 harness: "antigravity".to_owned(),
                 pid: 0,
                 folder: Some("/home/u/Projects/heron".to_owned()),
@@ -8857,6 +9002,7 @@ mod resting_tests {
             active,
             since: None,
             detail: Detail::Agent {
+                state_file: None,
                 harness: "antigravity".to_owned(),
                 pid: 0,
                 folder: Some("/home/u/Projects/heron".to_owned()),

@@ -415,6 +415,7 @@ mod tests {
             active: false,
             since: None,
             detail: Detail::Agent {
+                state_file: None,
                 harness: "omp".to_owned(),
                 pid: 1,
                 folder: None,

@@ -640,6 +640,7 @@ mod tests {
             active: true,
             since: Some(10),
             detail: Detail::Agent {
+                state_file: None,
                 harness: "codex".to_owned(),
                 pid: 1,
                 folder: Some("/tmp".to_owned()),

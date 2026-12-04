@@ -1129,6 +1129,7 @@ mod tests {
             active: false,
             since: Some(100),
             detail: Detail::Agent {
+                state_file: None,
                 harness: "omp".to_owned(),
                 pid: 42,
                 folder: Some(folder.display().to_string()),

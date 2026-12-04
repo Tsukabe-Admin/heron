@@ -3245,6 +3245,7 @@ mod tests {
             active: true,
             since: None,
             detail: Detail::Agent {
+                state_file: None,
                 harness: "omp".to_owned(),
                 pid: 77,
                 folder: Some("/w".to_owned()),
@@ -3266,6 +3267,7 @@ mod tests {
         item.id = "process:88".to_owned();
         item.name = "claude in here".to_owned();
         item.detail = Detail::Agent {
+            state_file: None,
             harness: "claude".to_owned(),
             pid: 88,
             folder: Some(folder.display().to_string()),

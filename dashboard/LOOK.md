@@ -351,6 +351,24 @@ in both.
     would show up there and how ("No virtual machine. One shows up here when an agent asks the
     sandbox server for a whole computer."); no empty cards are drawn.
 
+    **A tab says what it cannot show**, under its first line, in the softer ink: a program it
+    reads from that is not on this PC ("Docker is not installed.", "Incus is not installed:
+    Heron's sandboxes and virtual machines need it.", on "This PC" "nvidia-smi is not
+    installed: …"), and one that is there and did not answer, with what it said ("Docker did
+    not answer: Cannot connect to the Docker daemon…"). What is not installed is no fault and
+    nothing more is said of it; what did not answer is named in the top line too, after how
+    many agents there are ("2 agents · Docker did not answer"), never in their place. Tern
+    not being there says nothing: it only names the tabs agents run in.
+
+    **An agent is pink or yellow only where Heron is told so**: by its keeper (one Heron
+    started), by Tern (one that runs in it), or by the agent itself: Antigravity, and Claude
+    Code in any terminal, which writes down for each of its sessions whether it is at work,
+    done with its turn, or waits on a permission, a dialog or an answer
+    (`<its folder>/sessions/<pid>.json`). What Claude Code waits for is its question, in a few
+    words ("It asks for your permission"), answered in its own terminal. Of any other agent
+    outside Tern only its processor tells, and its card says "quiet" in mint: a quiet
+    processor is no sign that it waits.
+
 ## Not allowed
 
 - A colour that is not in rule 2 or one of the tones named in `src/look.rs`, or one of them
@@ -402,8 +420,9 @@ uses": the views of rule 12 and the Markdown of rule 20.
 
 - **Layout:** at the top of the wall the app's picture and name (with the light of rule 10
   beside it while something is in use), one line that says what is going on ("2 agents ·
-  keeping the PC awake · press n for next": how many agents there are, that Heron holds the
-  PC from sleeping while it does, rule 10's "in use", and the key to what needs you), and the ways to
+  Docker did not answer · keeping the PC awake · press n for next": how many agents there
+  are, what is there and did not answer (rule 25), that Heron holds the PC from sleeping while
+  it does, rule 10's "in use", and the key to what needs you), and the ways to
   other views: "Give an agent a task", "Studio" and "History". Then, when something asks, a
   row for each question. Then the bar of the tabs with the panel's readout at its right, and
   under it the cards of the open tab in a grid (rule 25). The panel itself, the waves taking
@@ -502,11 +521,16 @@ busy one in full. Rule 24 has its own in `src/studio/`: one in `sim.rs` walks ev
 from all six desks, the way back and a wake-up at every step, and fails if a sprite's box
 ever enters a furniture box or leaves the floor; `room.rs` holds every walkway against the
 furniture; `scene.rs` that the scale is a whole number and only spare rows are cut;
-`overlay.rs` that a label takes a free place and a line goes round a desk. Rule 25 has three
+`overlay.rs` that a label takes a free place and a line goes round a desk. Rule 25 has five
 in `src/app.rs`: that a tab shows only its kind, and says what would show up while it holds
 nothing; that a question on a tab that is not open shows as a row of "Asks you" and as a
-plate on its own tab, and that its row opens its view and shows its tab; and that `n` goes to
-the next thing that needs you and shows the tab it is on.
+plate on its own tab, and that its row opens its view and shows its tab; that `n` goes to
+the next thing that needs you and shows the tab it is on; that a program not on this PC
+leaves the top line alone and its tab says so, while one that did not answer is named in
+both; and that Claude Code in a plain terminal is pink while it waits and yellow while it
+asks, and only quiet without its own word. `src/sight.rs` and `src/sources/claude.rs` hold
+how a session's state file is read; `src/lookout.rs` that a missing program is told from one
+that fails.
 On the navy panel, mint and pink are only ever drawn, never written, and the measurer leaves
 them out, also where they blend into the navy at a ring's soft edge; a window too short to
 show whole lines at its foot is measured without them. The scroller of a scroll bar is no

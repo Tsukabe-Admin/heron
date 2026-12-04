@@ -87,6 +87,17 @@ impl Tab {
             Self::Pc => "No model runtime runs. Ollama, llama.cpp and the like show up here once they are started.",
         }
     }
+
+    /// Whether its things are read from the place the window calls `source`.
+    fn reads(self, source: &str) -> bool {
+        matches!(
+            (self, source),
+            (Self::Agents, "tern")
+                | (Self::Containers, "docker" | "incus")
+                | (Self::Vms, "incus")
+                | (Self::Pc, "graphics cards")
+        )
+    }
 }
 
 /// How many cards the grid has in a row on a wall `width` wide, and how wide each is.
@@ -305,24 +316,29 @@ impl App {
     }
 
     /// What the open tab holds: its cards, or what it says while it holds none; on "This PC"
-    /// the panel, and under it the model runtimes.
+    /// the panel, and under it the model runtimes. Under the line that says how far the tab's
+    /// things are kept apart, what it cannot show: a program it reads from that is not on this
+    /// PC, or one that did not answer.
     fn tab_page(&self, width: f32, short: bool) -> Element<'_, Message> {
         let (count, column_width) = across(width);
         let Some(sight) = &self.sight else {
             return Column::new().into();
         };
         let nothing = || fact(self.tab.nothing(), Tone::Soft).wrapping(Wrapping::Word);
+        let heard = self.heard(self.tab);
         if self.tab == Tab::Pc {
             let runtimes: Vec<&Item> = self.on_tab(Tab::Pc).collect();
-            let page = column![
-                self.panel(sight, short, width),
-                space().height(SECTION),
-                headed(
+            let mut page = column![self.panel(sight, short, width)];
+            if let Some(heard) = heard {
+                page = page.push(space().height(look::S16)).push(heard);
+            }
+            let page = page
+                .push(space().height(SECTION))
+                .push(headed(
                     "Model runtimes",
-                    "the programs that keep language models loaded".to_owned()
-                ),
-                space().height(look::S16),
-            ];
+                    "the programs that keep language models loaded".to_owned(),
+                ))
+                .push(space().height(look::S16));
             return match runtimes.is_empty() {
                 true => page.push(nothing()).into(),
                 false => page.push(self.grid(runtimes, count, column_width, true)).into(),
@@ -334,14 +350,16 @@ impl App {
             .on_tab(self.tab)
             .partition(|item| self.tab == Tab::Agents || item.running);
         if first.is_empty() && rest.is_empty() {
-            return nothing().into();
+            return column![].push(heard).push(nothing()).spacing(look::S16).into();
         }
         // In a short window the line that says how far these are kept apart gives its room to
         // the cards.
         let mut page = match short {
             true => Column::new(),
-            false => column![fact(self.tab.explanation(), Tone::Soft), space().height(look::S16)],
+            false => column![fact(self.tab.explanation(), Tone::Soft)],
         };
+        page = page.push(heard);
+        page = page.push(space().height(look::S16));
         page = match first.is_empty() {
             true => page.push(fact("None of them runs.", Tone::Soft)),
             false => page.push(self.grid(first, count, column_width, true)),
@@ -354,6 +372,22 @@ impl App {
                 .push(self.grid(rest, count, column_width, false));
         }
         page.into()
+    }
+
+    /// What `tab` says of the programs its things are read from: one that is not on this PC,
+    /// and one that did not answer, with why. `None` when each answered.
+    fn heard(&self, tab: Tab) -> Option<Column<'_, Message>> {
+        let sources = self.sight.iter().flat_map(|sight| &sight.sources);
+        let lines: Vec<Element<'_, Message>> = sources
+            .filter(|source| tab.reads(source.name))
+            .filter_map(|source| match source.failed() {
+                Some(why) => Some(format!("{} did not answer: {why}", capital(&said(source.name)))),
+                None if source.is_absent() => absent(source.name).map(str::to_owned),
+                None => None,
+            })
+            .map(|line| fact(line, Tone::Soft).wrapping(Wrapping::Word).into())
+            .collect();
+        (!lines.is_empty()).then(|| Column::with_children(lines))
     }
 
     /// `items` as cards, `count` in a row, each `column_width` wide.
@@ -418,6 +452,37 @@ fn headed<'a>(words: &'static str, soft: String) -> Element<'a, Message> {
         .spacing(look::S12)
         .align_y(iced::Alignment::End)
         .into()
+}
+
+/// A place the window reads from, in words: "Docker", "the graphics cards".
+pub(super) fn said(source: &str) -> String {
+    match source {
+        "tern" => "Tern".to_owned(),
+        "incus" => "Incus".to_owned(),
+        "docker" => "Docker".to_owned(),
+        other => format!("the {other}"),
+    }
+}
+
+/// `words` with its first letter a capital.
+fn capital(words: &str) -> String {
+    let mut letters = words.chars();
+    letters
+        .next()
+        .map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
+}
+
+/// What a tab says of a program it reads from that is not on this PC; nothing of Tern, which
+/// only names the tabs agents run in.
+fn absent(source: &str) -> Option<&'static str> {
+    match source {
+        "incus" => Some("Incus is not installed: Heron's sandboxes and virtual machines need it."),
+        "docker" => Some("Docker is not installed."),
+        "graphics cards" => {
+            Some("nvidia-smi is not installed: Heron reads graphics cards with NVIDIA's own tool only.")
+        }
+        _ => None,
+    }
 }
 
 /// A count on a yellow plate, on a tab: yellow asks for your eye, as on the card of what asks.

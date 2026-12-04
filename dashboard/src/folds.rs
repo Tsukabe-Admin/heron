@@ -154,6 +154,7 @@ mod tests {
     /// A `claude` in a terminal: no session file of its own.
     fn agent(pid: u32) -> Item {
         let detail = Detail::Agent {
+            state_file: None,
             harness: "claude".to_owned(),
             pid,
             folder: Some("/home/u/Projects/heron".to_owned()),

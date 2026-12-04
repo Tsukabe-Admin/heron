@@ -220,6 +220,7 @@ mod tests {
             active: false,
             since: None,
             detail: Detail::Agent {
+                state_file: None,
                 harness: harness.to_owned(),
                 // A number no process of this PC has: nothing of a real Claude Code is read.
                 pid: u32::MAX - 1,

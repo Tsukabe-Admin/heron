@@ -90,6 +90,7 @@ fn agent(number: usize, name: &str, harness: &str, model: &str, does: Does) -> I
         active: does == Does::Works,
         since: Some(now() - 60 * (3 + number as u64)),
         detail: Detail::Agent {
+            state_file: None,
             harness: harness.to_owned(),
             pid: 0,
             folder: Some("/home/u/Projects/heron".to_owned()),
@@ -335,6 +336,122 @@ fn window(mode: Mode, items: &[Item]) -> App {
         app.folds.toggle(&folds::key(item)).expect("a fold kept in memory");
     }
     app
+}
+
+/// An agent in a plain terminal: `claude` with what it says of itself (`None`: busy;
+/// `Some("")`: done with its turn; else what it asks), or another program, of which only
+/// its processor tells.
+fn in_a_terminal(pid: u32, program: &str, folder: &str, says: Option<&str>) -> Item {
+    let claude = program == "claude";
+    let asks = says.filter(|asks| claude && !asks.is_empty()).map(|title| Ask {
+        id: None,
+        at: now() - 70,
+        prompt: Prompt::Confirm {
+            title: title.to_owned(),
+            message: String::new(),
+        },
+    });
+    let (now_words, active) = match (claude, says, &asks) {
+        (_, _, Some(_)) => ("asks you something", false),
+        (true, None, None) => ("working", true),
+        (true, Some(_), None) => ("waiting for you", false),
+        (false, ..) => ("quiet", false),
+    };
+    Item {
+        id: format!("process:{pid}"),
+        source: Source::Process,
+        kind: Kind::Agent,
+        isolation: Isolation::Process,
+        name: format!("{program} in {folder}"),
+        running: true,
+        started_by: "a terminal".to_owned(),
+        owner: None,
+        uses: Uses {
+            cpu_percent: Some(if active { 31 } else { 0 }),
+            memory_mib: Some(180 + u64::from(pid % 7) * 40),
+            ..Uses::default()
+        },
+        now: now_words.to_owned(),
+        active,
+        since: Some(now() - 190),
+        detail: Detail::Agent {
+            harness: program.to_owned(),
+            pid,
+            folder: Some(format!("/home/u/Projects/{folder}")),
+            pane: None,
+            state_file: claude.then(|| format!("/home/u/.claude/sessions/{pid}.json")),
+            session_file: None,
+            last_deed: None,
+            helpers: Vec::new(),
+            asks: asks.into_iter().collect(),
+            worker: None,
+        },
+        ending: None,
+    }
+}
+
+/// A window on a PC with none of Tern, Incus, Docker or nvidia-smi: Claude Code and OMP in
+/// plain terminals, and Ollama.
+fn stranger(mode: Mode) -> App {
+    use crate::model::{NOT_INSTALLED, SourceState};
+    let mut app = App::new(None, mode);
+    let state = |name, missing: Option<&str>| SourceState {
+        name,
+        missing: missing.map(str::to_owned),
+    };
+    let busy: Vec<u8> = (0..150u32).map(|at| (3 + (at * 7) % 11) as u8).collect();
+    let _ = app.update(Message::Watch(Update::Sight(Sight {
+        items: vec![
+            in_a_terminal(4101, "claude", "parser", Some("")),
+            in_a_terminal(4102, "claude", "docs", Some("It asks for your permission")),
+            in_a_terminal(4103, "claude", "site", None),
+            in_a_terminal(4104, "omp", "launcher", None),
+            runtime("Ollama", "ollama", Some("bge-m3"), 0),
+        ],
+        sources: vec![
+            state("processes", None),
+            state("tern", Some(NOT_INSTALLED)),
+            state("incus", Some(NOT_INSTALLED)),
+            state("docker", Some(NOT_INSTALLED)),
+            state("ollama", None),
+            state("graphics cards", Some(NOT_INSTALLED)),
+        ],
+        busy: vec![Trace {
+            name: "Processor".to_owned(),
+            card: None,
+            percent: busy,
+        }],
+        meters: vec![Meter::new(Gauge::Ram, "RAM", 9_950, 15_800)],
+        ..Sight::default()
+    })));
+    app
+}
+
+/// Every tab of a PC without Tern, Incus, Docker and nvidia-smi, in both modes:
+/// `wall-stranger-<tab>-<mode>.png`.
+#[test]
+#[ignore = "writes pictures; needs the graphics card"]
+fn strangers_pc() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut camera = Camera::new();
+    for (mode, mode_name) in BOTH {
+        for (tab, tab_name) in [
+            (Tab::Agents, "agents"),
+            (Tab::Containers, "containers"),
+            (Tab::Vms, "vms"),
+            (Tab::Pc, "pc"),
+        ] {
+            let mut app = stranger(mode);
+            let _ = app.update(Message::Tab(tab));
+            shoot(
+                &mut camera,
+                &format!("wall-stranger-{tab_name}-{mode_name}"),
+                mode,
+                WINDOW,
+                &app,
+            );
+        }
+    }
 }
 
 /// Draws the window twice. The app's picture is decoded off the drawing thread: the first

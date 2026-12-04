@@ -203,6 +203,7 @@ fn pretend(desk: usize) -> Item {
         active: false,
         since: Some(100),
         detail: Detail::Agent {
+            state_file: None,
             harness: harness.to_owned(),
             pid: 0,
             folder: Some("/home/u/Projects/heron".to_owned()),

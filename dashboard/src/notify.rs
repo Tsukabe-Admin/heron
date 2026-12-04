@@ -457,6 +457,7 @@ mod tests {
             active,
             since: None,
             detail: Detail::Agent {
+                state_file: None,
                 harness: "omp".to_owned(),
                 pid: 4242,
                 folder: None,
@@ -1047,6 +1048,7 @@ mod tests {
             active,
             since: Some(100),
             detail: Detail::Agent {
+                state_file: None,
                 harness: "antigravity".to_owned(),
                 pid: 0,
                 folder: Some("/home/u/heron".to_owned()),

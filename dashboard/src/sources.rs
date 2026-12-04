@@ -3,6 +3,7 @@
 
 pub mod antigravity;
 pub mod asks;
+pub mod claude;
 pub mod docker;
 pub mod feed;
 pub mod gpu;

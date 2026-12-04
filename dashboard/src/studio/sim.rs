@@ -886,6 +886,7 @@ mod tests {
             active,
             since: Some(100),
             detail: Detail::Agent {
+                state_file: None,
                 harness: "antigravity".to_owned(),
                 pid: 0,
                 folder: Some("/home/u/heron".to_owned()),

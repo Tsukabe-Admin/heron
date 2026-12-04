@@ -9,7 +9,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    fs,
+    fs, io,
+    path::PathBuf,
     sync::{
         Mutex,
         mpsc::{self as wake, RecvTimeoutError},
@@ -25,11 +26,11 @@ use heron_core::{
 use iced::futures::channel::mpsc;
 
 use crate::{
-    model::{Gauge, Meter, Sight, SourceState, Trace},
+    model::{Gauge, Meter, NOT_INSTALLED, Sight, SourceState, Trace},
     samples::{self, Recorder, Store},
     sight::{self, Facts, Load},
     sources::{
-        antigravity, asks, docker, feed, gpu, ollama, omp,
+        antigravity, asks, claude, docker, feed, gpu, ollama, omp,
         procs::{self, Scanner},
         tern, workers,
     },
@@ -75,10 +76,14 @@ enum Src {
     Antigravity,
     /// Heron's own questions, in a folder whose changes tell when to look again.
     Asks,
+    /// What each session of Claude Code says it does, in files whose changes tell when to look
+    /// again.
+    Claude,
 }
 
-const ALL: [Src; 9] = [
+const ALL: [Src; 10] = [
     Src::Processes,
+    Src::Claude,
     Src::Tern,
     Src::Incus,
     Src::Docker,
@@ -263,6 +268,9 @@ struct Lookout {
     questions_at: HashMap<String, SystemTime>,
     /// When each Antigravity conversation's transcript was last read (mtime, length).
     antigravity_at: HashMap<String, (SystemTime, u64)>,
+    /// The file each session of Claude Code keeps its state in, by its process (`None` where
+    /// that cannot be told), and when it was last written to.
+    claude_at: HashMap<u32, (Option<PathBuf>, Option<SystemTime>)>,
     kinds: gpu::Kinds,
     /// What the graphics cards were last asked about: the model runtimes and their models.
     cards_for: (Vec<u32>, Vec<String>),
@@ -302,6 +310,7 @@ impl Lookout {
             sessions_at: HashMap::new(),
             questions_at: HashMap::new(),
             antigravity_at: HashMap::new(),
+            claude_at: HashMap::new(),
             kinds: gpu::Kinds::default(),
             cards_for: Default::default(),
             memory: None,
@@ -328,6 +337,9 @@ impl Lookout {
         }
         if self.antigravity_transcripts_changed() {
             news.insert(Src::Antigravity);
+        }
+        if self.claude_changed() {
+            news.insert(Src::Claude);
         }
         let mut asked = false;
         for source in ALL {
@@ -415,7 +427,7 @@ impl Lookout {
             Src::Docker if facts.containers.is_ok() => SELDOM,
             // A keeper that dies says nothing: the process table is looked at as often. Nor
             // does a server or a site filter that dies with a question open.
-            Src::Workers | Src::Antigravity | Src::Asks => GLANCE,
+            Src::Workers | Src::Antigravity | Src::Asks | Src::Claude => GLANCE,
             _ => NOW_AND_THEN,
         }
     }
@@ -424,12 +436,49 @@ impl Lookout {
         self.facts.procs.all().any(|proc| proc.name == "ollama")
     }
 
+    /// Whether a session of Claude Code has written down a new state since it was last read.
+    /// Costs one `stat` call per session.
+    fn claude_changed(&self) -> bool {
+        self.claude_at
+            .values()
+            .any(|(file, at)| file.as_deref().is_some_and(|file| written(file) != *at))
+    }
+
+    /// Reads what each session of Claude Code in a terminal says it does.
+    fn read_claude(&mut self) {
+        let sessions: Vec<u32> = self
+            .facts
+            .procs
+            .all()
+            .filter(|proc| sight::is_claude(proc))
+            .map(|proc| proc.pid)
+            .collect();
+        self.claude_at.retain(|pid, _| sessions.contains(pid));
+        self.facts.claude.retain(|pid, _| sessions.contains(pid));
+        for pid in sessions {
+            let (file, at) = self
+                .claude_at
+                .entry(pid)
+                .or_insert_with(|| (claude::state_file(pid), None));
+            let Some(file) = file else { continue };
+            *at = written(file);
+            match claude::read(file, pid) {
+                Some(state) => self.facts.claude.insert(pid, state),
+                None => self.facts.claude.remove(&pid),
+            };
+        }
+    }
+
     fn ask(&mut self, source: Src) {
-        let said = |error: anyhow::Error| format!("{error:#}");
+        let said = |error: anyhow::Error| match not_installed(&error) {
+            true => NOT_INSTALLED.to_owned(),
+            false => format!("{error:#}"),
+        };
         match source {
             Src::Processes => {
                 let agy_was_running = sight::antigravity_running(&self.facts.procs);
                 self.facts.procs = self.scanner.look();
+                self.read_claude();
                 self.read_deeds();
                 if sight::antigravity_running(&self.facts.procs) != agy_was_running {
                     self.asked.remove(&Src::Antigravity);
@@ -503,6 +552,7 @@ impl Lookout {
                 }
             }
             Src::Cards => self.facts.gpu = self.kinds.apps().map_err(said),
+            Src::Claude => self.read_claude(),
         }
     }
 
@@ -812,11 +862,38 @@ fn allowances(instances: &[incus::Instance]) -> Allowances {
         .collect()
 }
 
+/// When `file` was last written to.
+fn written(file: &std::path::Path) -> Option<SystemTime> {
+    fs::metadata(file).and_then(|about| about.modified()).ok()
+}
+
+/// Whether `error` comes of a program that is not on this PC.
+fn not_installed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A program that is not on this PC is told from one that is there and fails, as the
+    /// sources run them.
+    #[test]
+    fn a_program_not_on_this_pc_is_told_from_one_that_fails() {
+        use anyhow::Context;
+        let missing = feed::output_within("heron-no-such-program", &[], Duration::from_secs(1))
+            .context("could not run `heron-no-such-program`")
+            .expect_err("no such program");
+        assert!(not_installed(&missing));
+        let refused = anyhow::anyhow!("Cannot connect to the Docker daemon. Is the docker daemon running?");
+        assert!(!not_installed(&refused));
+    }
 
     #[test]
     fn the_budget_is_counted_again_when_a_sandbox_may_use_more() {
