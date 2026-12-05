@@ -8,6 +8,14 @@ Everything that can be clicked stands off the wall a little, like a card on a ta
 window comes in two modes, light grey and dark; the colours that say something are the same
 in both.
 
+Heron is made by Skerrie, as Skua and Init Launcher are, and shares with them what makes the
+three read as one family: the colours of rule 2 and the two walls, the three text sizes, the
+four-pixel steps, the corner ladder and the typeface a product writes its name in. Those are
+Skerrie's design tokens. Heron keeps its own copy, `assets/skerrie/tokens.json`, and `build.rs`
+turns it into the constants `src/look.rs` names when the window is built; change a shared value
+there, not in the code. The tones Heron mixes from those colours, and every rule below, are
+Heron's own.
+
 ## Rules
 
 1. **A thing is a raised hardware card, standing off the wall.** It has tight hardware corners
@@ -45,12 +53,14 @@ in both.
 5. **Three text sizes at most.** Large is for the name a view is about. Body is for names: of
    things, of the wall's tabs and of its parts. Small is for facts, for the words on a button,
    and for the first fact of a card, which says what the thing is doing in a heavier weight.
-6. **Two crisp typefaces, each with a clear job.** Nunito ExtraBold for names, titles, card
+6. **Three crisp typefaces, each with a clear job.** Nunito ExtraBold for names, titles, card
    status lines and buttons, paired with Nunito SemiBold for facts — clean and geometric to match
    Heron Studio's workstation voice. JetBrains Mono Medium for what is typed into a shell:
    commands, paths, file names and numeric tables. All weights are a step heavier than book text
-   so small words stay readable on every colour. The lettering of the logo's name stays in the
-   logo.
+   so small words stay readable on every colour. Skerrie Caps for one thing only: the product's
+   own name, "Heron", at the top of the wall. It is the typeface every Skerrie product writes
+   its name in; it has capitals and numbers only, and nothing that is read as a sentence is set
+   in it, no heading either. The lettering of the logo's name stays in the logo.
 7. **Things line up.** In every card the dash and the hollow sit on one left edge, the name
    on a second; headings, cards, the top line and the key share the wall's left edge.
 8. **A dash stands before every name**: the dash of the logo's name. Filled for what runs, an
@@ -136,8 +146,8 @@ in both.
     of its own, like
     a block of code: when, where, how it ended, the command typed, why it was refused; in the
     log a click on it opens that sandbox, and its floor lightens under the pointer. What a
-    console or a log printed lies in a code box: the well, a step deeper than a hollow and less
-    round (6), in JetBrains Mono.
+    console or a log printed lies in a code box: the well, a step deeper than a hollow and as
+    sharp as a plate (2), in JetBrains Mono.
 13. **The panel is the PC's own instruments, on "This PC"**, styled as a 1980s Japanese studio
     rack unit: a raised navy panel with a crisp `1 px` cool bevel, in two groups, each under its
     heading, and under both the span its columns reach back over.
@@ -189,9 +199,9 @@ in both.
     place says so in the softer ink. In a window under 700 pixels tall the panel is lower:
     the waves lose their time labels (the heading says the span instead, "How busy, 24 h")
     and the dials their totals, so that the model runtimes still show under it.
-14. **Tight hardware corners, sharper inside**: 6 for a view sheet, 4 for a card or panel, 3 for
-    a button, a field or a card's hollow, 2 for a plate in a hollow. What lies inside another
-    thing is never rounder than it.
+14. **Tight hardware corners**, from the ladder the Skerrie products share (2, 4, 8, 16, 24): 8
+    for a view sheet, 4 for a card or panel, a button, a field or a card's hollow, 2 for a plate
+    in a hollow. What lies inside another thing is never rounder than it.
 15. **Words are plain and in sentence case.** Times are "12 min" and "2 h", not timestamps.
 16. **Two modes, and only the wall changes.** Day (Light grey): warm 1980s studio putty wall
     `#e4e2d8`, ink `#1f2421`, warm paper cards `#f5f4ec` for what is not running. Night (Dark):
@@ -377,7 +387,8 @@ in both.
 - A coloured shadow; a glow anywhere; a shadow under something that cannot be clicked, other
   than the view, the card over the window, the panel and the plates in a card's hollow and on a
   tab; a gradient but in a wave's body or a day's bar of Usage; a frame around a card.
-- The logo's lettering in the window.
+- The logo's lettering in the window. (Skerrie Caps, which sets the product's name, is not that
+  lettering: rule 6.) Skerrie Caps anywhere but on the product's name.
 - Kanji or kana as decoration; sun, wave or blossom motifs; brush typefaces.
 - ASCII boxes, brackets as buttons, meters drawn with characters.
 - Icons that only decorate. The one picture is the app's own, at the top of the wall.
@@ -479,7 +490,9 @@ uses": the views of rule 12 and the Markdown of rule 20.
 - **Typefaces:** Fredoka semibold; Nunito semibold, and extra bold for a card's first fact;
   both made from their variable fonts at one weight with `fonttools varLib.instancer` and
   cut down to their Latin letters with `pyftsubset`. JetBrains Mono medium, from its own
-  release. All three under the SIL Open Font License (`assets/fonts/OFL-*.txt`).
+  release. Skerrie Caps, a copy of the file the Skerrie repository builds
+  (`assets/fonts/skerrie-caps.py` there); its capitals are as tall as Nunito's at the same
+  size. All four under the SIL Open Font License (`assets/fonts/OFL-*.txt`).
 - **How a thing is raised:** Iced draws one shadow for each shape, so a raised thing is two
   shapes. The one behind throws the wide shadow and is one pixel taller than the face in
   front; that pixel, in a lighter tone of the face, is the light along the top. The face

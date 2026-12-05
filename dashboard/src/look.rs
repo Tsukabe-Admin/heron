@@ -12,7 +12,7 @@ use std::{fs, io, path::PathBuf, process::Command, sync::LazyLock};
 use iced::{
     Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle, Renderer, Shadow, Size, Theme, Vector,
     border, color,
-    font::{Family, Weight},
+    font::Family,
     mouse,
     overlay::menu,
     widget::{
@@ -22,15 +22,26 @@ use iced::{
     },
 };
 
+/// Skerrie's design tokens, as constants: the colours, typefaces, text sizes, spacing steps and
+/// corners that Heron shares with Skua and Init Launcher (Skerrie makes all three). `build.rs`
+/// makes them from `assets/skerrie/tokens.json` when the window is built. The names below are
+/// Heron's own names for them; the tones Heron mixes from them (a softer ink, a well, a card
+/// of what is not running) stay Heron's and are written out further down.
+mod tokens {
+    use iced::{Color, color, font::Weight};
+
+    include!(concat!(env!("OUT_DIR"), "/tokens.rs"));
+}
+
 // The eight colours of the icon. Each says one thing (see `Square`).
-pub const PAPER: Color = color!(0xeeefec);
-pub const INK: Color = color!(0x1f2421);
-pub const NAVY: Color = color!(0x223a70);
-pub const RED: Color = color!(0xe2452b);
-pub const YELLOW: Color = color!(0xf5b61a);
-pub const PINK: Color = color!(0xf3a0b6);
-pub const MINT: Color = color!(0x58bfae);
-pub const GREEN: Color = color!(0x23603f);
+pub const PAPER: Color = tokens::PAPER;
+pub const INK: Color = tokens::INK;
+pub const NAVY: Color = tokens::NAVY;
+pub const RED: Color = tokens::RED;
+pub const YELLOW: Color = tokens::YELLOW;
+pub const PINK: Color = tokens::PINK;
+pub const MINT: Color = tokens::MINT;
+pub const GREEN: Color = tokens::PINE;
 
 // The tones of a view, the same in both modes: a view is navy.
 /// What is read first in a view.
@@ -88,7 +99,7 @@ pub struct Palette {
 /// Day workstation palette: warm 1980s Japanese studio putty-cream wall matching Heron Studio,
 /// with crisp warm paper cards standing off it.
 pub const LIGHT_GREY: Palette = Palette {
-    wall: color!(0xe4e2d8),
+    wall: tokens::WALL_LIGHT,
     ink: INK,
     soft: color!(0x424842),
     card: color!(0xf5f4ec),
@@ -100,7 +111,7 @@ pub const LIGHT_GREY: Palette = Palette {
 /// Night workstation palette: deep studio midnight slate echoing Heron Studio's night floor,
 /// with elevated slate cards and crisp top bevel catch-lights.
 pub const DARK: Palette = Palette {
-    wall: color!(0x161a20),
+    wall: tokens::WALL_DARK,
     ink: PAPER,
     soft: color!(0xb2bac6),
     card: color!(0x242933),
@@ -270,57 +281,61 @@ impl Tone {
 }
 
 /// The three sizes, far enough apart to be told from one another at a glance.
-pub const SMALL: f32 = 13.0;
-pub const BODY: f32 = 17.0;
-pub const LARGE: f32 = 24.0;
+pub const SMALL: f32 = tokens::SIZE_SMALL;
+pub const BODY: f32 = tokens::SIZE_BODY;
+pub const LARGE: f32 = tokens::SIZE_LARGE;
 /// How tall a line of the small size is, typed or not: on the spacing scale below, so that lines
 /// stacked with no gap between them keep the rhythm.
 pub const SMALL_LINE: f32 = 20.0;
 
 /// Every distance in the window is one of these steps, four pixels apart, so that things line
 /// up and the same kind of gap is the same everywhere (LOOK.md rule 17). Each is named by its
-/// size in pixels.
-pub const S4: f32 = 4.0;
-pub const S8: f32 = 8.0;
-pub const S12: f32 = 12.0;
-pub const S16: f32 = 16.0;
-pub const S20: f32 = 20.0;
-pub const S24: f32 = 24.0;
-pub const S28: f32 = 28.0;
-pub const S32: f32 = 32.0;
+/// size in pixels (a test holds the names to the tokens).
+pub const S4: f32 = tokens::SPACE[0];
+pub const S8: f32 = tokens::SPACE[1];
+pub const S12: f32 = tokens::SPACE[2];
+pub const S16: f32 = tokens::SPACE[3];
+pub const S20: f32 = tokens::SPACE[4];
+pub const S24: f32 = tokens::SPACE[5];
+pub const S28: f32 = tokens::SPACE[6];
+pub const S32: f32 = tokens::SPACE[7];
 
-/// Tight 1980s workstation hardware corners. What lies inside something is slightly sharper
-/// than what holds it.
-pub const ROUND_VIEW: f32 = 6.0;
-pub const ROUND_CARD: f32 = 4.0;
-pub const ROUND_BUTTON: f32 = 3.0;
+/// Tight 1980s workstation hardware corners, each a step of the corner ladder the Skerrie
+/// products share (2, 4, 8, 16, 24): Heron takes the three tightest. What lies inside something
+/// is never rounder than what holds it.
+pub const ROUND_VIEW: f32 = tokens::CORNER[2];
+pub const ROUND_CARD: f32 = tokens::CORNER[1];
+pub const ROUND_BUTTON: f32 = tokens::CORNER[1];
 /// Room around what is typed into a field.
 pub const FIELD_PAD: [f32; 2] = [S8, S12];
 
 /// Facts, and words that can be clicked: Nunito, heavy enough to read cleanly when small.
 pub const TEXT: Font = Font {
-    family: Family::Name("Nunito"),
-    weight: Weight::Semibold,
+    family: Family::Name(tokens::TEXT_FAMILY),
+    weight: tokens::TEXT_WEIGHT,
     ..Font::DEFAULT
 };
 /// The one fact of a card that is read first: what the thing is doing.
 pub const STRONG: Font = Font {
-    family: Family::Name("Nunito"),
-    weight: Weight::ExtraBold,
+    family: Family::Name(tokens::TEXT_FAMILY),
+    weight: tokens::STRONG_WEIGHT,
     ..Font::DEFAULT
 };
 /// Names, titles and the words on buttons: crisp extra-bold geometric sans matching Studio's
 /// hardware voice instead of rounded bubbles.
-pub const HEAD: Font = Font {
-    family: Family::Name("Nunito"),
-    weight: Weight::ExtraBold,
-    ..Font::DEFAULT
-};
+pub const HEAD: Font = STRONG;
 /// For what is typed into a shell; fields that take a path use it too. Medium, so that it
 /// is as heavy as the words around it.
 pub const MONO: Font = Font {
-    family: Family::Name("JetBrains Mono"),
-    weight: Weight::Medium,
+    family: Family::Name(tokens::CODE_FAMILY),
+    weight: tokens::CODE_WEIGHT,
+    ..Font::DEFAULT
+};
+/// The product's own name, "Heron" at the top of the wall: Skerrie Caps, the typeface in
+/// which every Skerrie product writes its name. It has capitals, numbers and a few marks only,
+/// and shows small letters as capitals; nothing that is read as a sentence is set in it.
+pub const NAME: Font = Font {
+    family: Family::Name(tokens::NAME_FAMILY),
     ..Font::DEFAULT
 };
 
@@ -460,6 +475,11 @@ pub fn label<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
 /// What something is called.
 pub fn name<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
     toned(words(text, BODY, 24.0, HEAD), tone.into())
+}
+
+/// The product's own name (see `NAME`), as large and as tall as a name set by `name`.
+pub fn product<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
+    toned(words(text, BODY, 24.0, NAME), tone.into())
 }
 
 /// The name of a part of the wall, or the one name a view is about.
@@ -650,7 +670,7 @@ const HOLLOW_LIGHT: f32 = 0.32;
 pub const HOLLOW_PAD: [f32; 2] = [S8, S12];
 /// A plate in a hollow is sharper than the hollow, and its number has a little room: two
 /// pixels above and below, a nudge inside a small thing, keep the plates low in the hollow.
-const ROUND_PLATE: f32 = 2.0;
+const ROUND_PLATE: f32 = tokens::CORNER[0];
 pub const PLATE_PAD: [f32; 2] = [2.0, S8];
 
 impl Square {
@@ -1383,5 +1403,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_spacing_steps_are_as_large_as_their_names_say() {
+        assert_eq!(
+            [S4, S8, S12, S16, S20, S24, S28, S32],
+            [4.0, 8.0, 12.0, 16.0, 20.0, 24.0, 28.0, 32.0]
+        );
+    }
+
+    /// Iced draws a name in some other typeface, without a word, when no loaded font has the
+    /// family asked for: so the font file built into the window must call itself what the
+    /// tokens call the name typeface.
+    #[test]
+    fn the_name_typeface_is_found_by_the_family_the_tokens_name() {
+        let mut fonts = iced::advanced::graphics::text::font_system()
+            .write()
+            .expect("the font system");
+        fonts.load_font(include_bytes!("../assets/fonts/SkerrieCaps.ttf").as_slice().into());
+        let found = fonts
+            .raw()
+            .db()
+            .faces()
+            .any(|face| face.families.iter().any(|(family, _)| family == tokens::NAME_FAMILY));
+        assert!(found, "no loaded font is called {:?}", tokens::NAME_FAMILY);
     }
 }

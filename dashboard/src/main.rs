@@ -118,6 +118,7 @@ fn main() -> iced::Result {
     .font(include_bytes!("../assets/fonts/Nunito-ExtraBold.ttf").as_slice())
     .font(include_bytes!("../assets/fonts/Fredoka-SemiBold.ttf").as_slice())
     .font(include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf").as_slice())
+    .font(include_bytes!("../assets/fonts/SkerrieCaps.ttf").as_slice())
     .default_font(look::DEFAULT_FONT)
     .theme(app::App::theme)
     .subscription(app::App::subscription)

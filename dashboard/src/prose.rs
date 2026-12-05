@@ -141,7 +141,7 @@ impl<'a, Message: 'a> Drawing<'a, Message> {
                     .font(look::MONO)
                     .color(ON_VIEW)
                     .background(look::GHOST)
-                    .border(iced::border::rounded(3))
+                    .border(iced::border::rounded(look::ROUND_BUTTON))
                     // Its padding takes no room of its own: kept to a pixel, so that the space
                     // between it and the next word stays.
                     .padding([0.0, 1.0]);

@@ -2011,10 +2011,11 @@ impl App {
         });
     }
 
-    /// "Heron", with the live sign after it while something is in use: the user picked this
-    /// place over the panel's heading, since the sign says the whole window has work going on.
+    /// "Heron", in the typeface every Skerrie product writes its name in, with the live sign
+    /// after it while something is in use: the user picked this place over the panel's heading,
+    /// since the sign says the whole window has work going on.
     fn named(&self) -> Element<'_, Message> {
-        let heading = name("Heron", Tone::Ink);
+        let heading = look::product("Heron", Tone::Ink);
         match self.blinking() {
             true => row![heading, look::live(self.lit())]
                 .spacing(look::S8)

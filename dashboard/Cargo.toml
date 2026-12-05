@@ -44,5 +44,9 @@ humantime.workspace = true
 # opencode's server takes its password as Basic authorization.
 base64.workspace = true
 
+# `build.rs` reads Skerrie's design tokens (assets/skerrie/tokens.json), which are JSON.
+[build-dependencies]
+serde_json.workspace = true
+
 [dev-dependencies]
 iced_test = "=0.14.0"
