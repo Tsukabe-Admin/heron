@@ -479,14 +479,17 @@ fn draw_box(frame: &mut Frame, tracked: &Tracked) {
     }
 }
 
+/// Draws `tracked`'s label at `at`. Its words name what is on the PC, a local model among them,
+/// and canvas text is Iced's plain text: they are drawn `drawable`.
 fn draw_label(frame: &mut Frame, tracked: &Tracked, at: Rectangle) {
+    let words = |text: &str| look::drawable(text).into_owned();
     match tracked.kind {
         Kind::Tag { primary } => {
             let plate = color!(0x0a101c).scale_alpha(if primary { 0.88 } else { 0.72 });
             frame.fill_rectangle(at.position(), at.size(), plate);
             frame.fill_rectangle(at.position(), Size::new(3.0, at.height), tracked.colour);
             frame.fill_text(Text {
-                content: tracked.top.clone(),
+                content: words(&tracked.top),
                 position: Point::new(at.x + 7.0, at.y + 2.0),
                 color: if primary { Color::WHITE } else { tracked.colour },
                 size: 10.5.into(),
@@ -495,7 +498,7 @@ fn draw_label(frame: &mut Frame, tracked: &Tracked, at: Rectangle) {
             });
             if let Some(sub) = &tracked.sub {
                 frame.fill_text(Text {
-                    content: sub.clone(),
+                    content: words(sub),
                     position: Point::new(at.x + 7.0, at.y + 15.0),
                     color: tracked.colour,
                     size: 9.5.into(),
@@ -507,7 +510,7 @@ fn draw_label(frame: &mut Frame, tracked: &Tracked, at: Rectangle) {
         Kind::Prop => {
             frame.fill_rectangle(at.position(), at.size(), tracked.colour.scale_alpha(0.86));
             frame.fill_text(Text {
-                content: tracked.top.clone(),
+                content: words(&tracked.top),
                 position: Point::new(at.x + 4.0, at.y + 1.0),
                 color: Color::WHITE,
                 size: 9.5.into(),

@@ -7,15 +7,19 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::LazyLock,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use iced::{
     Element, Fill,
     widget::{Column, Row, checkbox, container, pick_list, radio, row, text::Wrapping, text_editor, text_input},
 };
-use regex::Regex;
-use scraper::{ElementRef, Html, Node};
+use regex::{Regex, RegexBuilder};
+use scraper::{ElementRef, Html, Node, node};
 use serde_json::{Map, Value};
 
 use crate::look::{self, ON_VIEW, ON_VIEW_SOFT, Square};
@@ -32,6 +36,22 @@ const CELL_GAP: f32 = look::S12;
 const AREA_HEIGHT: f32 = 96.0;
 /// Maximum DOM recursion depth while reading HTML forms, so deeply nested tags cannot exhaust stack.
 const MAX_DOM_DEPTH: usize = 64;
+/// The most HTML of a form that is read, in bytes. A larger one is not read at all: reading it
+/// takes the window's own thread, and an answer to only a part of it could not be sent whole.
+const MOST_HTML: usize = 64 * 1024;
+/// The largest a `pattern` may compile to, in the regex crate's measure. A name in any script,
+/// `[\p{L} ]{1,100}`, takes 1.8 MiB; the crate's own bound, 10 MiB, let `.{1,20000}` in.
+const PATTERN_SIZE: usize = 4 * 1024 * 1024;
+/// The least a `pattern` is first compiled under: then under twice as much, and so on, so that
+/// what one takes is known to within a half.
+const PATTERN_START: usize = 4 * 1024;
+/// What matching the answers of one form against their patterns may take, all together (see
+/// `Check`): the compiled patterns, so much; the patterns' sizes times the bytes of the answers
+/// matched against them, so much (the regex crate is built here without its faster engines, so
+/// a match takes as long as that product, some 0.2 ns a unit: a second, at most); and so long.
+const CHECK_SIZE: usize = 64 * 1024 * 1024;
+const CHECK_WORK: u64 = 5_000_000_000;
+const CHECK_TIME: Duration = Duration::from_secs(2);
 
 /// Elements that show nothing.
 const UNSEEN: &[&str] = &[
@@ -68,6 +88,14 @@ const CONTROLS: &[&str] = &["input", "select", "textarea"];
 /// Said under a field when the one value sent under its name is not one it can take: another
 /// field, or a hidden value, has the same name.
 const SHARED: &str = "Another part of this form has the same name, so this answer cannot be sent as it is.";
+/// Said under a field whose `pattern` compiles larger than `PATTERN_SIZE`. Sent unchecked, an
+/// answer that missed it would fail the agent's whole question.
+const TOO_LARGE: &str = "The form this answer must have is too large for Heron to check, so it cannot be sent as \
+                         it is: leave it empty, or do not answer.";
+/// Said under a field whose answer is past what a form's answers may take to match (`CHECK_SIZE`
+/// and its kin), for the same reason.
+const TOO_MUCH: &str = "This question's answers are too much for Heron to check against the forms they must have, \
+                        so this one cannot be sent as it is: shorten it or leave it empty, or do not answer.";
 
 /// The spaces of the agent's JavaScript, `\s` in its patterns, as a set of the regex crate.
 const JS_SPACES: &str =
@@ -82,6 +110,8 @@ pub struct Form {
     fields: Vec<Field>,
     /// The hidden inputs, by name: sent as they are, never drawn.
     hidden: Vec<(String, String)>,
+    /// The HTML was longer than `MOST_HTML` and was not read: the form only says so.
+    too_long: bool,
 }
 
 /// One part of what a form shows.
@@ -106,8 +136,9 @@ enum Block {
 struct Field {
     /// What the answer is sent under. A field without a name is never sent, so it is not drawn.
     name: String,
-    /// The field's own label. Radios and checkboxes have one on each answer instead.
-    label: String,
+    /// The field's own label. Radios and checkboxes have one on each answer instead. Shared
+    /// by every control a label holds.
+    label: Arc<str>,
     required: bool,
     kind: Kind,
 }
@@ -137,8 +168,9 @@ enum Kind {
         /// The fewest and most characters it takes.
         shortest: Option<f64>,
         longest: Option<f64>,
-        /// The `pattern` the whole answer must match.
-        pattern: Option<Regex>,
+        /// The `pattern` the whole answer must match, in the regex crate's terms (`^(?:…)$`).
+        /// It is compiled only to match an answer, off the window's thread (`Check`).
+        pattern: Option<Arc<str>>,
         /// The field's `title`: what a browser says when the pattern is not matched.
         hint: Option<String>,
     },
@@ -150,11 +182,123 @@ struct Offer {
     /// What is sent when it is picked.
     value: String,
     /// What it is called on the sheet.
-    label: String,
+    label: Arc<str>,
     /// Picked before anything is done.
     checked: bool,
     /// Shown, but it cannot be picked and is never sent.
     disabled: bool,
+}
+
+/// What `Answers::submit` finds.
+pub enum Submitted {
+    /// The `data` object OMP takes as the reply.
+    Ready(Map<String, Value>),
+    /// A field breaks one of the form's rules: it says so under itself.
+    Held,
+    /// Every rule holds but the patterns of some answers, which are still to be matched.
+    Check(Check),
+}
+
+/// The answers of a form still to be matched against their fields' patterns, and the reply sent
+/// when every one matches. Compiling a pattern and matching it take as long as the pattern is
+/// large, times as long as the answer is: that is done off the window's thread (`run`), within
+/// one budget for the whole form. An answer past it is held back, never sent unmatched.
+pub struct Check {
+    data: Map<String, Value>,
+    answers: Vec<ToMatch>,
+    /// Which check it is (`CHECKS`), and how often the answers had been changed when it was
+    /// made: see `Answers::checked`.
+    number: u64,
+    edits: u64,
+}
+
+/// The number of the next `Check`: no two are the same while the window runs, so the result of
+/// one is never taken for another's, not even for that of answers read again under the same key.
+static CHECKS: AtomicU64 = AtomicU64::new(0);
+
+/// One answer to match: of the field at `at`, `text` against `pattern`; `miss` is said under the
+/// field when it does not match.
+struct ToMatch {
+    at: usize,
+    pattern: Arc<str>,
+    text: String,
+    miss: String,
+}
+
+/// What a `Check` found: the reply, and what is wrong with each answer that did not match.
+#[derive(Clone, Debug)]
+pub struct Checked {
+    data: Map<String, Value>,
+    problems: Vec<(usize, String)>,
+    number: u64,
+    edits: u64,
+}
+
+impl Check {
+    /// Matches every answer, within the form's budget. Never on the window's thread.
+    pub fn run(self) -> Checked {
+        self.run_until(Instant::now() + CHECK_TIME)
+    }
+
+    fn run_until(self, deadline: Instant) -> Checked {
+        let mut spent = Spent::default();
+        let mut problems = Vec::new();
+        for ToMatch {
+            at,
+            pattern,
+            text,
+            miss,
+        } in self.answers
+        {
+            match spent.matches(&pattern, &text, deadline) {
+                Ok(true) => {}
+                Ok(false) => problems.push((at, miss)),
+                Err(why) => problems.push((at, why.to_owned())),
+            }
+        }
+        Checked {
+            data: self.data,
+            problems,
+            number: self.number,
+            edits: self.edits,
+        }
+    }
+}
+
+/// What a `Check` has taken so far of its form's budget.
+#[derive(Default)]
+struct Spent {
+    /// The patterns compiled, in the regex crate's measure.
+    size: usize,
+    /// The patterns' sizes times the bytes of the answers matched against them.
+    work: u64,
+}
+
+impl Spent {
+    /// Whether `text` matches `pattern`, or why that cannot be told.
+    fn matches(&mut self, pattern: &str, text: &str, deadline: Instant) -> Result<bool, &'static str> {
+        let mut limit = PATTERN_START;
+        let regex = loop {
+            if Instant::now() >= deadline || self.size + limit > CHECK_SIZE {
+                return Err(TOO_MUCH);
+            }
+            match RegexBuilder::new(pattern).size_limit(limit).build() {
+                Ok(regex) => break regex,
+                Err(regex::Error::CompiledTooBig(_)) if limit < PATTERN_SIZE => limit *= 2,
+                Err(regex::Error::CompiledTooBig(_)) => return Err(TOO_LARGE),
+                // One the regex crate cannot read is left out, as the agent leaves out one it
+                // cannot read.
+                Err(_) => return Ok(true),
+            }
+        };
+        self.size += limit;
+        let work = limit as u64 * text.len() as u64;
+        if Instant::now() >= deadline || self.work + work > CHECK_WORK {
+            return Err(TOO_MUCH);
+        }
+        self.work += work;
+        Ok(regex.is_match(text))
+    }
 }
 
 impl Field {
@@ -177,6 +321,19 @@ impl Field {
 impl Form {
     /// Reads a form the way OMP reads it. It never fails: what it does not know shows as its text.
     pub fn parse(html: &str) -> Form {
+        if html.len() > MOST_HTML {
+            let words = format!(
+                "This question is too long to show here: its form is {} KB, and Heron reads forms of up to {} KB.",
+                html.len().div_ceil(1024),
+                MOST_HTML / 1024
+            );
+            return Form {
+                blocks: vec![Block::Text(words)],
+                fields: Vec::new(),
+                hidden: Vec::new(),
+                too_long: true,
+            };
+        }
         let document = Html::parse_fragment(&omp_references(html));
         let top = document.root_element();
         let root = top
@@ -186,6 +343,12 @@ impl Form {
         let mut reader = Reader::new(root);
         reader.walk(root, false, 0);
         reader.finish()
+    }
+
+    /// Whether the form was too long to read (`MOST_HTML`): then it only says so, and it
+    /// cannot be answered.
+    pub fn too_long(&self) -> bool {
+        self.too_long
     }
 
     /// The question in a few words, for the wall and the list of questions: the first legend,
@@ -200,10 +363,7 @@ impl Form {
             _ => None,
         });
         let mut named = self.fields.iter().filter(|field| !field.name.is_empty());
-        let label = named
-            .clone()
-            .map(|field| field.label.as_str())
-            .find(|label| !label.is_empty());
+        let label = named.clone().map(|field| &*field.label).find(|label| !label.is_empty());
         let name = named.next().map(|field| field.name.as_str());
         one_line(legend.or(text).or(label).or(name).unwrap_or_default())
     }
@@ -259,6 +419,10 @@ struct Reader<'a> {
     /// The `<label for=…>` of each control that has an id. It is read as that control's label,
     /// not as text.
     labels: HashMap<&'a str, ElementRef<'a>>,
+    /// The words of each label and cell read as a label so far, by where its element lies in
+    /// the document, which does not move while it is read: one that names many controls is
+    /// read once, and its words are shared by all of them.
+    said: HashMap<*const node::Element, Arc<str>>,
 }
 
 impl<'a> Reader<'a> {
@@ -285,11 +449,13 @@ impl<'a> Reader<'a> {
                 blocks: Vec::new(),
                 fields: Vec::new(),
                 hidden: Vec::new(),
+                too_long: false,
             },
             run: String::new(),
             plain: false,
             groups: HashMap::new(),
             labels,
+            said: HashMap::new(),
         }
     }
 
@@ -341,7 +507,7 @@ impl<'a> Reader<'a> {
         match tag {
             "br" => self.run.push('\n'),
             "hr" => self.flush(),
-            "input" | "select" | "textarea" => self.field(element, String::new()),
+            "input" | "select" | "textarea" => self.field(element, None),
             "label" => self.label(element, code, depth),
             "fieldset" => self.fieldset(element, depth),
             "legend" => self.heading(element, true, depth),
@@ -474,9 +640,9 @@ impl<'a> Reader<'a> {
             return;
         }
         self.flush();
-        let text = words(label);
+        let text = self.words_of(label);
         for control in controls {
-            self.field(control, text.clone());
+            self.field(control, Some(Arc::clone(&text)));
         }
     }
 
@@ -507,11 +673,11 @@ impl<'a> Reader<'a> {
             }
             return;
         }
-        let mut heads: Vec<String> = Vec::new();
+        let mut heads: Vec<Arc<str>> = Vec::new();
         for row in rows {
             let row_cells = cells(row);
             if row_cells.iter().all(|cell| cell.value().name() == "th") && !has_control(row) {
-                heads = row_cells.into_iter().map(words).collect();
+                heads = row_cells.into_iter().map(|cell| words(cell).into()).collect();
                 continue;
             }
             let said: Vec<String> = row_cells
@@ -530,22 +696,30 @@ impl<'a> Reader<'a> {
                         .filter_map(ElementRef::wrap)
                         .take_while(|inside| *inside != cell)
                         .find(|inside| inside.value().name() == "label");
-                    let mut label = words(label.unwrap_or(cell));
-                    if label.is_empty() {
-                        label = heads.get(column).cloned().unwrap_or_default();
+                    let mut label = self.words_of(label.unwrap_or(cell));
+                    if label.is_empty()
+                        && let Some(head) = heads.get(column)
+                    {
+                        label = Arc::clone(head);
                     }
-                    self.field(control, label);
+                    self.field(control, Some(label));
                 }
             }
         }
     }
 
+    /// The words of `element` as a label reads them, read once however many controls it names.
+    fn words_of(&mut self, element: ElementRef<'a>) -> Arc<str> {
+        let at: *const node::Element = element.value();
+        Arc::clone(self.said.entry(at).or_insert_with(|| words(element).into()))
+    }
+
     /// The label a control has of its own: its `<label for=…>`, else its `aria-label` or `title`.
-    fn own_label(&self, control: ElementRef<'a>) -> String {
+    fn own_label(&mut self, control: ElementRef<'a>) -> Arc<str> {
         if let Some(id) = control.attr("id")
-            && let Some(label) = self.labels.get(id)
+            && let Some(&label) = self.labels.get(id)
         {
-            return words(*label);
+            return self.words_of(label);
         }
         one_line(
             control
@@ -553,14 +727,14 @@ impl<'a> Reader<'a> {
                 .or_else(|| control.attr("title"))
                 .unwrap_or_default(),
         )
+        .into()
     }
 
     /// Reads one control. `label` is the text of the label around it, if any.
-    fn field(&mut self, control: ElementRef<'a>, label: String) {
-        let label = if label.is_empty() {
-            self.own_label(control)
-        } else {
-            label
+    fn field(&mut self, control: ElementRef<'a>, label: Option<Arc<str>>) {
+        let label = match label {
+            Some(label) if !label.is_empty() => label,
+            _ => self.own_label(control),
         };
         let name = control.attr("name").unwrap_or_default();
         let required = control.attr("required").is_some();
@@ -574,7 +748,7 @@ impl<'a> Reader<'a> {
                         let text = one_line(&option.text().collect::<String>());
                         Offer {
                             value: option.attr("value").map_or_else(|| text.clone(), str::to_owned),
-                            label: text,
+                            label: text.into(),
                             checked: option.attr("selected").is_some(),
                             disabled: option.attr("disabled").is_some(),
                         }
@@ -623,7 +797,7 @@ impl<'a> Reader<'a> {
                         let offer = Offer {
                             value: value.unwrap_or("on").to_owned(),
                             label: if label.is_empty() {
-                                value.unwrap_or(name).to_owned()
+                                value.unwrap_or(name).into()
                             } else {
                                 label
                             },
@@ -646,7 +820,7 @@ impl<'a> Reader<'a> {
                         self.groups.insert(key, self.form.fields.len());
                         self.push(Field {
                             name: name.to_owned(),
-                            label: String::new(),
+                            label: Arc::from(""),
                             required,
                             kind: Kind::Choice {
                                 offers: vec![offer],
@@ -665,16 +839,13 @@ impl<'a> Reader<'a> {
                         max: control.attr("max").and_then(number),
                         shortest: control.attr("minlength").and_then(number),
                         longest: control.attr("maxlength").and_then(number),
-                        // A pattern the agent or the regex crate cannot read is left out, as the
-                        // agent leaves out one it cannot read. The crate's own limit on a
-                        // compiled pattern (10 MiB) is the bound: a smaller one refuses patterns
-                        // the agent reads, such as `.{1,280}`, and an answer that breaks one sent
-                        // unchecked fails the agent's whole question.
+                        // A pattern the agent cannot read is left out, as the agent leaves out
+                        // one it cannot read.
                         pattern: control
                             .attr("pattern")
                             .filter(|pattern| !pattern.is_empty())
                             .and_then(js_pattern)
-                            .and_then(|pattern| Regex::new(&format!("^(?:{pattern})$")).ok()),
+                            .map(|pattern| format!("^(?:{pattern})$").into()),
                         hint: control.attr("title").map(one_line).filter(|hint| !hint.is_empty()),
                     },
                 }
@@ -682,7 +853,7 @@ impl<'a> Reader<'a> {
         };
         // A field to type into is called by its name when nothing else names it.
         let label = match kind {
-            Kind::Text { .. } if label.is_empty() => readable(name),
+            Kind::Text { .. } if label.is_empty() => readable(name).into(),
             _ => label,
         };
         self.flush();
@@ -707,6 +878,10 @@ pub struct Answers {
     given: Vec<Given>,
     /// What is wrong with each field, as the last `submit` found.
     problems: Vec<Option<String>>,
+    /// How often an answer has been changed.
+    edits: u64,
+    /// The number of the check of these answers that runs now (`Check`), if one does.
+    check: Option<u64>,
 }
 
 /// The answer to one field so far.
@@ -763,7 +938,7 @@ impl Answers {
                     }
                 }
                 Kind::Text { input, value, .. } if input == "textarea" => {
-                    Given::Area(text_editor::Content::with_text(value))
+                    Given::Area(text_editor::Content::with_text(&look::typable(value, true)))
                 }
                 Kind::Text { value, .. } => Given::Line(value.clone()),
             })
@@ -771,6 +946,8 @@ impl Answers {
         Answers {
             given,
             problems: vec![None; form.fields.len()],
+            edits: 0,
+            check: None,
         }
     }
 
@@ -824,14 +1001,18 @@ impl Answers {
             (Some(Given::Area(content)), Change::Area(_, action)) => content.perform(action),
             _ => return,
         }
-        if edited && let Some(problem) = self.problems.get_mut(at) {
-            *problem = None;
+        if edited {
+            self.edits += 1;
+            if let Some(problem) = self.problems.get_mut(at) {
+                *problem = None;
+            }
         }
     }
 
-    /// The `data` object OMP takes as the reply, or `None` when a field breaks one of the form's
-    /// constraints; then each such field's problem is kept and shown under it by `view`.
-    pub fn submit(&mut self, form: &Form) -> Option<Map<String, Value>> {
+    /// The `data` object OMP takes as the reply, or why it is not sent yet: each field that
+    /// breaks one of the form's rules keeps its problem, shown under it by `view`; answers that
+    /// keep every rule but their fields' patterns are matched off the window's thread first.
+    pub fn reply(&mut self, form: &Form) -> Submitted {
         let mut problems: Vec<Option<String>> = vec![None; form.fields.len()];
         let own: Vec<Option<Value>> = form
             .fields
@@ -871,6 +1052,7 @@ impl Answers {
         }
 
         // Then the reply is read back the way the agent reads it, field by field.
+        let mut unmatched = Vec::new();
         for (at, field) in form.fields.iter().enumerate() {
             if field.name.is_empty() || problems.get(at).is_some_and(Option::is_some) {
                 continue;
@@ -880,23 +1062,105 @@ impl Answers {
             let hidden = hidden.map(|(_, value)| value.as_str());
             let taken = read(field, entry, hidden);
             let mut kin = form.fields.iter().filter(|other| other.name == field.name);
-            let why = if taken.is_none() && !kin.any(|other| read(other, entry, hidden).is_some()) {
-                Some(SHARED.to_owned())
+            let fault = if taken.is_none() && !kin.any(|other| read(other, entry, hidden).is_some()) {
+                Some(Fault::Breaks(SHARED.to_owned()))
             } else {
                 // A field of a shared name that cannot take the value counts as unanswered.
                 let value = taken.unwrap_or_else(|| read(field, None, None).flatten());
                 let its_own = own.get(at) == Some(&value);
-                fault(field, value.as_ref()).map(|why| if its_own { why } else { SHARED.to_owned() })
+                fault(field, value.as_ref()).map(|fault| match fault {
+                    _ if its_own => fault,
+                    Fault::Breaks(_) => Fault::Breaks(SHARED.to_owned()),
+                    Fault::Unmatched { pattern, text, .. } => Fault::Unmatched {
+                        pattern,
+                        text,
+                        miss: SHARED.to_owned(),
+                    },
+                })
             };
-            if let Some(problem) = problems.get_mut(at) {
-                *problem = why;
+            match fault {
+                None => {}
+                Some(Fault::Breaks(why)) => problems[at] = Some(why),
+                Some(Fault::Unmatched { pattern, text, miss }) => unmatched.push(ToMatch {
+                    at,
+                    pattern,
+                    text,
+                    miss,
+                }),
             }
         }
 
         let fine = problems.iter().all(Option::is_none);
         self.problems = problems;
-        fine.then_some(data)
+        match (fine, unmatched.is_empty()) {
+            (false, _) => Submitted::Held,
+            (true, true) => Submitted::Ready(data),
+            (true, false) => {
+                let number = CHECKS.fetch_add(1, Ordering::Relaxed);
+                self.check = Some(number);
+                Submitted::Check(Check {
+                    data,
+                    answers: unmatched,
+                    number,
+                    edits: self.edits,
+                })
+            }
+        }
     }
+
+    /// Whether a check of these answers runs now: then another is not started.
+    pub fn checking(&self) -> bool {
+        self.check.is_some()
+    }
+
+    /// Lets go of the check that runs now: what it finds comes to nothing.
+    pub fn stop_checking(&mut self) {
+        self.check = None;
+    }
+
+    /// The reply, once `checked` found that every answer matches its pattern; else each that
+    /// does not says why under itself. Only the check that runs now counts: one let go, or one
+    /// of other answers, comes to nothing and leaves it be. So does one of answers changed since
+    /// it began: what is sent is what was matched, and what is shown.
+    pub fn checked(&mut self, checked: Checked) -> Option<Map<String, Value>> {
+        if self.check != Some(checked.number) {
+            return None;
+        }
+        self.check = None;
+        if checked.edits != self.edits {
+            return None;
+        }
+        for (at, why) in &checked.problems {
+            if let Some(problem) = self.problems.get_mut(*at) {
+                *problem = Some(why.clone());
+            }
+        }
+        checked.problems.is_empty().then_some(checked.data)
+    }
+
+    /// What the window sends in the end, the patterns matched here rather than off a thread:
+    /// the `data` object, or `None` while a field says what is wrong with it. For tests.
+    #[cfg(test)]
+    pub fn submit(&mut self, form: &Form) -> Option<Map<String, Value>> {
+        match self.reply(form) {
+            Submitted::Ready(data) => Some(data),
+            Submitted::Held => None,
+            Submitted::Check(check) => self.checked(check.run()),
+        }
+    }
+}
+
+/// What is wrong with an answer, as `fault` finds it.
+enum Fault {
+    /// It breaks a rule: why, in plain words.
+    Breaks(String),
+    /// It keeps every rule but its field's `pattern`, which `text` is still to be matched
+    /// against (`Check`); `miss` is said when it does not match.
+    Unmatched {
+        pattern: Arc<str>,
+        text: String,
+        miss: String,
+    },
 }
 
 /// What `given` sends as the answer to `field` (nothing for an empty number, or a radio not
@@ -1053,8 +1317,8 @@ fn kept(field: &Field, text: &str) -> Value {
 }
 
 /// What is wrong with `value` as the answer to `field`, in plain words: the checks the agent
-/// makes on a reply.
-fn fault(field: &Field, value: Option<&Value>) -> Option<String> {
+/// makes on a reply. Its `pattern` is matched later, off the window's thread (`Check`).
+fn fault(field: &Field, value: Option<&Value>) -> Option<Fault> {
     let Kind::Text {
         input,
         min,
@@ -1078,29 +1342,30 @@ fn fault(field: &Field, value: Option<&Value>) -> Option<String> {
         } else {
             "Tick this to answer."
         };
-        return (field.required && none).then(|| why.to_owned());
+        return (field.required && none).then(|| Fault::Breaks(why.to_owned()));
     };
     let text = match value {
         None => String::new(),
         Some(Value::String(text)) => text.clone(),
         Some(other) => other.to_string(),
     };
+    let breaks = |why: String| Some(Fault::Breaks(why));
     if blank(&text) {
-        return field.required.then(|| "Write an answer.".to_owned());
+        return field.required.then(|| Fault::Breaks("Write an answer.".to_owned()));
     }
     if field.numeric() {
         let Some(n) = number(&text) else {
-            return Some("Write a number.".to_owned());
+            return breaks("Write a number.".to_owned());
         };
         if let Some(min) = min
             && n < *min
         {
-            return Some(format!("At least {min}."));
+            return breaks(format!("At least {min}."));
         }
         if let Some(max) = max
             && n > *max
         {
-            return Some(format!("At most {max}."));
+            return breaks(format!("At most {max}."));
         }
     }
     // Counted as the agent counts them, in UTF-16 units: an emoji is two.
@@ -1108,28 +1373,26 @@ fn fault(field: &Field, value: Option<&Value>) -> Option<String> {
     if let Some(least) = shortest
         && length < *least
     {
-        return Some(format!("Write at least {}.", characters(*least)));
+        return breaks(format!("Write at least {}.", characters(*least)));
     }
     if let Some(most) = longest
         && length > *most
     {
-        return Some(format!("Write at most {}.", characters(*most)));
+        return breaks(format!("Write at most {}.", characters(*most)));
     }
     if input == "email" && !is_email(&text) {
-        return Some("Write an email address, like name@example.com.".to_owned());
+        return breaks("Write an email address, like name@example.com.".to_owned());
     }
     if input == "url" && !is_url(&text) {
-        return Some("Write a whole address, like https://example.com.".to_owned());
+        return breaks("Write a whole address, like https://example.com.".to_owned());
     }
-    if let Some(pattern) = pattern
-        && !pattern.is_match(&text)
-    {
-        return Some(
-            hint.clone()
-                .unwrap_or_else(|| "Write it in the form the question asks for.".to_owned()),
-        );
-    }
-    None
+    pattern.clone().map(|pattern| Fault::Unmatched {
+        pattern,
+        text,
+        miss: hint
+            .clone()
+            .unwrap_or_else(|| "Write it in the form the question asks for.".to_owned()),
+    })
 }
 
 fn characters(count: f64) -> String {
@@ -1209,7 +1472,7 @@ fn said(text: &str) -> Element<'_, Change> {
 fn question<'a>(at: usize, field: &'a Field, given: &'a Given, problem: Option<&'a String>) -> Element<'a, Change> {
     let mut part: Column<'a, Change> = Column::new().spacing(NEAR);
     if !field.label.is_empty() {
-        part = part.push(look::fact(field.label.as_str(), ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
+        part = part.push(look::fact(&*field.label, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
     }
     match (&field.kind, given) {
         (
@@ -1226,7 +1489,7 @@ fn question<'a>(at: usize, field: &'a Field, given: &'a Given, problem: Option<&
                 .enumerate()
                 .map(|(place, offer)| Entry {
                     place,
-                    label: offer.label.as_str(),
+                    label: &offer.label,
                 })
                 .collect();
             let chosen = picked
@@ -1257,7 +1520,7 @@ fn question<'a>(at: usize, field: &'a Field, given: &'a Given, problem: Option<&
             for (place, offer) in offers.iter().enumerate() {
                 // A disabled radio still sends its pick, which `apply` does not take.
                 let answer: Element<'a, Change> = if *one {
-                    radio(offer.label.as_str(), place, chosen, move |place| {
+                    radio(look::drawable(&*offer.label), place, chosen, move |place| {
                         Change::Pick(at, place)
                     })
                     .text_size(look::SMALL)
@@ -1268,7 +1531,7 @@ fn question<'a>(at: usize, field: &'a Field, given: &'a Given, problem: Option<&
                     .into()
                 } else {
                     checkbox(picked.get(place) == Some(&true))
-                        .label(offer.label.as_str())
+                        .label(look::drawable(&*offer.label))
                         .on_toggle_maybe((!offer.disabled).then_some(move |on| Change::Toggle(at, place, on)))
                         .text_size(look::SMALL)
                         .font(look::DEFAULT_FONT)
@@ -1298,7 +1561,7 @@ fn question<'a>(at: usize, field: &'a Field, given: &'a Given, problem: Option<&
                 placeholder.as_str()
             };
             part = part.push(
-                text_input(placeholder, text)
+                text_input(&look::drawable(placeholder), &look::typable(text, false))
                     .on_input(move |text| Change::Line(at, text))
                     .secure(input == "password")
                     .font(look::DEFAULT_FONT)
@@ -1311,7 +1574,7 @@ fn question<'a>(at: usize, field: &'a Field, given: &'a Given, problem: Option<&
         (Kind::Text { placeholder, .. }, Given::Area(content)) => {
             part = part.push(
                 text_editor(content)
-                    .placeholder(placeholder.as_str())
+                    .placeholder(look::drawable(placeholder.as_str()))
                     .on_action(move |action| Change::Area(at, action))
                     .font(look::DEFAULT_FONT)
                     .size(look::SMALL)
@@ -1338,7 +1601,7 @@ struct Entry<'a> {
 
 impl std::fmt::Display for Entry<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.label)
+        f.write_str(&look::drawable(self.label))
     }
 }
 
@@ -1427,9 +1690,13 @@ fn tidy(text: &str) -> String {
     lines.join("\n").trim_matches('\n').to_owned()
 }
 
-/// `text` on one line, its spaces made single.
+/// `text` on one line, its spaces made single. U+001C to U+001E count as spaces too: no space
+/// to Unicode, they end a line where the window draws them, and would stand a card on end.
 fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    text.split(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1e}'))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A field's name as words: `first_name` is "first name".
@@ -2328,7 +2595,7 @@ mod tests {
         let form = Form::parse(&format!(r#"<input name="x" pattern="{pattern}">"#));
         let mut answers = Answers::new(&form);
         answers.apply(Change::Line(0, text.to_owned()));
-        answers.submit(&form).is_some()
+        sent(&form, &mut answers).is_some()
     }
 
     #[test]
@@ -2471,6 +2738,14 @@ mod tests {
         );
     }
 
+    /// A headline is one line on a card, though the agent put line ends Unicode calls no space
+    /// in it: each of U+001C to U+001E ended a line of the card, as many as it liked.
+    #[test]
+    fn a_headline_stays_on_one_line_whatever_ends_a_line_in_it() {
+        let legend = "<form><legend>Pick\u{1c}\u{1c}a\u{1d}colour\u{1e}\u{2029}now</legend></form>";
+        assert_eq!(Form::parse(legend).headline(), "Pick a colour now");
+    }
+
     #[test]
     fn deeply_nested_dom_does_not_overflow_the_stack() {
         let html = format!("{}<p>deep</p>{}", "<div>".repeat(25_000), "</div>".repeat(25_000));
@@ -2496,5 +2771,188 @@ mod tests {
         assert!(long_list.len() > 2048);
         assert!(passes(&long_list, "zone-399"));
         assert!(!passes(&long_list, "zone-400"));
+    }
+
+    /// A form of `fields` fields, each with the pattern `pattern`: the audit's form was 150 of
+    /// `.{1,20000}` (5.9 KB), which took 3 s and 940 MB of the window's own thread to read.
+    fn patterned(fields: usize, pattern: &str) -> String {
+        (0..fields)
+            .map(|at| format!(r#"<input name="a{at}" pattern="{pattern}">"#))
+            .collect()
+    }
+
+    /// The window's thread neither compiles a pattern nor matches one: `submit` hands the
+    /// answers that must match one to a `Check`, which runs elsewhere within one budget for the
+    /// form. A form of one `.*a{32747}` and 65 000 a's took 12 s of the window's thread a click.
+    #[test]
+    fn answers_are_matched_against_their_patterns_only_in_a_check() {
+        // Left empty, no answer has a pattern to match.
+        let form = Form::parse(&patterned(150, ".{1,20000}"));
+        assert!(matches!(Answers::new(&form).reply(&form), Submitted::Ready(_)));
+        let a = "a".repeat(65_000);
+        let form = Form::parse(&format!(r#"<input name="a" pattern=".*a{{32747}}" value="{a}">"#));
+        let mut answers = Answers::new(&form);
+        let Submitted::Check(check) = answers.reply(&form) else {
+            panic!("the answer was not handed to a check");
+        };
+        // 1 MiB of pattern against each of 65 000 bytes is past the budget: held back, unmatched.
+        assert_eq!(answers.checked(check.run()), None);
+        assert_eq!(answers.problems[0].as_deref(), Some(TOO_MUCH));
+    }
+
+    /// Patterns that ask for a name in any script compile to more than a megabyte, and the
+    /// agent reads them: an ordinary answer matches them, and one that breaks them is held back.
+    #[test]
+    fn the_patterns_of_names_in_any_script_take_an_ordinary_answer() {
+        for (pattern, fits, misses) in [
+            (r"[\p{L} ]{1,100}", "Zoë Ann Ōtsuka", "Zoë 42"),
+            (r"[\p{L}\p{N}_]{3,64}", "zoë_42", "zoë-42"),
+            (r"[\p{L}\s]{2,80}", "Zoë Ann", "Zoë!"),
+            (r"[\p{L}\p{M}]{1,60}", "Zoë", "Zoë Ann"),
+            (r"\p{L}{1,50}( \p{L}{1,50})?", "Zoë Ann", "Zoë Ann Ō"),
+        ] {
+            assert!(passes(pattern, fits), "{pattern} on {fits:?}");
+            assert!(!passes(pattern, misses), "{pattern} on {misses:?}");
+        }
+    }
+
+    /// An answer too long to match against its pattern within the form's budget is held back,
+    /// and says why: sent unmatched, one that missed would fail the agent's whole question.
+    #[test]
+    fn an_answer_too_long_to_match_within_the_forms_budget_is_held_back() {
+        let form = Form::parse(r#"<input name="who" pattern="\p{L}{1,60}">"#);
+        let mut answers = Answers::new(&form);
+        answers.apply(Change::Line(0, "a".repeat(10_000)));
+        assert_eq!(sent(&form, &mut answers), None);
+        assert_eq!(answers.problems[0].as_deref(), Some(TOO_MUCH));
+    }
+
+    /// Patterns too large to compile all together within the form's budget hold back the
+    /// answers past it, and say why.
+    #[test]
+    fn patterns_too_large_together_hold_back_the_answers_past_the_forms_budget() {
+        let form = Form::parse(&patterned(40, r"[\p{L} ]{1,100}"));
+        let mut answers = Answers::new(&form);
+        for at in 0..40 {
+            answers.apply(Change::Line(at, "Zoë".to_owned()));
+        }
+        let Submitted::Check(check) = answers.reply(&form) else {
+            panic!("the answers were not handed to a check");
+        };
+        // With all the time it wants (a build for tests compiles slowly), only room runs out.
+        let checked = check.run_until(Instant::now() + Duration::from_secs(3600));
+        assert_eq!(answers.checked(checked), None);
+        // Each takes 1.8 MiB, so 2 MiB of the 64 the form may take.
+        assert!(answers.problems[..32].iter().all(Option::is_none));
+        assert!(
+            answers.problems[32..]
+                .iter()
+                .all(|why| why.as_deref() == Some(TOO_MUCH))
+        );
+    }
+
+    /// A check past its time holds back the answers it has not matched, and says why.
+    #[test]
+    fn a_check_past_its_time_holds_its_answers_back() {
+        let form = Form::parse(r#"<input name="code" pattern="[A-Z]{3}" value="ABC">"#);
+        let mut answers = Answers::new(&form);
+        let Submitted::Check(check) = answers.reply(&form) else {
+            panic!("the answer was not handed to a check");
+        };
+        assert_eq!(answers.checked(check.run_until(Instant::now())), None);
+        assert_eq!(answers.problems[0].as_deref(), Some(TOO_MUCH));
+    }
+
+    /// What is sent is what was matched and what is shown: a check of answers changed while it
+    /// ran comes to nothing, and the next one matches them as they are.
+    #[test]
+    fn a_check_of_answers_changed_since_comes_to_nothing() {
+        let form = Form::parse(r#"<input name="code" pattern="[A-Z]{3}" value="ABC">"#);
+        let mut answers = Answers::new(&form);
+        let Submitted::Check(check) = answers.reply(&form) else {
+            panic!("the answer was not handed to a check");
+        };
+        answers.apply(Change::Line(0, "XYZ".to_owned()));
+        assert_eq!(answers.checked(check.run()), None);
+        assert_eq!(sent(&form, &mut answers), Some(json!({ "code": "XYZ" })));
+    }
+
+    /// Only the check that runs now counts: one of other answers to the same form (as when a
+    /// question leaves the wall and comes back, read anew) or one let go comes to nothing, and
+    /// leaves the one that runs be.
+    #[test]
+    fn only_the_check_that_runs_now_counts() {
+        let form = Form::parse(r#"<input name="code" pattern="[A-Z]{3}" value="ABC">"#);
+        let (mut before, mut now) = (Answers::new(&form), Answers::new(&form));
+        let (Submitted::Check(old), Submitted::Check(new)) = (before.reply(&form), now.reply(&form)) else {
+            panic!("the answers were not handed to a check");
+        };
+        assert_eq!(now.checked(old.run()), None);
+        assert!(now.checking());
+        assert!(now.checked(new.run()).is_some());
+        let Submitted::Check(stopped) = now.reply(&form) else {
+            panic!("the answers were not handed to a check");
+        };
+        now.stop_checking();
+        assert_eq!(now.checked(stopped.run()), None);
+        assert!(!now.checking());
+    }
+
+    /// A pattern that compiles larger than Heron checks holds its answer back and says why:
+    /// sent unchecked, an answer that missed it would fail the agent's whole question.
+    #[test]
+    fn an_answer_to_a_pattern_too_large_to_check_is_held_back() {
+        let form = Form::parse(r#"<input name="note" pattern=".{1,20000}">"#);
+        let mut answers = Answers::new(&form);
+        answers.apply(Change::Line(0, "hello".to_owned()));
+        assert_eq!(sent(&form, &mut answers), None);
+        assert_eq!(answers.problems[0].as_deref(), Some(TOO_LARGE));
+        // Left empty, it is not checked.
+        answers.apply(Change::Line(0, String::new()));
+        assert_eq!(sent(&form, &mut answers), Some(json!({ "note": "" })));
+    }
+
+    /// A label's words are read once and shared by every control it names, however many: a
+    /// 100 KB label copied for each of 5 000 controls took 507 MB.
+    #[test]
+    fn a_labels_words_are_kept_once_for_all_its_controls() {
+        let words = "word ".repeat(2_000);
+        let inputs = |extra: &str| -> String { (0..50).map(|at| format!(r#"<input name="a{at}"{extra}>"#)).collect() };
+        for html in [
+            format!("<form><label>{words}{}</label></form>", inputs("")),
+            format!(r#"<form><label for="x">{words}</label>{}</form>"#, inputs(r#" id="x""#)),
+            format!("<form><table><tr><td>{words}{}</td></tr></table></form>", inputs("")),
+            format!(
+                "<form><table><tr><td><label>{words}<label>in <input name=i></label>{}</label></td></tr></table></form>",
+                inputs("")
+            ),
+        ] {
+            let form = Form::parse(&html);
+            let long: Vec<&Arc<str>> = (form.fields.iter())
+                .map(|field| &field.label)
+                .filter(|label| label.len() > 9_000)
+                .collect();
+            assert_eq!(long.len(), 50, "{}", &html[..60]);
+            assert!(long.iter().all(|label| Arc::ptr_eq(label, long[0])), "{}", &html[..60]);
+        }
+    }
+
+    /// A form longer than Heron reads is not read: it says so, and it cannot be answered.
+    #[test]
+    fn a_form_too_long_to_read_only_says_so() {
+        let html = format!("<form><legend>Long</legend>{}</form>", patterned(2_000, "[a-z]+"));
+        assert!(html.len() > 64 * 1024);
+        let form = Form::parse(&html);
+        assert!(form.too_long() && form.fields.is_empty());
+        assert_eq!(
+            form.headline(),
+            format!(
+                "This question is too long to show here: its form is {} KB, and Heron reads forms of up to 64 KB.",
+                html.len().div_ceil(1024)
+            )
+        );
+        // One just short of it is read.
+        let form = Form::parse(&format!("<form><p>{}</p></form>", "a".repeat(64 * 1024 - 20)));
+        assert!(!form.too_long());
     }
 }

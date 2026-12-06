@@ -210,7 +210,13 @@ impl fmt::Display for Place {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.folder {
             None => formatter.write_str("Every folder"),
-            Some(folder) => write!(formatter, "{} ({})", look::short_path(folder), self.sessions),
+            // A folder's name comes from a past session's file, which an agent may have written.
+            Some(folder) => write!(
+                formatter,
+                "{} ({})",
+                look::drawable(look::short_path(folder)),
+                self.sessions
+            ),
         }
     }
 }
