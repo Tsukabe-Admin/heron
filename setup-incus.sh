@@ -161,7 +161,7 @@ ufw delete allow in on heronbr1 to any port 53 >/dev/null 2>&1 || true
 ufw allow in on heronbr1 to 10.43.84.1 port 53
 ufw allow in on heronbr1 to 10.43.84.1 port 8143,8180 proto tcp
 # The web of those guests (ports 443 and 80 of the bridge, where every name points) goes to the
-# site filter, which runs as the user's own service heron-proxy (./install.sh installs it).
+# site filter, which runs as the user's own service heron-proxy (./install.sh --sandboxes installs it).
 # The chain `host` keeps them from the rest of this PC whatever UFW and Incus allow: anything
 # else they send to this PC, incusbr0's resolver among it, is dropped.
 install -Dm644 /dev/stdin /etc/heron/redirect.nft <<'EOF'
@@ -286,7 +286,7 @@ step "12. Smoke test: the web through the site filter"
 # The filter lets through only sandboxes Heron made, so this one is made as Heron makes them: in
 # its project, which wants every instance to name its limits, and given one site.
 if ! ss -ltnH 'sport = :8180' | grep -q 10.43.84.1; then
-  echo "NOT CHECKED: Heron's site filter does not run yet. Run ./install.sh as $USER_NAME, then run this script again."
+  echo "NOT CHECKED: Heron's site filter does not run yet. Run ./install.sh --sandboxes as $USER_NAME, then run this script again."
 elif ! incus project show ai-sandbox >/dev/null 2>&1; then
   echo "NOT CHECKED: Heron has not made its Incus project yet. Start one sandbox through Heron, then run this script again."
 else

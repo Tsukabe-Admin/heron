@@ -1,4 +1,5 @@
 # Sandbox settings. This file is compiled into the program: after editing it, run ./install.sh
+# (it updates the sandbox server once that was installed with ./install.sh --sandboxes).
 
 # Ceiling for all sandboxes together, so they can never starve the desktop.
 # Incus itself enforces these numbers; they count what each sandbox is allowed to use.
