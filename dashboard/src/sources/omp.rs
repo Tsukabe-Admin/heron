@@ -271,15 +271,25 @@ pub(crate) fn clean_thought(raw: &str) -> Option<String> {
     }
 }
 
-/// The last `bytes` of a file as text, from the first whole line on.
+/// The last `bytes` of a file as text, from the first whole line on. Nothing when it is not a
+/// plain file: a session file can be named by another program's command (`--restore`), and a
+/// device there never ends ("/dev/zero") while a pipe never answers. No more than `bytes` is
+/// read, however much is written to the file meanwhile.
 fn tail(path: &Path, bytes: u64) -> String {
+    let Some(size) = path
+        .metadata()
+        .ok()
+        .filter(|about| about.is_file())
+        .map(|about| about.len())
+    else {
+        return String::new();
+    };
     let Ok(mut file) = File::open(path) else {
         return String::new();
     };
-    let size = file.metadata().map_or(0, |about| about.len());
     let from = size.saturating_sub(bytes);
     let mut tail = Vec::new();
-    if file.seek(SeekFrom::Start(from)).is_err() || file.read_to_end(&mut tail).is_err() {
+    if file.seek(SeekFrom::Start(from)).is_err() || file.take(bytes).read_to_end(&mut tail).is_err() {
         return String::new();
     }
     // A read that starts mid-file starts mid-line: that first piece is dropped.
@@ -524,5 +534,15 @@ mod tests {
             "got {} chars: {cleaned}",
             cleaned.chars().count()
         );
+    }
+
+    #[test]
+    fn only_the_end_of_a_plain_file_is_read() {
+        assert_eq!(tail(Path::new("/dev/zero"), TAIL_BYTES), "");
+        assert_eq!(last_words("/dev/zero"), Words::default());
+        let file = std::env::temp_dir().join(format!("heron-tail-{}.jsonl", std::process::id()));
+        std::fs::write(&file, "first\nsecond\nthird\n").unwrap();
+        assert_eq!(tail(&file, 8), "third\n");
+        std::fs::remove_file(&file).unwrap();
     }
 }

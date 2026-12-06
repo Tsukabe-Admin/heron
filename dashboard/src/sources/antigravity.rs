@@ -616,15 +616,23 @@ pub fn now_secs() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-/// The last `bytes` of a file as text, from the first whole line on.
+/// The last `bytes` of a file as text, from the first whole line on: of a plain file only, and
+/// no more than `bytes` however much is written to it meanwhile (as `omp::tail`).
 fn tail(path: &Path, bytes: u64) -> String {
+    let Some(size) = path
+        .metadata()
+        .ok()
+        .filter(|about| about.is_file())
+        .map(|about| about.len())
+    else {
+        return String::new();
+    };
     let Ok(mut file) = File::open(path) else {
         return String::new();
     };
-    let size = file.metadata().map_or(0, |about| about.len());
     let from = size.saturating_sub(bytes);
     let mut buf = Vec::new();
-    if file.seek(SeekFrom::Start(from)).is_err() || file.read_to_end(&mut buf).is_err() {
+    if file.seek(SeekFrom::Start(from)).is_err() || file.take(bytes).read_to_end(&mut buf).is_err() {
         return String::new();
     }
     let start = match from {
