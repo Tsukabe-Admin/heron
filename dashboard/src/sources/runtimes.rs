@@ -106,7 +106,8 @@ pub fn look(runtime: Runtime, pid: u32) -> Result<Report> {
             ollama::report(address, &family, &held)
         }
         Runtime::LlamaServer => {
-            let mut model = llama_server::loaded(address(&command, pid, llama_server::PORT), &command)?;
+            let key = llama_server::key(pid);
+            let mut model = llama_server::loaded(address(&command, pid, llama_server::PORT), &command, key.as_deref())?;
             model.cards = cards_of(&family, &held);
             Ok(Report {
                 loaded: vec![model],

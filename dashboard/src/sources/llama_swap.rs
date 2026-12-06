@@ -9,7 +9,8 @@
 
 use std::{
     collections::HashMap,
-    fs,
+    fs::{self, File},
+    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -28,6 +29,8 @@ use crate::{
 /// Where llama-swap listens unless it is told otherwise (`--listen`).
 pub const PORT: u16 = 8080;
 const WHO: &str = "llama-swap";
+/// The most of a config file that is read. llama-swap's own configs stay far below it.
+const MOST_CONFIG: u64 = 1 << 20;
 
 /// One model that runs, as `/running` lists it.
 #[derive(Deserialize, Default)]
@@ -51,7 +54,16 @@ pub fn report(
     family: &[u32],
     held: &[gpu::Held],
 ) -> Result<Report> {
-    let running = running(&http::get(WHO, address, "/running")?)?;
+    let folder = fs::read_link(format!("/proc/{root}/cwd")).unwrap_or_default();
+    let config = runtimes::flag(command, &["--config", "-config"]).unwrap_or("config.yaml");
+    let config = config_text(&folder.join(config));
+    // A key out of a file is shown to the user's own llama-swap only: another user's could name
+    // a config of this user's and so be handed the key in it.
+    let key = procs::ours(root)
+        .then(|| key_in(&config, |name| procs::variable(root, name)))
+        .flatten();
+    let key = key.as_deref();
+    let running = running(&http::get_with(WHO, address, "/running", key)?)?;
     let mut loaded = Vec::new();
     for model in &running {
         let words: Vec<String> = model
@@ -60,30 +72,32 @@ pub fn report(
             .map(|word| word.trim_matches(['"', '\'']).to_owned())
             .collect();
         let server = runtimes::listen_address(&model.proxy);
-        // Its own server says the most; one that is not llama.cpp's, or still starting, less.
-        let mut this = server
-            .and_then(|server| llama_server::loaded(server, &words).ok())
-            .unwrap_or_else(|| Loaded {
-                in_ram_percent: llama_server::in_ram(&words, runtimes::flag(&words, &["-m", "--model"])),
-                ..Loaded::default()
-            });
-        this.name = model.model.clone();
         // Its server is the process of llama-swap's that listens where the requests go.
         let port = server.map(|server| server.port().to_string());
         let process = family
             .iter()
             .skip(1)
-            .find(|&&pid| port.is_some() && runtimes::flag(&procs::command(pid), &["--port"]) == port.as_deref());
-        if let Some(&pid) = process {
+            .copied()
+            .find(|&pid| port.is_some() && runtimes::flag(&procs::command(pid), &["--port"]) == port.as_deref());
+        let its_key = process.and_then(llama_server::key);
+        // Its own server says the most; one that is not llama.cpp's, or still starting, less.
+        let mut this = server
+            .and_then(|server| llama_server::loaded(server, &words, its_key.as_deref()).ok())
+            .unwrap_or_else(|| Loaded {
+                in_ram_percent: llama_server::in_ram(&words, runtimes::flag(&words, &["-m", "--model"])),
+                ..Loaded::default()
+            });
+        this.name = model.model.clone();
+        if let Some(pid) = process {
             this.cards = runtimes::cards_of(&procs::family(pid), held);
         }
         if this.speed.tokens_per_second.is_none() {
-            this.speed.tokens_per_second = middle_speed(address, &model.model);
+            this.speed.tokens_per_second = middle_speed(address, &model.model, key);
         }
         loaded.push(this);
     }
-    let files = files(root, command);
-    let listed = http::get(WHO, address, "/v1/models")
+    let files = files(&folder, &config);
+    let listed = http::get_with(WHO, address, "/v1/models", key)
         .and_then(|body| listed(&body))
         .unwrap_or_default();
     let installed = listed
@@ -141,8 +155,9 @@ fn listed(body: &str) -> Result<Vec<String>> {
 
 /// The middle speed of llama-swap's answers with `model` so far, in tokens a second; `None`
 /// before it has answered with it, or from a llama-swap too old to keep its answers.
-fn middle_speed(address: SocketAddr, model: &str) -> Option<u32> {
-    let body = http::get(WHO, address, &format!("/api/metrics/stats?model={}", encoded(model))).ok()?;
+fn middle_speed(address: SocketAddr, model: &str, key: Option<&str>) -> Option<u32> {
+    let path = format!("/api/metrics/stats?model={}", encoded(model));
+    let body = http::get_with(WHO, address, &path, key).ok()?;
     speed_of(&body)
 }
 
@@ -169,17 +184,51 @@ fn encoded(text: &str) -> String {
         .collect()
 }
 
-/// The GGUF file each model of llama-swap's config loads, by model. The config is the file
-/// `--config` names, else "config.yaml", in llama-swap's own folder; a file it names from that
-/// folder is found there.
-fn files(root: u32, command: &[String]) -> HashMap<String, PathBuf> {
-    let folder = fs::read_link(format!("/proc/{root}/cwd")).unwrap_or_default();
-    let config = runtimes::flag(command, &["--config", "-config"]).unwrap_or("config.yaml");
-    let text = fs::read_to_string(folder.join(config)).unwrap_or_default();
-    models_and_files(&text)
+/// The GGUF file each model of a llama-swap config loads, by model. The config is the file
+/// `--config` names, else "config.yaml", in llama-swap's own folder `folder`; a file it names
+/// from that folder is found there.
+fn files(folder: &Path, config: &str) -> HashMap<String, PathBuf> {
+    models_and_files(config)
         .into_iter()
         .map(|(model, file)| (model, folder.join(file)))
         .collect()
+}
+
+/// The first key under `apiKeys:` of a llama-swap config, which every request must then show.
+/// One written `${env.NAME}` is what `variable` says of `NAME`. `None` when it asks for no key,
+/// or writes its first another way (one of its own `macros`).
+fn key_in(config: &str, variable: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mut lines = config
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'));
+    let rest = lines.by_ref().find_map(|line| line.strip_prefix("apiKeys:"))?;
+    // On the line itself (`apiKeys: ["a", "b"]`), else the first of the list under it.
+    let first = match rest.trim().strip_prefix('[') {
+        Some(list) => list.split([',', ']']).next()?,
+        None => lines.next()?.trim_start().strip_prefix('-')?,
+    };
+    let key = first.trim().trim_matches(['"', '\'']);
+    match key.strip_prefix("${env.").and_then(|name| name.strip_suffix('}')) {
+        Some(name) => variable(name),
+        None => (!key.is_empty() && !key.contains("${")).then(|| key.to_owned()),
+    }
+}
+
+/// What a config file says, `MOST_CONFIG` bytes of it at most, and nothing when it is not a
+/// plain file: its path comes from another program's command, and a device there never ends
+/// ("/dev/zero" filled the memory of the PC) while a pipe never answers.
+fn config_text(file: &Path) -> String {
+    let read = || {
+        let mut text = String::new();
+        fs::metadata(file).ok().filter(|about| about.is_file())?;
+        File::open(file)
+            .ok()?
+            .take(MOST_CONFIG)
+            .read_to_string(&mut text)
+            .ok()?;
+        Some(text)
+    };
+    read().unwrap_or_default()
 }
 
 /// Each model under `models:` of a llama-swap config, with the GGUF file its `cmd` loads
@@ -334,6 +383,33 @@ groups:
                 ("gemma".to_owned(), "/srv/other/gemma-3-12b.gguf".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn a_config_that_never_ends_or_is_too_long_is_not_read_whole() {
+        assert_eq!(config_text(Path::new("/dev/zero")), "");
+        let file = std::env::temp_dir().join(format!("heron-config-{}.yaml", std::process::id()));
+        fs::write(&file, vec![b'#'; MOST_CONFIG as usize + 5]).unwrap();
+        assert_eq!(config_text(&file).len() as u64, MOST_CONFIG);
+        fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn the_key_it_asks_for_is_read_from_the_config() {
+        let told = |name: &str| (name == "LLAMA_API_KEY").then(|| "sk-from-env".to_owned());
+        let under =
+            "healthCheckTimeout: 300\n# the key\napiKeys:\n  - \"${env.LLAMA_API_KEY}\"\n  - \"sk-second\"\nmodels:\n";
+        assert_eq!(key_in(under, told).as_deref(), Some("sk-from-env"));
+        assert_eq!(key_in("apiKeys:\n- 'sk-plain'\n", told).as_deref(), Some("sk-plain"));
+        assert_eq!(
+            key_in("apiKeys: [\"sk-on-the-line\", \"sk-other\"]\n", told).as_deref(),
+            Some("sk-on-the-line")
+        );
+        // None asked for, an empty list, a variable that is not set, one of its own macros.
+        assert_eq!(key_in("models:\n  apiKeys:\n    - \"sk-of-a-model\"\n", told), None);
+        assert_eq!(key_in("apiKeys: []\n", told), None);
+        assert_eq!(key_in("apiKeys:\n  - \"${env.OTHER}\"\n", told), None);
+        assert_eq!(key_in("apiKeys:\n  - \"${my_key}\"\n", told), None);
     }
 
     #[test]

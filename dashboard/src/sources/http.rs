@@ -64,7 +64,17 @@ pub fn ask(who: &str, address: SocketAddr, request: &str, patience: Duration) ->
 
 /// The body of what `who` at `address` answers to a GET of `path`.
 pub fn get(who: &str, address: SocketAddr, path: &str) -> Result<String> {
-    let request = format!("GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    get_with(who, address, path, None)
+}
+
+/// As `get`, showing `key` to a program that asks for one (`Authorization: Bearer …`). A key
+/// that is not plain visible characters is not sent: it could not stand in a header.
+pub fn get_with(who: &str, address: SocketAddr, path: &str, key: Option<&str>) -> Result<String> {
+    let key = key
+        .filter(|key| !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()))
+        .map(|key| format!("Authorization: Bearer {key}\r\n"))
+        .unwrap_or_default();
+    let request = format!("GET {path} HTTP/1.0\r\nHost: localhost\r\n{key}Connection: close\r\n\r\n");
     ask(who, address, &request, PATIENCE)
 }
 
@@ -144,6 +154,36 @@ mod tests {
         });
         let error = get("test", address, "/big").unwrap_err();
         assert!(format!("{error:#}").contains("too large"), "{error:#}");
+        let _ = server.join();
+    }
+
+    #[test]
+    fn a_key_is_shown_to_a_program_that_asks_for_one() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut request = [0; 512];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]);
+                let answer = match request.contains("\r\nAuthorization: Bearer sk-right\r\n") {
+                    true => "HTTP/1.0 200 OK\r\n\r\nin",
+                    false => "HTTP/1.0 401 Unauthorized\r\n\r\n{\"error\":\"missing API key\"}",
+                };
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        let refused = get("test", address, "/running").unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("401 Unauthorized (missing API key)"),
+            "{refused:#}"
+        );
+        assert_eq!(get_with("test", address, "/running", Some("sk-right")).unwrap(), "in");
+        // A key with a line end in it would add a line of its own to the request: it is left out.
+        assert!(get_with("test", address, "/running", Some("sk-right\r\nX: y")).is_err());
         let _ = server.join();
     }
 

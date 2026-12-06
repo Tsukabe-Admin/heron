@@ -18,24 +18,37 @@ use serde::Deserialize;
 
 use crate::{
     model::{Loaded, Speed, rate},
-    sources::{http, runtimes},
+    sources::{http, procs, runtimes},
 };
 
 /// Where `llama-server` listens unless it is told otherwise.
 pub const PORT: u16 = 8080;
 const WHO: &str = "llama.cpp";
 
-/// The model the `llama-server` at `address`, started with `command`, holds.
-pub fn loaded(address: SocketAddr, command: &[String]) -> Result<Loaded> {
-    let models = http::get(WHO, address, "/v1/models")?;
+/// The model the `llama-server` at `address`, started with `command`, holds. `key` is shown to
+/// one that asks for a key (see `key`).
+pub fn loaded(address: SocketAddr, command: &[String], key: Option<&str>) -> Result<Loaded> {
+    let get = |path| http::get_with(WHO, address, path, key);
+    let models = get("/v1/models")?;
     // Each of these can be switched off (`--no-slots`, no `--metrics`): then it says nothing.
-    let props = http::get(WHO, address, "/props").ok();
-    let slots = http::get(WHO, address, "/slots").ok();
-    let metrics = http::get(WHO, address, "/metrics").ok();
+    let props = get("/props").ok();
+    let slots = get("/slots").ok();
+    let metrics = get("/metrics").ok();
     let (mut model, file) = read(&models, props.as_deref(), slots.as_deref(), metrics.as_deref())?;
     let file = runtimes::flag(command, &["-m", "--model"]).map(str::to_owned).or(file);
     model.in_ram_percent = in_ram(command, file.as_deref());
     Ok(model)
+}
+
+/// The key the `llama-server` process `pid` asks for: the first it was started with
+/// (`--api-key`), else the first in its environment (`LLAMA_API_KEY`), which only the user's own
+/// processes tell. `None` when it asks for none, or keeps its keys in a file (`--api-key-file`).
+pub fn key(pid: u32) -> Option<String> {
+    let command = procs::command(pid);
+    let keys = runtimes::flag(&command, &["--api-key"])
+        .map(str::to_owned)
+        .or_else(|| procs::variable(pid, "LLAMA_API_KEY"))?;
+    keys.split(',').next().map(str::to_owned)
 }
 
 /// What `llama-server` answers: its model, named by its alias or by its file without the folder

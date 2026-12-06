@@ -6,6 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    os::unix::fs::MetadataExt,
     time::Instant,
 };
 
@@ -268,6 +269,21 @@ pub fn command_line(pid: u32) -> Option<String> {
 /// The words process `pid` was started with; none for one that has ended or for the kernel's own.
 pub fn command(pid: u32) -> Vec<String> {
     words(&fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default())
+}
+
+/// What the variable `name` was when process `pid` was started. Only the user's own processes
+/// tell.
+pub fn variable(pid: u32, name: &str) -> Option<String> {
+    let environment = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    words(&environment)
+        .iter()
+        .find_map(|variable| Some(variable.strip_prefix(name)?.strip_prefix('=')?.to_owned()))
+}
+
+/// Whether process `pid` runs as the user this program runs as.
+pub fn ours(pid: u32) -> bool {
+    let owner = |process: &str| fs::metadata(format!("/proc/{process}")).map(|about| about.uid());
+    owner(&pid.to_string()).is_ok_and(|uid| owner("self").is_ok_and(|own| own == uid))
 }
 
 /// Process `pid` and every process under it, `pid` first. Each thread of a program can start
