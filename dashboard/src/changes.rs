@@ -1,7 +1,8 @@
 //! Reading, diffing, undoing and commenting on the files an agent changed.
 //!
-//! Uses a temporary git index (`git::TempIndex`) so untracked files show as added and the user's
-//! own index and `git status` are never touched.
+//! Reads a project through a `git::Room`, whose temporary index holds its work tree, so
+//! untracked files show as added, the user's own index and `git status` are never touched, and
+//! no program the project's git settings name runs.
 
 use std::{
     collections::HashSet,
@@ -95,6 +96,15 @@ pub struct Summary {
     pub commits: Vec<AgentCommit>,
     /// Names of files changed when the folder is not a git repo (from `changes.jsonl` only).
     pub plain_names: Vec<String>,
+    /// The id git gives the files as they were read, since the start of a copy or snapshot:
+    /// a choice made on what was shown is carried out only while they are still so.
+    pub tree: Option<String>,
+    /// New files of an agent's copy that a file of the same name in the user's own folder, one
+    /// git does not keep there (as `.env`), stands in the way of.
+    pub in_the_way: Vec<String>,
+    /// Changed files of an agent's copy that are git projects of their own in it (submodules):
+    /// what was committed inside them is kept in its copy, and goes with it.
+    pub submodules: Vec<String>,
 }
 
 impl Summary {
@@ -184,20 +194,29 @@ pub struct PutBack {
     pub to: Back,
 }
 
+/// The git project of the user's holding `folder`.
+fn project(folder: &Path) -> Result<git::Project> {
+    git::Project::find(folder).ok_or_else(|| match git::Project::others(folder) {
+        true => others(folder),
+        false => anyhow::anyhow!("{} is not in a git project", folder.display()),
+    })
+}
+
+/// Why a folder in a git project another user owns is not read.
+fn others(folder: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} is in a git project that belongs to another user: Heron does not read it, as git does not, unless your safe.directory setting lists it",
+        folder.display()
+    )
+}
+
 /// Takes a snapshot commit of `folder` at `refs/heron/<id>` without touching the user's index
 /// or `git status`, so changes made by an agent running without a copy can be diffed from start.
 pub fn snapshot(folder: &Path, id: &str) -> Result<String> {
-    let idx = git::TempIndex::of(folder)?;
-    let idx_path = idx.path_str()?;
-    let tree = String::from_utf8_lossy(&git::run_env(
-        folder,
-        &["write-tree"],
-        &[("GIT_INDEX_FILE", idx_path)],
-        None,
-    )?)
-    .trim()
-    .to_owned();
-    let head = git::text(folder, &["rev-parse", "--verify", "-q", "HEAD"]).ok();
+    let project = project(folder)?;
+    let room = git::Room::work(&project)?;
+    let tree = room.text(&["write-tree"])?;
+    let head = project.head();
     let msg = format!("Heron: before agent {id}");
     let mut args = vec!["commit-tree", "--no-gpg-sign"];
     if let Some(parent) = &head {
@@ -210,18 +229,24 @@ pub fn snapshot(folder: &Path, id: &str) -> Result<String> {
         ("GIT_COMMITTER_NAME", "Heron"),
         ("GIT_COMMITTER_EMAIL", "heron@localhost"),
     ];
-    let sha = String::from_utf8_lossy(&git::run_env(folder, &args, &identity, None)?)
+    let sha = String::from_utf8_lossy(&room.run_env(&args, &identity, None)?)
         .trim()
         .to_owned();
     let refname = format!("refs/heron/{id}");
-    git::run(folder, &["update-ref", &refname, &sha])?;
+    project.run(&["update-ref", &refname, &sha])?;
     Ok(sha)
 }
 
 /// Removes the start snapshot ref for agent `id`, if present.
 pub fn drop_snapshot(folder: &Path, id: &str) {
+    if let Some(project) = git::Project::find(folder) {
+        drop_in(&project, id);
+    }
+}
+
+fn drop_in(project: &git::Project, id: &str) {
     let refname = format!("refs/heron/{id}");
-    let _ = git::run(folder, &["update-ref", "-d", &refname]);
+    let _ = project.run(&["update-ref", "-d", &refname]);
 }
 
 /// A start snapshot is never dropped as stale this many seconds after it was taken: it is made
@@ -232,21 +257,21 @@ const SNAPSHOT_GRACE: u64 = 5 * 60;
 /// were taken more than a few minutes before `now` (seconds since 1970): each holds on to the
 /// project as it was, untracked files too.
 pub fn drop_stale_snapshots(folder: &Path, now: u64, live: impl Fn(&str) -> bool) {
-    let Ok(listed) = git::text(
-        folder,
-        &[
-            "for-each-ref",
-            "--format=%(refname:lstrip=2) %(creatordate:unix)",
-            "refs/heron",
-        ],
-    ) else {
+    let Some(project) = git::Project::find(folder) else {
+        return;
+    };
+    let Ok(listed) = project.text(&[
+        "for-each-ref",
+        "--format=%(refname:lstrip=2) %(creatordate:unix)",
+        "refs/heron",
+    ]) else {
         return;
     };
     for line in listed.lines() {
         let Some((id, at)) = line.split_once(' ') else { continue };
         let taken = at.parse::<u64>().unwrap_or(u64::MAX);
         if now.saturating_sub(taken) > SNAPSHOT_GRACE && !live(id) {
-            drop_snapshot(folder, id);
+            drop_in(&project, id);
         }
     }
 }
@@ -254,155 +279,118 @@ pub fn drop_stale_snapshots(folder: &Path, now: u64, live: impl Fn(&str) -> bool
 /// Checks whether a start snapshot ref exists for agent `id` in `folder`.
 pub fn has_snapshot(folder: &Path, id: &str) -> Option<String> {
     let refname = format!("refs/heron/{id}");
-    git::text(folder, &["rev-parse", "--verify", "-q", &refname]).ok()
+    git::Project::find(folder)?
+        .text(&["rev-parse", "--verify", "-q", &refname])
+        .ok()
+}
+
+/// What changed in the work tree `room` holds since `base`: `git diff --numstat` and
+/// `--name-status`, each `-z`.
+fn work_changes(room: &git::Room, base: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    let diff = |format| {
+        room.run(&[
+            "diff",
+            "--cached",
+            "-z",
+            format,
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            base,
+        ])
+    };
+    Ok((diff("--numstat")?, diff("--name-status")?))
 }
 
 /// Reads the summary of changed files for `since` (plus `changes.jsonl` facts if known).
+/// `main_repo` is the user's own folder when `since` is in an agent's copy of it.
 pub fn summary(since: &Since, session_file: Option<&str>, main_repo: Option<&Path>) -> Result<Summary> {
     let folder = since.folder();
-    let top = git::text(folder, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
+    let project = git::Project::find(folder);
     let session_facts = session_file
-        .map(|file| read_session_changes(file, top.as_deref().ok(), main_repo))
+        .map(|file| read_session_changes(file, project.as_ref().map(|found| found.top.as_path()), main_repo))
         .unwrap_or_default();
 
-    let Ok(repo_top) = top else {
+    let Some(project) = project else {
+        if git::Project::others(folder) {
+            return Err(others(folder));
+        }
         return Ok(Summary {
             plain_names: session_facts.own_paths.into_iter().collect(),
             ..Summary::default()
         });
     };
 
+    let mut tree = None;
     let (numstat_bytes, status_bytes) = match since {
         Since::Start { commit, .. } => {
-            let idx = git::TempIndex::of(&repo_top)?;
-            let env = [("GIT_INDEX_FILE", idx.path_str()?)];
-            let num = git::run_env(
-                &repo_top,
-                &[
-                    "diff",
-                    "--cached",
-                    "-z",
-                    "--numstat",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "-M",
-                    commit,
-                ],
-                &env,
-                None,
-            )?;
-            let st = git::run_env(
-                &repo_top,
-                &[
-                    "diff",
-                    "--cached",
-                    "-z",
-                    "--name-status",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "-M",
-                    commit,
-                ],
-                &env,
-                None,
-            )?;
-            (num, st)
+            let room = git::Room::work(&project)?;
+            tree = Some(room.text(&["write-tree"])?);
+            work_changes(&room, commit)?
         }
-        Since::LastCommit { .. } => {
-            let idx = git::TempIndex::of(&repo_top)?;
-            let env = [("GIT_INDEX_FILE", idx.path_str()?)];
-            let num = git::run_env(
-                &repo_top,
-                &[
-                    "diff",
-                    "--cached",
-                    "-z",
-                    "--numstat",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "-M",
-                    "HEAD",
-                ],
-                &env,
-                None,
-            )?;
-            let st = git::run_env(
-                &repo_top,
-                &[
-                    "diff",
-                    "--cached",
-                    "-z",
-                    "--name-status",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "-M",
-                    "HEAD",
-                ],
-                &env,
-                None,
-            )?;
-            (num, st)
-        }
+        Since::LastCommit { .. } => work_changes(&git::Room::work(&project)?, "HEAD")?,
         Since::Commit { sha, .. } => {
-            let num = git::run(
-                &repo_top,
-                &[
+            let room = git::Room::open(&project)?;
+            let show = |format| {
+                room.run(&[
                     "show",
                     "--format=",
                     "-m",
                     "--first-parent",
                     "-z",
-                    "--numstat",
+                    format,
                     "--no-ext-diff",
                     "--no-textconv",
                     "-M",
                     "--end-of-options",
                     sha,
-                ],
-            )?;
-            let st = git::run(
-                &repo_top,
-                &[
-                    "show",
-                    "--format=",
-                    "-m",
-                    "--first-parent",
-                    "-z",
-                    "--name-status",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "-M",
-                    "--end-of-options",
-                    sha,
-                ],
-            )?;
-            (num, st)
+                ])
+            };
+            (show("--numstat")?, show("--name-status")?)
         }
     };
 
     let all_own = matches!(since, Since::Start { .. } | Since::Commit { .. });
     let mut files = parse_numstat_and_status(&numstat_bytes, &status_bytes, &session_facts.own_paths, all_own);
     files.sort_by(|a, b| (!a.its_own, a.is_generated(), &a.path).cmp(&(!b.its_own, b.is_generated(), &b.path)));
+    // Bringing the copy in stops at a file of the user's of the same name that git does not
+    // keep; what was committed inside a project of its own in the copy stays with the copy.
+    let (mut in_the_way, mut submodules) = (Vec::new(), Vec::new());
+    if let Some(repo) = main_repo {
+        for file in &files {
+            if file.status == Status::Added && fs::symlink_metadata(repo.join(&file.path)).is_ok() {
+                in_the_way.push(file.path.clone());
+            }
+            let own = project.top.join(&file.path).join(".git");
+            if file.status != Status::Deleted && fs::symlink_metadata(own).is_ok() {
+                submodules.push(file.path.clone());
+            }
+        }
+    }
     Ok(Summary {
         files,
         escaped: session_facts.escaped,
         commits: session_facts.commits,
         plain_names: Vec::new(),
+        tree,
+        in_the_way,
+        submodules,
     })
 }
 
 /// Reads and parses the unified diff for one file, capped at `max_lines` lines.
 pub fn diff(since: &Since, path: &str, old_path: Option<&str>, max_lines: usize) -> Result<Diff> {
-    let folder = since.folder();
-    let repo_top = PathBuf::from(git::text(folder, &["rev-parse", "--show-toplevel"])?);
+    let project = project(since.folder())?;
     let mut paths = vec!["--", path];
     if let Some(old) = old_path {
         paths.push(old);
     }
     let raw = match since {
-        Since::Start { commit, .. } => {
-            let idx = git::TempIndex::of(&repo_top)?;
-            let env = [("GIT_INDEX_FILE", idx.path_str()?)];
+        Since::Start { .. } | Since::LastCommit { .. } => {
+            let base = match since {
+                Since::Start { commit, .. } => commit.as_str(),
+                _ => "HEAD",
+            };
             let mut args = vec![
                 "diff",
                 "--cached",
@@ -413,28 +401,10 @@ pub fn diff(since: &Since, path: &str, old_path: Option<&str>, max_lines: usize)
                 "--dst-prefix=b/",
                 "-M",
                 "-U3",
-                commit.as_str(),
+                base,
             ];
             args.extend(paths);
-            git::run_capped(&repo_top, &args, &env, MAX_DIFF_BYTES)?
-        }
-        Since::LastCommit { .. } => {
-            let idx = git::TempIndex::of(&repo_top)?;
-            let env = [("GIT_INDEX_FILE", idx.path_str()?)];
-            let mut args = vec![
-                "diff",
-                "--cached",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "-M",
-                "-U3",
-                "HEAD",
-            ];
-            args.extend(paths);
-            git::run_capped(&repo_top, &args, &env, MAX_DIFF_BYTES)?
+            git::Room::work(&project)?.run_capped(&args, MAX_DIFF_BYTES)?
         }
         Since::Commit { sha, .. } => {
             let mut args = vec![
@@ -453,7 +423,7 @@ pub fn diff(since: &Since, path: &str, old_path: Option<&str>, max_lines: usize)
                 sha.as_str(),
             ];
             args.extend(paths);
-            git::run_capped(&repo_top, &args, &[], MAX_DIFF_BYTES)?
+            git::Room::open(&project)?.run_capped(&args, MAX_DIFF_BYTES)?
         }
     };
     Ok(parse_unified(&String::from_utf8_lossy(&raw), path, max_lines))
@@ -527,44 +497,37 @@ pub fn undo(since: &Since, file: &FileSum) -> Result<String> {
         Since::LastCommit { folder } => (folder.as_path(), "HEAD"),
         Since::Commit { .. } => bail!("cannot undo a file inside a past commit"),
     };
-    let repo_top = PathBuf::from(git::text(folder, &["rev-parse", "--show-toplevel"])?);
+    let project = project(folder)?;
+    let repo_top = &project.top;
     // Every name Undo writes or deletes is checked before any is touched, so a refused one
     // leaves the others as they were.
     for path in [Some(file.path.as_str()), file.old_path.as_deref()]
         .into_iter()
         .flatten()
     {
-        beneath(&repo_top, path)?;
+        beneath(repo_top, path)?;
     }
+    // Put back with the user's own filters only. Unstaged from the project's own index with
+    // `-f`: no file is read then, so none of the project's filters runs.
+    let room = git::Room::indexed(&project)?;
+    let unstage = ["rm", "-q", "--cached", "-f", "--ignore-unmatch", "--", &file.path];
     match file.status {
         Status::Added => {
-            remove_beneath(&repo_top, &file.path)?;
-            let _ = git::run(
-                &repo_top,
-                &["rm", "-q", "--cached", "--ignore-unmatch", "--", &file.path],
-            );
+            remove_beneath(repo_top, &file.path)?;
+            let _ = project.run(&unstage);
         }
         Status::Changed | Status::Deleted => {
-            git::run(
-                &repo_top,
-                &["restore", &format!("--source={base}"), "--worktree", "--", &file.path],
-            )
-            .with_context(|| format!("could not put back {}", file.path))?;
+            room.run(&["restore", &format!("--source={base}"), "--worktree", "--", &file.path])
+                .with_context(|| format!("could not put back {}", file.path))?;
         }
         Status::Renamed => {
             let old = file.old_path.as_deref().unwrap_or(&file.path);
-            git::run(
-                &repo_top,
-                &["restore", &format!("--source={base}"), "--worktree", "--", old],
-            )
-            .with_context(|| format!("could not put back {old}"))?;
+            room.run(&["restore", &format!("--source={base}"), "--worktree", "--", old])
+                .with_context(|| format!("could not put back {old}"))?;
             if file.path != old {
-                remove_beneath(&repo_top, &file.path)?;
+                remove_beneath(repo_top, &file.path)?;
             }
-            let _ = git::run(
-                &repo_top,
-                &["rm", "-q", "--cached", "--ignore-unmatch", "--", &file.path],
-            );
+            let _ = project.run(&unstage);
         }
     }
     Ok(format!("Put back {}.", file.path))
@@ -1049,6 +1012,33 @@ mod tests {
         git::run_env(&dir, &["add", "a.txt"], &env, None).unwrap();
         git::run_env(&dir, &["commit", "-q", "-m", "init"], &env, None).unwrap();
         dir
+    }
+
+    /// A project whose index is split in two (`git update-index --split-index`) is read, and
+    /// Undo and a start snapshot work in it.
+    #[test]
+    fn a_project_with_a_split_index_is_read_and_undone() {
+        let repo = init_repo("split");
+        git::run(&repo, &["config", "core.splitIndex", "true"]).unwrap();
+        git::run(&repo, &["update-index", "--split-index"]).unwrap();
+        fs::write(repo.join("a.txt"), "one\ntwo edited\nthree\n").unwrap();
+        fs::write(repo.join("new.txt"), "new\n").unwrap();
+        let base = snapshot(&repo, "split1").unwrap();
+        fs::write(repo.join("b.txt"), "b\n").unwrap();
+        let since = Since::LastCommit { folder: repo.clone() };
+        let sum = summary(&since, None, None).unwrap();
+        let paths: Vec<&str> = sum.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["a.txt", "b.txt", "new.txt"]);
+        undo(&since, &sum.files[0]).unwrap();
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+        let since = Since::Start {
+            folder: repo.clone(),
+            commit: base,
+        };
+        let sum = summary(&since, None, None).unwrap();
+        let paths: Vec<&str> = sum.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["a.txt", "b.txt"]);
+        let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]

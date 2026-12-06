@@ -1285,6 +1285,9 @@ impl App {
                     }
                     Err(problem) => {
                         self.finished_note = Some((item, problem));
+                        // Looked at again at once: choosing again then acts on what is shown now.
+                        lookout::look_again();
+                        return self.sweep_orphans();
                     }
                 }
                 Task::none()
@@ -4388,7 +4391,9 @@ impl App {
                             Message::Finish {
                                 item: item.id.clone(),
                                 copy: Box::new(copy.clone()),
-                                how: copy::Finish::BringIn,
+                                how: copy::Finish::BringIn {
+                                    shown: summary.tree.clone(),
+                                },
                                 task: task.clone(),
                             },
                         ))
@@ -4398,7 +4403,9 @@ impl App {
                             Message::Finish {
                                 item: item.id.clone(),
                                 copy: Box::new(copy.clone()),
-                                how: copy::Finish::KeepBranch,
+                                how: copy::Finish::KeepBranch {
+                                    shown: summary.tree.clone(),
+                                },
                                 task: task.clone(),
                             },
                         ))
@@ -4430,7 +4437,7 @@ impl App {
             if let Some((of, pending, how, _)) = &self.finishing
                 && of == &item.id
             {
-                done = done.push(self.finish_question(pending, *how, summary.files.len()));
+                done = done.push(self.finish_question(pending, how, summary.files.len()));
             }
             if let Some(words) = said(&self.finished_note, &item.id) {
                 done = done.push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
@@ -4454,19 +4461,19 @@ impl App {
         page
     }
 
-    fn finish_question<'a>(&self, copy: &copy::Copy, how: copy::Finish, files: usize) -> Element<'a, Message> {
+    fn finish_question<'a>(&self, copy: &copy::Copy, how: &copy::Finish, files: usize) -> Element<'a, Message> {
         let project = copy.project_name();
         let (question, yes) = match how {
-            copy::Finish::BringIn => (
+            copy::Finish::BringIn { .. } => (
                 format!(
                     "Bring its work into {project}? {files} file(s) change in {}. The agent ends and its copy is removed.",
                     look::short_path(&copy.repo.to_string_lossy())
                 ),
                 "Yes, bring it in",
             ),
-            copy::Finish::KeepBranch => (
+            copy::Finish::KeepBranch { .. } => (
                 format!(
-                    "End it and keep its work on the branch {}? Its copy is removed; nothing is lost.",
+                    "End it and keep its work on the branch {}? Its copy is removed; the branch keeps every commit it made.",
                     copy.branch
                 ),
                 "Yes, keep the branch",
@@ -4597,8 +4604,20 @@ impl App {
                     ON_VIEW_SOFT
                 ),
                 row![
-                    press("Bring in", Press::Plain, finish(copy::Finish::BringIn)),
-                    press("Keep branch", Press::Plain, finish(copy::Finish::KeepBranch)),
+                    press(
+                        "Bring in",
+                        Press::Plain,
+                        finish(copy::Finish::BringIn {
+                            shown: orphan.tree.clone()
+                        })
+                    ),
+                    press(
+                        "Keep branch",
+                        Press::Plain,
+                        finish(copy::Finish::KeepBranch {
+                            shown: orphan.tree.clone()
+                        })
+                    ),
                     press("Throw away", Press::Plain, finish(copy::Finish::ThrowAway)),
                 ]
                 .spacing(look::S8),
@@ -4607,7 +4626,7 @@ impl App {
             if let Some((of, pending, how, _)) = &self.finishing
                 && of == &item_key
             {
-                block = block.push(self.finish_question(pending, *how, orphan.files));
+                block = block.push(self.finish_question(pending, how, orphan.files));
             }
             if let Some(words) = said(&self.finished_note, &item_key) {
                 block = block.push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
@@ -9103,6 +9122,7 @@ mod resting_tests {
             vec![copy::Orphan {
                 copy: work_copy("ef56", "abc1234"),
                 files: 3,
+                tree: None,
             }]
         }
         let mut app = App::new(Some(Open::NewTask), Mode::LightGrey);
@@ -9134,6 +9154,30 @@ mod resting_tests {
         ));
         let _ = app.update(Message::Orphans(Vec::new()));
         assert!(shows(&app, words));
+    }
+
+    /// A copy that could not be finished (its files changed since they were shown) is looked
+    /// at again at once, so choosing again acts on what is now shown.
+    #[test]
+    fn a_refused_finish_looks_at_the_copies_again() {
+        fn sweeper() -> Vec<copy::Orphan> {
+            vec![copy::Orphan {
+                copy: work_copy("ef56", "abc1234"),
+                files: 3,
+                tree: Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned()),
+            }]
+        }
+        let mut app = App::new(Some(Open::NewTask), Mode::LightGrey);
+        app.sweeper = sweeper;
+        let refused = app.update(Message::Finished(
+            "orphan:ef56".to_owned(),
+            Err("Its copy changed since it was shown: nothing was done.".to_owned()),
+        ));
+        let swept = outputs(refused);
+        assert!(
+            matches!(&swept[..], [Message::Orphans(orphans)] if orphans.len() == 1),
+            "it was not looked at again"
+        );
     }
 
     /// A start that could not be marked says so in the new agent's view, while it starts and
@@ -9290,7 +9334,7 @@ mod resting_tests {
         let _ = app.update(Message::Finish {
             item: agent.id.clone(),
             copy: Box::new(copy),
-            how: copy::Finish::BringIn,
+            how: copy::Finish::BringIn { shown: None },
             task: "Fix it".to_owned(),
         });
         agent.active = true;

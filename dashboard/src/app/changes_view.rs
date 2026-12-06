@@ -664,7 +664,12 @@ impl App {
 
         let selected = active_summary.and_then(|s| self.changes_page.shown(s));
         let wide = width >= WIDE;
-        let files_pane = self.changes_files_pane(active_files, &summary.commits, selected.map(|f| f.path.as_str()));
+        let files_pane = self.changes_files_pane(
+            active_files,
+            active_summary,
+            &summary.commits,
+            selected.map(|f| f.path.as_str()),
+        );
         let diff_pane = match commit_status {
             Some(Ok(msg)) => container(fact(msg, ON_VIEW_SOFT)).into(),
             Some(Err(err)) => container(warned(err.to_owned())).into(),
@@ -696,13 +701,24 @@ impl App {
     fn changes_files_pane<'a>(
         &'a self,
         files: &'a [FileSum],
+        read: Option<&'a Summary>,
         commits: &'a [crate::changes::AgentCommit],
         selected: Option<&str>,
     ) -> Element<'a, Message> {
         let mut list = Column::new().spacing(look::S4);
         let (own, other): (Vec<&FileSum>, Vec<&FileSum>) = files.iter().partition(|f| f.its_own);
+        let row = |file: &'a FileSum| {
+            let marked =
+                |names: fn(&Summary) -> &Vec<String>| read.is_some_and(|read| names(read).contains(&file.path));
+            self.file_row(
+                file,
+                selected == Some(file.path.as_str()),
+                marked(|read| &read.in_the_way),
+                marked(|read| &read.submodules),
+            )
+        };
         for file in own {
-            list = list.push(self.file_row(file, selected == Some(file.path.as_str())));
+            list = list.push(row(file));
         }
         if !other.is_empty() {
             let toggle = link(
@@ -715,7 +731,7 @@ impl App {
             list = list.push(space().height(look::S8)).push(toggle);
             if self.changes_page.show_others {
                 for file in other {
-                    list = list.push(self.file_row(file, selected == Some(file.path.as_str())));
+                    list = list.push(row(file));
                 }
             }
         }
@@ -737,7 +753,17 @@ impl App {
             .into()
     }
 
-    fn file_row<'a>(&'a self, file: &'a FileSum, active: bool) -> Element<'a, Message> {
+    /// One file in the list. `in_the_way` when it is new in an agent's copy and a file of the
+    /// same name in the user's own folder, one git does not keep there, stops bringing it in;
+    /// `own_project` when it is a git project of its own in the copy (a submodule), whose
+    /// commits stay with the copy.
+    fn file_row<'a>(
+        &'a self,
+        file: &'a FileSum,
+        active: bool,
+        in_the_way: bool,
+        own_project: bool,
+    ) -> Element<'a, Message> {
         let status_word = match file.status {
             Status::Added => " new",
             Status::Deleted => " deleted",
@@ -760,6 +786,15 @@ impl App {
         ];
         if !dir.is_empty() {
             col = col.push(fact(look::cut_start(dir, 34), ON_VIEW_SOFT));
+        }
+        if in_the_way {
+            col = col.push(fact("your own untracked one stops Bring in", ON_VIEW_SOFT));
+        }
+        if own_project {
+            col = col.push(fact(
+                "a git project of its own: commits made inside it go with the copy",
+                ON_VIEW_SOFT,
+            ));
         }
         if generated {
             col = col.push(fact("made by a program (click to open)", ON_VIEW_SOFT));
