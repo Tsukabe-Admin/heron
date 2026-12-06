@@ -451,8 +451,12 @@ impl Lookout {
         self.facts.procs.all().any(|proc| proc.name == "ollama")
     }
 
+    /// Whether Docker's own daemon runs: see `docker::is_daemon`.
     fn docker_runs(&self) -> bool {
-        self.facts.procs.all().any(|proc| proc.name == docker::DAEMON)
+        self.facts
+            .procs
+            .all()
+            .any(|proc| proc.name == docker::DAEMON && docker::is_daemon(proc.pid))
     }
 
     /// Whether a session of Claude Code has written down a new state since it was last read.

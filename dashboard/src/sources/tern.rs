@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
-use crate::sources::{claude, feed, omp};
+use crate::sources::{claude, feed, omp, procs};
 
 /// The kinds of `tern events` after which the panes are read again. Every `tern` command,
 /// this program's own included, also makes a `client_connected` and a `client_left` event:
@@ -111,6 +111,8 @@ pub struct Agent {
     /// `omp`, `claude`, `codex`, `opencode`.
     pub harness: String,
     pub pid: u32,
+    /// When its process started, in clock ticks since boot: with `pid`, it names the process.
+    pub started: u64,
     /// Its OMP session, if Tern names one.
     pub session_file: Option<String>,
 }
@@ -180,15 +182,32 @@ pub fn typing(agent: &Agent) -> Typing {
 }
 
 /// Types `text` into the pane of `agent` as if the user typed it there, only when Heron can
-/// tell, right now, that it shows no question; and presses Enter if it still shows none once the
-/// text is in.
+/// tell, right now, that the agent is still what its pane shows and shows no question; and
+/// presses Enter if that still holds once the text is in. Once the agent has ended, or gone to
+/// the background, its pane shows the shell that started it, which would run the text.
 pub fn tell(agent: &Agent, text: &str) -> Result<Told> {
-    tell_with(|| Command::new("tern"), || typing(agent), agent.pane, text)
+    tell_with(
+        || Command::new("tern"),
+        || procs::in_front(agent.pid, agent.started),
+        || typing(agent),
+        agent.pane,
+        text,
+    )
 }
 
-/// `tell`, with `tern` as the program that does it and `typing` as how Heron reads, each time
-/// it is asked, whether a question shows.
-fn tell_with(tern: impl Fn() -> Command, mut typing: impl FnMut() -> Typing, pane: u64, text: &str) -> Result<Told> {
+/// `tell`, with `tern` as the program that does it, `there` as how Heron reads whether the agent
+/// is still what its pane shows, and `typing` as how it reads whether a question shows, each
+/// read again each time it is asked.
+fn tell_with(
+    tern: impl Fn() -> Command,
+    mut there: impl FnMut() -> bool,
+    mut typing: impl FnMut() -> Typing,
+    pane: u64,
+    text: &str,
+) -> Result<Told> {
+    if !there() {
+        bail!("It no longer runs in its pane in Tern: what you wrote would go to whatever runs there now.");
+    }
     if let Some(why) = typing().why_not() {
         bail!(why);
     }
@@ -207,8 +226,15 @@ fn tell_with(tern: impl Fn() -> Command, mut typing: impl FnMut() -> Typing, pan
     // Pasted, so that the lines of a reply are not sent one by one; after `--`, so that a reply
     // that starts with a dash is not taken for one of Tern's own words.
     send(&[pane.as_str(), "paste", "--json", "--", text]).map_err(|why| anyhow!("Tern could not type it: {why}"))?;
-    // A question that showed up meanwhile would take Enter as its answer, usually "Yes".
+    // A question that showed up meanwhile would take Enter as its answer, usually "Yes"; and the
+    // shell left in the pane of an agent that ended meanwhile would run the text.
     const NOT_SENT: &str = "Pasted into its pane in Tern but not sent:";
+    if !there() {
+        return Ok(Told::Pasted(format!(
+            "{NOT_SENT} it no longer runs there, so the text waits on the line of whatever runs there now. Clear \
+             that line in Tern: Enter would run it."
+        )));
+    }
     let why = match typing() {
         Typing::Free => match send(&[pane.as_str(), "keys", "Enter", "--json"]) {
             Ok(()) => return Ok(Told::Sent),
@@ -253,6 +279,7 @@ mod tests {
             pane: 7,
             harness: "omp".to_owned(),
             pid: 1,
+            started: 0,
             session_file: session_file.map(|file| file.to_string_lossy().into_owned()),
         };
         let asks = r#"{"type":"message","message":{"role":"assistant","timestamp":1000,"content":[{"type":"toolCall","id":"c1","name":"ask","arguments":{"questions":[{"question":"Red or blue?","options":["red","blue"]}]}}]}}"#;
@@ -301,16 +328,16 @@ mod tests {
             let _ = fs::remove_file(&log);
             asked
         };
-        let refused = tell_with(tern, reads(&[Asks]), 7, "use blue").unwrap_err();
+        let refused = tell_with(tern, || true, reads(&[Asks]), 7, "use blue").unwrap_err();
         assert_eq!(
             refused.to_string(),
             "It asks you something in Tern: answer it there first."
         );
-        assert!(tell_with(tern, reads(&[Unknown]), 7, "use blue").is_err());
+        assert!(tell_with(tern, || true, reads(&[Unknown]), 7, "use blue").is_err());
         assert!(!log.exists(), "Tern was asked to type while it could not be told");
 
         assert_eq!(
-            tell_with(tern, reads(&[Free, Free]), 7, "--use\nblue").unwrap(),
+            tell_with(tern, || true, reads(&[Free, Free]), 7, "--use\nblue").unwrap(),
             Told::Sent
         );
         assert_eq!(
@@ -319,27 +346,45 @@ mod tests {
         );
 
         // A question showed up while it was pasted: the text stays, and the user presses Enter.
-        let told = tell_with(tern, reads(&[Free, Asks]), 7, "use blue").unwrap();
+        let told = tell_with(tern, || true, reads(&[Free, Asks]), 7, "use blue").unwrap();
         assert_eq!(asked(), "send|7|paste|--json|--|use blue|\n");
         assert_eq!(
             told.words(),
             "Pasted into its pane in Tern but not sent: it asks you something there now. Answer that in Tern \
              first, then press Enter there to send it."
         );
-        let told = tell_with(tern, reads(&[Free, Unknown]), 7, "use blue").unwrap();
+        let told = tell_with(tern, || true, reads(&[Free, Unknown]), 7, "use blue").unwrap();
         assert_eq!(asked(), "send|7|paste|--json|--|use blue|\n");
         assert!(matches!(&told, Told::Pasted(why) if why.contains("Heron can no longer tell")));
 
         // Pasted, but Tern could not press Enter: not pasted a second time by trying again.
         let no_keys = log.with_extension("log.no-keys");
         fs::write(&no_keys, "").unwrap();
-        let told = tell_with(tern, reads(&[Free, Free]), 7, "use blue");
+        let told = tell_with(tern, || true, reads(&[Free, Free]), 7, "use blue");
         fs::remove_file(&no_keys).unwrap();
         assert_eq!(asked(), "send|7|paste|--json|--|use blue|\nsend|7|keys|Enter|--json|\n");
         assert_eq!(
             told.unwrap().words(),
             "Pasted into its pane in Tern but not sent: Tern could not press Enter (no such pane). Press Enter \
              there to send it."
+        );
+
+        // The agent ended, or went to the background, before its pane got the text: the shell
+        // its pane shows now would run it. Nothing is typed.
+        let left = tell_with(tern, || false, reads(&[Free, Free]), 7, "rm -rf build").unwrap_err();
+        assert!(!log.exists(), "Tern was asked to type into a shell");
+        assert_eq!(
+            left.to_string(),
+            "It no longer runs in its pane in Tern: what you wrote would go to whatever runs there now."
+        );
+        // It ended while the text was pasted: Enter would run the text in the shell.
+        let mut looks = [true, false].into_iter();
+        let told = tell_with(tern, || looks.next().unwrap(), reads(&[Free, Free]), 7, "rm -rf build").unwrap();
+        assert_eq!(asked(), "send|7|paste|--json|--|rm -rf build|\n");
+        assert_eq!(
+            told.words(),
+            "Pasted into its pane in Tern but not sent: it no longer runs there, so the text waits on the line \
+             of whatever runs there now. Clear that line in Tern: Enter would run it."
         );
     }
 }

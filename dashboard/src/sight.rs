@@ -20,7 +20,7 @@ use crate::{
         docker::{self, Container},
         gpu,
         omp::Deed,
-        procs::{Proc, Procs, ticks_per_second},
+        procs::{About, Proc, Procs, ticks_per_second},
         tern::Pane,
     },
     worker::{Phase, Report},
@@ -405,10 +405,16 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
         })
         .collect();
 
+    // What the Ollama at its usual address holds is one program's, so it goes on one card: a copy
+    // on each program called `ollama` would let anyone who names programs so fill the window's
+    // memory. Another user's program is the one answering there only when neither the system's
+    // Ollama, nor the user's own, nor a container's given out at its port runs: theirs come last.
+    let mut holder: Option<(usize, bool)> = None;
     for root in runtime_roots(procs, answer(&facts.gpu)) {
         let Some(proc) = procs.get(root) else { continue };
         let about = procs.about(root);
         let tree = procs.tree(root);
+        let service = service(procs, root, &tree, &about);
         let known = RUNTIMES
             .iter()
             .find(|(name, _)| *name == proc.name)
@@ -428,11 +434,12 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                 let port = runtime.and_then(|runtime| runtime.port(&about.command));
                 port.is_some_and(|port| container.publishes(port))
             });
-        let loaded = if proc.name == "ollama" && reached {
-            answer(&facts.loaded).to_vec()
-        } else {
-            Vec::new()
-        };
+        if proc.name == "ollama" && reached {
+            let likely = in_container || about.uid == procs.user || matches!(service, Some(Service::System(_)));
+            if holder.is_none_or(|(_, was)| likely && !was) {
+                holder = Some((items.len(), likely));
+            }
+        }
         let owner = procs
             .ancestors(root)
             .find_map(|above| agents.iter().find(|(pid, ..)| *pid == above.pid));
@@ -451,15 +458,10 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
             started_by: match (owner, container) {
                 (Some((.., name)), _) => name.clone(),
                 (None, Some(container)) => format!("Docker container {}", container.name),
-                (None, None) => starter(&about.cgroup, about.pane, panes),
+                (None, None) => starter(service, &about, procs.user, panes),
             },
             owner: owner.map(|(_, _, id, _)| id.clone()),
-            now: match (loaded.as_slice(), uses.gpu_mib) {
-                ([], Some(_)) => "holds memory on a graphics card".to_owned(),
-                ([], None) => "no model loaded".to_owned(),
-                ([one], _) => format!("{} loaded", one.name),
-                (many, _) => format!("{} models loaded", many.len()),
-            },
+            now: runtime_now(&[], uses.gpu_mib),
             active: uses.cpu_percent.is_some_and(|percent| percent >= BUSY_PERCENT),
             uses,
             since: None,
@@ -471,10 +473,17 @@ pub fn assemble(facts: &Facts) -> Vec<Item> {
                     format!("container:{runtime_key}")
                 },
                 pid: root,
-                loaded,
+                loaded: Vec::new(),
             },
-            ending: runtime_ending(proc, &about.cgroup, about.pane, container.is_some()),
+            ending: runtime_ending(proc, &about.cgroup, service, container.is_some()),
         });
+    }
+    if let Some((at, _)) = holder {
+        let item = &mut items[at];
+        if let Detail::Model { loaded, .. } = &mut item.detail {
+            *loaded = answer(&facts.loaded).to_vec();
+            item.now = runtime_now(loaded, item.uses.gpu_mib);
+        }
     }
 
     for instance in answer(&facts.instances) {
@@ -627,25 +636,82 @@ fn task_name(task: &str) -> String {
     }
 }
 
+/// What a model runtime holding `loaded` does, as its card says it.
+fn runtime_now(loaded: &[Loaded], gpu_mib: Option<u64>) -> String {
+    match (loaded, gpu_mib) {
+        ([], Some(_)) => "holds memory on a graphics card".to_owned(),
+        ([], None) => "no model loaded".to_owned(),
+        ([one], _) => format!("{} loaded", one.name),
+        (many, _) => format!("{} models loaded", many.len()),
+    }
+}
+
 /// How a model runtime is ended. One that a systemd service keeps running is ended by
-/// stopping the service, or it would only be started again; one started in a Tern pane is
-/// the pane's own, even if Tern itself runs as a service. A program in a container belongs
-/// to the container, which the window does not end.
-fn runtime_ending(proc: &Proc, cgroup: &str, pane: Option<u64>, in_docker: bool) -> Option<Ending> {
+/// stopping the service, or it would only be started again; any other is ended itself. A
+/// program in a container belongs to the container, which the window does not end.
+fn runtime_ending(proc: &Proc, cgroup: &str, service: Option<Service>, in_docker: bool) -> Option<Ending> {
     if in_docker || cgroup.contains("lxc.payload") {
         return None;
     }
-    let unit = Some(last_part(cgroup))
-        .filter(|unit| unit.ends_with(".service") && pane.is_none())
-        .map(str::to_owned);
-    Some(match unit {
-        Some(unit) if cgroup.contains("/user@") => Ending::UserService { unit },
-        Some(unit) => Ending::SystemService { unit },
+    Some(match service {
+        Some(Service::Own(unit)) => Ending::UserService { unit: unit.to_owned() },
+        Some(Service::System(unit)) => Ending::SystemService { unit: unit.to_owned() },
         None => Ending::Process {
             pid: proc.pid,
             started: proc.started,
         },
     })
+}
+
+/// A systemd service that keeps a model runtime running, by its unit's name.
+#[derive(Clone, Copy)]
+enum Service<'a> {
+    /// One of the system's, which only root stops.
+    System(&'a str),
+    /// One of the user's own.
+    Own(&'a str),
+}
+
+/// The systemd service that keeps the runtime `root`, whose processes are `tree`, running, from
+/// the group the system files it under: "/system.slice/ollama.service", or
+/// "/user.slice/user-1000.slice/user@1000.service/app.slice/llama-swap.service". `None` for one
+/// started in a terminal pane, which is the pane's own even if Tern runs as a service.
+///
+/// The unit's name goes to `systemctl`, which takes a name with `*`, `?` or `[` in it for every
+/// unit that matches it, so only a group that systemd makes for a service counts (in slices, not
+/// below another group), with a name that has none of those. A service of the user's is the
+/// runtime's only when the program is the user's and runs in it alone: one started in Tern with
+/// `sudo`, or with its environment cleared, which hides its pane, sits in Tern's own service,
+/// and stopping that would end every pane, agent and shell in Tern.
+fn service<'a>(procs: &Procs, root: u32, tree: &[&Proc], about: &'a About) -> Option<Service<'a>> {
+    let (path, unit) = about.cgroup.rsplit_once('/')?;
+    let name = unit.strip_suffix(".service")?;
+    if about.pane.is_some() || name.is_empty() || name.contains(['*', '?', '[']) {
+        return None;
+    }
+    let in_slices = |path: &str| {
+        let mut parts = path.split('/');
+        parts.next() == Some("") && parts.all(|part| part.ends_with(".slice"))
+    };
+    let manager = procs
+        .user
+        .map(|uid| format!("/user.slice/user-{uid}.slice/user@{uid}.service"));
+    match manager.as_deref().and_then(|manager| path.strip_prefix(manager)) {
+        Some(slices) => {
+            let alone = || {
+                let group = procs.group(&about.cgroup);
+                group.contains(&root) && group.iter().all(|pid| tree.iter().any(|proc| proc.pid == *pid))
+            };
+            (in_slices(slices) && about.uid == procs.user && alone()).then_some(Service::Own(unit))
+        }
+        None => {
+            // A guest's own services are filed under its Incus container.
+            let guests = path
+                .strip_prefix("/lxc.payload.")
+                .map(|guest| guest.find('/').map_or("", |at| &guest[at..]));
+            in_slices(guests.unwrap_or(path)).then_some(Service::System(unit))
+        }
+    }
 }
 
 fn last_part(path: &str) -> &str {
@@ -671,23 +737,29 @@ fn program_name(command: &[String], fallback: &str) -> String {
     }
 }
 
-/// Who started a program that no agent started, from the group the system files it under
-/// ("/system.slice/ollama.service") or from the terminal pane it runs in.
-fn starter(cgroup: &str, pane: Option<u64>, panes: &[Pane]) -> String {
-    let unit = last_part(cgroup).strip_suffix(".service");
-    match (unit, pane.and_then(|id| panes.iter().find(|pane| pane.id == id))) {
-        (Some(unit), _) if cgroup.contains("/user@") => format!("your systemd service {unit}"),
-        (Some(unit), _) => format!("systemd service {unit}"),
+/// Who started a program that no agent started: the systemd service that keeps it running,
+/// the terminal pane it runs in, or else the user it runs as, `user` being this program's.
+fn starter(service: Option<Service>, about: &About, user: Option<u32>, panes: &[Pane]) -> String {
+    let name = |unit: &str| unit.strip_suffix(".service").unwrap_or(unit).to_owned();
+    match (
+        service,
+        about.pane.and_then(|id| panes.iter().find(|pane| pane.id == id)),
+    ) {
+        (Some(Service::Own(unit)), _) => format!("your systemd service {}", name(unit)),
+        (Some(Service::System(unit)), _) => format!("systemd service {}", name(unit)),
         (None, Some(Pane { tab: Some(tab), .. })) => format!("Tern, tab {tab}"),
         (None, Some(_)) => "Tern".to_owned(),
-        (None, None) => "you, by hand".to_owned(),
+        (None, None) => match about.uid {
+            Some(0) if user != Some(0) => "root".to_owned(),
+            Some(uid) if user != Some(uid) => "another user".to_owned(),
+            _ => "you, by hand".to_owned(),
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sources::procs::About;
 
     fn about(command: &str, cgroup: &str, pane: Option<u64>) -> About {
         About {
@@ -695,6 +767,7 @@ mod tests {
             cgroup: cgroup.to_owned(),
             pane,
             folder: Some("/home/u/work".to_owned()),
+            uid: Some(1000),
         }
     }
 
@@ -876,6 +949,163 @@ mod tests {
                 unit: "notes-rerank.service".to_owned()
             })
         );
+    }
+
+    /// "End" stops a service of the user's only when the service is the runtime's own. Its name
+    /// goes to `systemctl`, which takes `*.service` for every service; another user's service,
+    /// a group someone made below one of their own, and Tern's service, which every pane runs
+    /// in, are not the runtime's to stop: the program itself is ended.
+    #[test]
+    fn a_runtime_is_ended_by_its_service_only_when_the_service_is_the_users_and_runs_it_alone() {
+        let manager = "/user.slice/user-1000.slice/user@1000.service";
+        let tern = format!("{manager}/app.slice/tern-remote.service");
+        let swap = format!("{manager}/app.slice/llama-swap.service");
+        let scope = format!("{manager}/app.slice/run-p5-i6.scope");
+        let run = |uid, command: &str, cgroup: &str| About {
+            uid: Some(uid),
+            ..about(command, cgroup, None)
+        };
+        let facts = Facts {
+            procs: Procs::told(vec![
+                // Another user's program called as a runtime, in a service of theirs named as
+                // one of this user's.
+                (
+                    10,
+                    1,
+                    "ollama",
+                    false,
+                    run(
+                        1001,
+                        "ollama serve",
+                        "/user.slice/user-1001.slice/user@1001.service/app.slice/tern-remote.service",
+                    ),
+                ),
+                // In groups made below a scope of the user's, or named for many services.
+                (
+                    20,
+                    1,
+                    "vllm",
+                    false,
+                    run(1000, "vllm serve", &format!("{scope}/*.service")),
+                ),
+                (
+                    21,
+                    1,
+                    "llama-server",
+                    false,
+                    run(1000, "llama-server", &format!("{scope}/tern-remote.service")),
+                ),
+                (
+                    22,
+                    1,
+                    "ollama",
+                    false,
+                    run(
+                        1000,
+                        "ollama serve",
+                        &format!("{manager}/app.slice/ollama-[0-9].service"),
+                    ),
+                ),
+                // In a Tern pane, started with sudo and with its environment cleared: neither
+                // tells its pane, and both sit in Tern's own service.
+                (30, 1, "tern", false, run(1000, "tern daemon", &tern)),
+                (31, 30, "fish", true, run(1000, "fish", &tern)),
+                (32, 31, "sudo", true, run(0, "sudo llama-server -m a.gguf", &tern)),
+                (33, 32, "llama-server", true, run(0, "llama-server -m a.gguf", &tern)),
+                (34, 31, "llama-server", true, run(1000, "llama-server -m b.gguf", &tern)),
+                // The user's own services: one with the server it started, and one whose name
+                // systemd wrote with escapes, as this PC has one.
+                (40, 1, "llama-swap", false, run(1000, "llama-swap", &swap)),
+                (
+                    41,
+                    40,
+                    "llama-server",
+                    false,
+                    run(1000, "llama-server -m c.gguf", &swap),
+                ),
+                (
+                    50,
+                    1,
+                    "ollama",
+                    false,
+                    run(
+                        1000,
+                        "ollama serve",
+                        &format!("{manager}/app.slice/app-limine\\x2dsnapper\\x2dnotify@autostart.service"),
+                    ),
+                ),
+            ]),
+            panes: Ok(Vec::new()),
+            ..Facts::default()
+        };
+        let items = assemble(&facts);
+        let card = |pid: u32| {
+            let item = items.iter().find(|item| item.id == format!("process:{pid}")).unwrap();
+            (item.ending.clone(), item.started_by.as_str())
+        };
+        let itself = |pid| Some(Ending::Process { pid, started: 0 });
+        assert_eq!(card(10), (itself(10), "another user"));
+        for pid in [20, 21, 22, 34] {
+            assert_eq!(card(pid), (itself(pid), "you, by hand"), "process {pid}");
+        }
+        assert_eq!(card(33), (itself(33), "root"));
+        assert_eq!(
+            card(40),
+            (
+                Some(Ending::UserService {
+                    unit: "llama-swap.service".to_owned()
+                }),
+                "your systemd service llama-swap"
+            )
+        );
+        assert_eq!(
+            card(50),
+            (
+                Some(Ending::UserService {
+                    unit: "app-limine\\x2dsnapper\\x2dnotify@autostart.service".to_owned()
+                }),
+                "your systemd service app-limine\\x2dsnapper\\x2dnotify@autostart"
+            )
+        );
+    }
+
+    /// What the Ollama at its usual address holds is shown on one card: a copy for every
+    /// program called `ollama` would let anyone who names programs so fill the window's memory.
+    /// It goes to the one that can be answering there, the system's or the user's own, before
+    /// another user's, however much older theirs is.
+    #[test]
+    fn the_models_ollama_holds_are_shown_on_one_card_only() {
+        let mut facts = machine();
+        let other = "/user.slice/user-1001.slice/user@1001.service/app.slice/x.service";
+        let copies = || {
+            (20..24).map(|pid| {
+                let about = About {
+                    uid: Some(1001),
+                    ..about("ollama", other, None)
+                };
+                (pid, 1, "ollama", false, about)
+            })
+        };
+        let system = About {
+            uid: Some(974),
+            ..about("/usr/local/bin/ollama serve", "/system.slice/ollama.service", None)
+        };
+        let holding = |facts: &Facts| -> Vec<(String, String)> {
+            let items = assemble(facts);
+            let holds = |item: &&Item| matches!(&item.detail, Detail::Model { loaded, .. } if !loaded.is_empty());
+            items
+                .iter()
+                .filter(holds)
+                .map(|item| (item.id.clone(), item.now.clone()))
+                .collect()
+        };
+        facts.procs = Procs::told(copies().chain([(50, 1, "ollama", false, system)]).collect());
+        let held = vec![("process:50".to_owned(), "bge-m3-vault loaded".to_owned())];
+        assert_eq!(holding(&facts), held);
+        // With none of those, it may be another user's that answers.
+        facts.procs = Procs::told(copies().collect());
+        let held = vec![("process:20".to_owned(), "bge-m3-vault loaded".to_owned())];
+        assert_eq!(holding(&facts), held);
     }
 
     #[test]

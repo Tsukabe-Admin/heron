@@ -17,6 +17,9 @@ use serde::Deserialize;
 pub const PATIENCE: Duration = Duration::from_millis(800);
 /// The most bytes read from one local answer, so a stuck or streaming port cannot grow memory.
 const MAX_BODY: u64 = 4 * 1024 * 1024;
+/// The most characters of a refusal's status line and of its reason that go into the window's
+/// text: the program wrote them, and could write megabytes.
+const SAID_MOST: usize = 300;
 
 /// Sends `request` to the program `who` at `address`, and gives back the body of its answer,
 /// which must say it went well.
@@ -56,8 +59,10 @@ pub fn ask(who: &str, address: SocketAddr, request: &str, patience: Duration) ->
     ensure!(
         head.starts_with("HTTP/1.") && head.lines().next().is_some_and(|status| status.contains(" 200 ")),
         "{who} answered: {}{}",
-        head.lines().next().unwrap_or(""),
-        refusal(body).map(|why| format!(" ({why})")).unwrap_or_default()
+        at_most(head.lines().next().unwrap_or("")),
+        refusal(body)
+            .map(|why| format!(" ({})", at_most(&why)))
+            .unwrap_or_default()
     );
     Ok(body.to_owned())
 }
@@ -102,6 +107,14 @@ fn refusal(body: &str) -> Option<String> {
     }
     match serde_json::from_str::<Refusal>(body).ok()?.error {
         Error::Words(words) | Error::Told { message: words } => Some(words),
+    }
+}
+
+/// `text` cut to `SAID_MOST` characters, ending in `…` when something was left out.
+fn at_most(text: &str) -> String {
+    match text.char_indices().nth(SAID_MOST) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
     }
 }
 
@@ -155,6 +168,28 @@ mod tests {
         let error = get("test", address, "/big").unwrap_err();
         assert!(format!("{error:#}").contains("too large"), "{error:#}");
         let _ = server.join();
+    }
+
+    /// What a program says when it refuses goes into the window's text: a few hundred
+    /// characters of it, however much it sent.
+    #[test]
+    fn a_long_refusal_is_cut_short() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0; 256];
+                let _ = stream.read(&mut request);
+                let status = format!("HTTP/1.0 500 {}\r\n\r\n", "y".repeat(100_000));
+                let body = format!("{{\"error\":\"{}\"}}", "x".repeat(1_000_000));
+                let _ = stream.write_all(format!("{status}{body}").as_bytes());
+            }
+        });
+        let said = format!("{:#}", get("test", address, "/api/ps").unwrap_err());
+        let _ = server.join();
+        assert!(said.starts_with("test answered: HTTP/1.0 500 yyy"), "{}", &said[..40]);
+        assert!(said.contains("(xxx"), "the reason is left out");
+        assert!(said.chars().count() < 1000, "{} characters", said.chars().count());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Docker: the containers that exist, running or not.
 
-use std::{collections::HashMap, fs, time::Duration};
+use std::{collections::HashMap, fs, os::unix::fs::MetadataExt, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -78,8 +78,33 @@ pub const DAEMON: &str = "dockerd";
 pub fn runs() -> bool {
     let entries = fs::read_dir("/proc").into_iter().flatten().flatten();
     entries
-        .map(|entry| entry.path().join("comm"))
-        .any(|name| fs::read_to_string(name).is_ok_and(|name| name.trim_end() == DAEMON))
+        .filter(|entry| fs::read_to_string(entry.path().join("comm")).is_ok_and(|name| name.trim_end() == DAEMON))
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|pid| pid.parse().ok())
+                .is_some_and(is_daemon)
+        })
+}
+
+/// Whether process `pid`, which is called as Docker's daemon, is the daemon `docker` talks to.
+pub fn is_daemon(pid: u32) -> bool {
+    let user = fs::metadata("/proc/self").ok().map(|about| about.uid());
+    fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| daemon_of_this_pc(&status, user))
+}
+
+/// Whether `status`, what `/proc/<pid>/status` says of a program called `dockerd`, is that of
+/// a program that root, or `user` (rootless Docker), started in this PC's own process space.
+/// Docker installed in a sandbox runs as the sandbox's root, a high number here, in a process
+/// space of its own (`NSpid` holds its number here and the one inside), and any other user can
+/// call a program so. Its executable cannot tell: where root's program was started from is not
+/// the user's to read.
+fn daemon_of_this_pc(status: &str, user: Option<u32>) -> bool {
+    let field = |name: &str| status.lines().find_map(|line| line.strip_prefix(name));
+    let run_by = |uid: u32| field("Uid:").is_some_and(|uids| uids.split_whitespace().all(|of| of.parse() == Ok(uid)));
+    let here = field("NSpid:").is_some_and(|pids| pids.split_whitespace().count() == 1);
+    here && (run_by(0) || user.is_some_and(run_by))
 }
 
 /// An error while the daemon is down, for what would start it by asking.
@@ -201,5 +226,33 @@ mod tests {
         assert!(!with("0.0.0.0:8080->8080/udp").publishes(8080));
         assert!(!with("192.168.1.5:8080->8080/tcp").publishes(8080));
         assert!(!with("").publishes(8080));
+    }
+
+    /// `/proc/<pid>/status` of a program called `dockerd`, as far as it matters here.
+    fn status(uid: &str, pids: &str) -> String {
+        format!("Name:\tdockerd\nUmask:\t0022\nState:\tS (sleeping)\nUid:\t{uid}\nGid:\t0\t0\t0\t0\nNSpid:\t{pids}\n")
+    }
+
+    /// Only root's daemon, or the user's own (rootless Docker), in this PC's own process space
+    /// is one `docker` talks to: asking Docker because of any other program called `dockerd`
+    /// would start a Docker its owner stopped (`docker.socket`).
+    #[test]
+    fn only_roots_or_the_users_dockerd_outside_any_sandbox_is_dockers_daemon() {
+        let daemon = |status: &str| daemon_of_this_pc(status, Some(1000));
+        // This PC's, as its status read on 2026-12-06.
+        assert!(daemon(&status("0\t0\t0\t0", "4105080")));
+        // Rootless Docker: RootlessKit gives it no process space of its own.
+        assert!(daemon(&status("1000\t1000\t1000\t1000", "52003")));
+        // Docker installed in a sandbox: its root is a high number here, and the process has
+        // a number of its own inside.
+        assert!(!daemon(&status("1000000\t1000000\t1000000\t1000000", "589992\t412")));
+        // A privileged container's root is root, and the user's own program may run in a
+        // container of theirs: each is in a process space of its own.
+        assert!(!daemon(&status("0\t0\t0\t0", "589992\t412")));
+        assert!(!daemon(&status("1000\t1000\t1000\t1000", "589993\t413")));
+        // Another user's program called so, and a set-user-id program started under that name.
+        assert!(!daemon(&status("1001\t1001\t1001\t1001", "52001")));
+        assert!(!daemon(&status("1001\t0\t0\t0", "52002")));
+        assert!(!daemon("Name:\tdockerd\n"));
     }
 }

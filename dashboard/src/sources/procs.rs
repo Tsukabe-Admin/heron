@@ -34,6 +34,8 @@ pub struct About {
     /// The Tern pane it was started in. Only readable for the user's own programs.
     pub pane: Option<u64>,
     pub folder: Option<String>,
+    /// The user it runs as; `None` once it has ended.
+    pub uid: Option<u32>,
 }
 
 /// One look at the process table.
@@ -44,6 +46,8 @@ pub struct Procs {
     /// Seconds since the look before; `None` for the first one, which cannot tell how busy
     /// anything is.
     pub interval: Option<f64>,
+    /// The user this program runs as.
+    pub user: Option<u32>,
     /// For tests: what `about` answers instead of reading `/proc`.
     told: Option<HashMap<u32, About>>,
 }
@@ -102,10 +106,27 @@ impl Procs {
         }
     }
 
+    /// The processes in control group `cgroup`, as `About::cgroup` names it.
+    pub fn group(&self, cgroup: &str) -> Vec<u32> {
+        match &self.told {
+            Some(told) => told
+                .iter()
+                .filter(|(_, about)| about.cgroup == cgroup)
+                .map(|(pid, _)| *pid)
+                .collect(),
+            None => fs::read_to_string(format!("/sys/fs/cgroup{cgroup}/cgroup.procs"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|pid| pid.parse().ok())
+                .collect(),
+        }
+    }
+
     #[cfg(test)]
     pub fn told(procs: Vec<(u32, u32, &str, bool, About)>) -> Self {
         let mut look = Self {
             interval: Some(5.0),
+            user: Some(1000),
             told: Some(HashMap::new()),
             ..Self::default()
         };
@@ -150,6 +171,7 @@ impl Scanner {
         let page_kib = page_kib();
         let mut look = Procs {
             interval: self.at.map(|at| now.duration_since(at).as_secs_f64()),
+            user: fs::metadata("/proc/self").ok().map(|about| about.uid()),
             ..Procs::default()
         };
         if self.looks.is_multiple_of(KERNEL_EVERY) {
@@ -248,6 +270,28 @@ fn parse_processor(stat: &str) -> Option<(u64, u64)> {
 /// When process `pid` started, in clock ticks since boot; `None` when there is no such process.
 pub fn started(pid: u32) -> Option<u64> {
     read(pid).map(|proc| proc.started)
+}
+
+/// Whether process `pid`, which started at `started`, still runs and is what its terminal
+/// shows: its group is the one that what is typed there goes to.
+pub fn in_front(pid: u32, started: u64) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| shown(&stat, started))
+}
+
+/// One line of `/proc/<pid>/stat`, "pid (name) state parent group session terminal front …":
+/// the process started at `started`, has a terminal, and its group is the terminal's `front`.
+fn shown(stat: &str, started: u64) -> bool {
+    let Some((_, tail)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    // `fields[0]` is the third field of the line, as in `parse`.
+    let fields: Vec<&str> = tail.split_whitespace().collect();
+    let field = |n: usize| fields.get(n - 3).copied();
+    let (group, terminal, front) = (field(5), field(7), field(8));
+    field(22).and_then(|at| at.parse().ok()) == Some(started)
+        && terminal.is_some_and(|terminal| terminal != "0")
+        && group.is_some()
+        && group == front
 }
 
 /// What `/proc/<pid>/stat` says about one process; its `memory_kib` is still in pages there.
@@ -419,6 +463,7 @@ fn read_about(pid: u32) -> About {
         folder: fs::read_link(format!("/proc/{pid}/cwd"))
             .ok()
             .map(|path| path.to_string_lossy().into_owned()),
+        uid: fs::metadata(format!("/proc/{pid}")).ok().map(|about| about.uid()),
     }
 }
 
@@ -510,5 +555,23 @@ Cached:         11798736 kB
             [address("127.0.0.1:6463"), address("127.0.0.1:12000")]
         );
         assert_eq!(parse_listening(tcp6, &mine), [address("[::1]:11987")]);
+    }
+
+    /// As this PC's kernel printed them on 2026-12-06 for two OMP sessions in Tern: one in the
+    /// group of the shell that started it, one in a group of its own.
+    #[test]
+    fn a_program_is_in_front_while_its_terminal_types_to_its_group() {
+        let in_shells_group = "18058 (omp) S 18034 18034 18034 34820 18034 4194560 411622 33946 399086 38 18228 1270 119 6 20 0 72 0 78244754 12493545472 19085 18446744073709551615";
+        let own_group = "18109 (omp) S 18014 18109 18014 34817 18109 4194560 4516460 8070888 723547 9338 29483 1974 28709 11006 20 0 75 0 78244757 13655486464 26472 18446744073709551615";
+        assert!(shown(in_shells_group, 78244754));
+        assert!(shown(own_group, 78244757));
+        // Another program that was given the number since.
+        assert!(!shown(in_shells_group, 78244753));
+        // Stopped, or put in the background: the shell is in front again.
+        let behind = own_group.replace(" 34817 18109 ", " 34817 18014 ");
+        assert!(!shown(&behind, 78244757));
+        // No terminal at all.
+        let detached = "31357 (omp) S 19024 31357 31357 0 -1 4194560 1 0 0 0 1 1 0 0 20 0 9 0 80000000 1000 10 18446744073709551615";
+        assert!(!shown(detached, 80000000));
     }
 }

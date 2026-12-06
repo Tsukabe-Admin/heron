@@ -12,7 +12,7 @@ use iced::{
 use super::{App, Message, background, heading, press, saying_id};
 use crate::{
     look::{self, FIELD_PAD, ON_VIEW_SOFT, Press, fact},
-    model::{Detail, Item},
+    model::{Detail, Ending, Item},
     sources::tern::{Agent, Typing},
 };
 
@@ -34,6 +34,11 @@ pub(super) fn agent(item: &Item) -> Option<Agent> {
             pane: *pane,
             harness: harness.clone(),
             pid: *pid,
+            // The wall ends an agent in Tern as the process it saw; 0 names no process.
+            started: match item.ending {
+                Some(Ending::Process { pid: seen, started }) if seen == *pid => started,
+                _ => 0,
+            },
             session_file: session_file.clone(),
         }),
         _ => None,
@@ -49,12 +54,8 @@ enum Shown {
     Pending,
 }
 
-pub(super) fn typing_key(item: &Item, agent: &Agent) -> (u32, u64) {
-    let started = match item.ending {
-        Some(crate::model::Ending::Process { pid, started }) if pid == agent.pid => started,
-        _ => 0,
-    };
-    (agent.pid, started)
+pub(super) fn typing_key(agent: &Agent) -> (u32, u64) {
+    (agent.pid, agent.started)
 }
 
 impl App {
@@ -63,7 +64,7 @@ impl App {
             (Detail::Agent { asks, .. }, ..) if !asks.is_empty() => Shown::Ready(Typing::Asks),
             (_, "omp", Some(_)) => Shown::Ready(Typing::Free),
             (_, "omp", None) => Shown::Ready(Typing::Unknown),
-            (_, "claude", _) => match self.tern_typing.get(&typing_key(item, agent)) {
+            (_, "claude", _) => match self.tern_typing.get(&typing_key(agent)) {
                 Some(&typing) => Shown::Ready(typing),
                 None => Shown::Pending,
             },
@@ -86,7 +87,7 @@ impl App {
         if agent.harness != "claude" {
             return Task::none();
         }
-        let key = typing_key(item, &agent);
+        let key = typing_key(&agent);
         if !self.tern_typing_pending.insert(key) {
             return Task::none();
         }

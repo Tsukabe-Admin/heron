@@ -27,8 +27,9 @@ pub fn end(ending: &Ending) -> Result<String> {
             )
         }
         Ending::UserService { unit } => {
+            // After `--`, so that a name that starts with a dash is not read as an option.
             let out = Command::new("systemctl")
-                .args(["--user", "stop", unit])
+                .args(["--user", "stop", "--", unit])
                 .output()
                 .context("could not run systemctl")?;
             if !out.status.success() {

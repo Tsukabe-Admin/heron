@@ -8,7 +8,7 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -164,11 +164,15 @@ pub fn report(address: SocketAddr, family: &[u32], held: &[gpu::Held]) -> Result
         })
         .collect();
     let one_model = loaded.len() == 1;
+    // All the questions of where a model sits get as long as one answer may: the list is
+    // whatever answers at the address, and could name thousands of models.
+    let deadline = Instant::now() + http::PATIENCE;
     for model in &mut loaded {
         // One runner for one model needs no asking; with more, Ollama names each model's file.
         let runner = match runners.as_slice() {
+            [] => None,
             [(pid, _)] if one_model => Some(*pid),
-            _ => file_of(address, &model.name)
+            _ => file_of(address, &model.name, deadline)
                 .and_then(|file| runners.iter().find(|(_, of)| *of == file))
                 .map(|(pid, _)| *pid),
         };
@@ -190,11 +194,14 @@ pub fn report(address: SocketAddr, family: &[u32], held: &[gpu::Held]) -> Result
     })
 }
 
-/// The file Ollama loads `model` from, as `/api/show` names it in the model's Modelfile. Asking
-/// this loads nothing.
-fn file_of(address: SocketAddr, model: &str) -> Option<String> {
+/// The file Ollama loads `model` from, as `/api/show` names it in the model's Modelfile, if it
+/// answers before `deadline`. Asking this loads nothing.
+fn file_of(address: SocketAddr, model: &str, deadline: Instant) -> Option<String> {
+    let patience = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())?;
     let request = http::post("/api/show", &serde_json::json!({ "model": model }));
-    model_file(&http::ask(WHO, address, &request, http::PATIENCE).ok()?)
+    model_file(&http::ask(WHO, address, &request, patience).ok()?)
 }
 
 /// The line "FROM /usr/share/ollama/.ollama/models/blobs/sha256-…" of the Modelfile in what
@@ -237,8 +244,8 @@ fn parse(body: &str) -> Result<Vec<Loaded>> {
         context: model.context_length,
         unloads_at: model.expires_at.as_deref().and_then(seconds_since_1970),
         in_ram_percent: (model.size > 0).then(|| {
-            let in_ram = model.size.saturating_sub(model.size_vram);
-            ((in_ram * 100 + model.size / 2) / model.size) as u32
+            let in_ram = u128::from(model.size.saturating_sub(model.size_vram));
+            ((in_ram * 100 + u128::from(model.size) / 2) / u128::from(model.size)) as u32
         }),
         ..Loaded::default()
     });
@@ -299,6 +306,16 @@ fn seconds_since_1970(time: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{Read, Write},
+        process::Command,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+    };
+
     use super::*;
 
     /// What `/api/show` answered for three models of this PC, on 2026-11-23, shortened.
@@ -460,5 +477,76 @@ mod tests {
             parse_host(Some("remote.example.com:11435"), none),
             addr("127.0.0.1:11434")
         );
+    }
+
+    /// A size no model has is still counted in full, not wrapped around to "all on the card".
+    #[test]
+    fn a_model_of_any_size_is_counted_in_full() {
+        let body = format!(r#"{{"models":[{{"name":"huge","size":{},"size_vram":0}}]}}"#, u64::MAX);
+        assert_eq!(parse(&body).unwrap()[0].in_ram_percent, Some(100));
+    }
+
+    /// An Ollama stand-in at a port of its own that holds `models` and has nothing else, and
+    /// answers each `/api/show`, which it counts, after `slow`.
+    fn stand_in(models: usize, slow: Duration) -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let shown = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&shown);
+        let held: Vec<serde_json::Value> = (0..models)
+            .map(|n| serde_json::json!({"name": format!("m{n}"), "size": 1 << 30, "size_vram": 1 << 30}))
+            .collect();
+        let ps = serde_json::json!({ "models": held }).to_string();
+        // Left to run until the tests end.
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (ps, counted) = (ps.clone(), Arc::clone(&counted));
+                thread::spawn(move || {
+                    let mut request = [0; 512];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..read]);
+                    let body = if request.starts_with("GET /api/ps ") {
+                        ps
+                    } else if request.starts_with("POST /api/show ") {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        thread::sleep(slow);
+                        r#"{"modelfile":"FROM /m/elsewhere"}"#.to_owned()
+                    } else {
+                        r#"{"models":[]}"#.to_owned()
+                    };
+                    let _ = stream.write_all(format!("HTTP/1.0 200 OK\r\n\r\n{body}").as_bytes());
+                });
+            }
+        });
+        (address, shown)
+    }
+
+    /// Where each model sits is asked only to tell its runner among several: with none to
+    /// tell, nothing is asked.
+    #[test]
+    fn ollama_is_not_asked_where_its_models_sit_when_it_runs_no_runner() {
+        let (address, shown) = stand_in(5, Duration::ZERO);
+        let report = report(address, &[std::process::id()], &[]).unwrap();
+        assert_eq!(report.loaded.len(), 5);
+        assert_eq!(shown.load(Ordering::SeqCst), 0);
+    }
+
+    /// However many models it lists, asking where each sits takes as long as one answer may.
+    #[test]
+    fn asking_where_its_models_sit_takes_no_longer_than_one_answer_may() {
+        // A runner as Ollama starts one: its command names a model's file.
+        let mut runner = Command::new("sh")
+            .args(["-c", "sleep 30; :", "--model", "/m/a"])
+            .spawn()
+            .unwrap();
+        let (address, shown) = stand_in(8, Duration::from_millis(300));
+        let asked = Instant::now();
+        let report = report(address, &[std::process::id(), runner.id()], &[]);
+        let took = asked.elapsed();
+        runner.kill().unwrap();
+        runner.wait().unwrap();
+        assert_eq!(report.unwrap().loaded.len(), 8);
+        assert!(took < Duration::from_millis(1500), "took {took:?}");
+        assert!(shown.load(Ordering::SeqCst) < 8);
     }
 }

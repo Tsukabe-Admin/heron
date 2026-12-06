@@ -883,7 +883,7 @@ impl App {
                 let live_keys: HashSet<(u32, u64)> = self
                     .things()
                     .iter()
-                    .filter_map(|item| tell_view::agent(item).map(|agent| tell_view::typing_key(item, &agent)))
+                    .filter_map(|item| tell_view::agent(item).map(|agent| tell_view::typing_key(&agent)))
                     .collect();
                 self.tern_typing.retain(|key, _| live_keys.contains(key));
                 self.tern_typing_pending.retain(|key| live_keys.contains(key));
@@ -2093,8 +2093,16 @@ impl App {
         self.sight.as_ref().map_or(&[], |sight| &sight.items)
     }
 
+    /// The item `key` names: by its id; else a sandbox by its bare name, as the action log names
+    /// one; else anything by its name, as `heron <name>` does. An agent's name is its terminal's
+    /// title, which the agent can set to anything, a sandbox's name or another item's id too.
     fn find(&self, key: &str) -> Option<&Item> {
-        self.things().iter().find(|item| item.id == key || item.name == key)
+        let things = self.things();
+        let sandbox = |item: &&Item| matches!(&item.ending, Some(Ending::Sandbox { name }) if name == key);
+        let by_id = things.iter().find(|item| item.id == key);
+        by_id
+            .or_else(|| things.iter().find(sandbox))
+            .or_else(|| things.iter().find(|item| item.name == key))
     }
 
     fn open_thing(&self) -> Option<&Item> {
@@ -5894,6 +5902,53 @@ mod tests {
         let _ = app.update(Message::View((Want::Cards, Seen::Lines(Vec::new()))));
         let _ = app.update(Message::Close);
         assert!(app.seen.is_empty() && app.open.is_none());
+    }
+
+    /// An agent's name is its terminal's title, which the agent can set to anything: a
+    /// sandbox's name, or another agent's id. What is opened by id is that item, and what the
+    /// action log opens by a sandbox's bare name is that sandbox.
+    #[test]
+    fn an_item_is_found_by_its_id_and_a_sandbox_by_its_name_before_an_agent_titled_so() {
+        let agent = |pid: u32, name: &str| Item {
+            id: format!("process:{pid}"),
+            source: Source::Process,
+            kind: Kind::Agent,
+            isolation: Isolation::Process,
+            name: name.to_owned(),
+            detail: Detail::Agent {
+                state_file: None,
+                harness: "claude".to_owned(),
+                pid,
+                folder: None,
+                pane: Some(u64::from(pid)),
+                session_file: None,
+                last_deed: None,
+                helpers: Vec::new(),
+                asks: Vec::new(),
+                worker: None,
+            },
+            ending: None,
+            ..sandbox("debian-13-abc123")
+        };
+        let mut app = App::new(None, Mode::LightGrey);
+        // In the wall's order: agents first.
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![
+                agent(300, "debian-13-abc123"),
+                agent(301, "process:302"),
+                agent(302, "✳ Fix the parser"),
+                sandbox("debian-13-abc123"),
+            ],
+            ..Sight::default()
+        })));
+        let found = |key: &str| app.find(key).map(|item| item.id.clone());
+        assert_eq!(
+            found("debian-13-abc123").as_deref(),
+            Some("incus:ai-sandbox/debian-13-abc123")
+        );
+        assert_eq!(found("process:302").as_deref(), Some("process:302"));
+        // `heron <name>` opens anything by its name.
+        assert_eq!(found("✳ Fix the parser").as_deref(), Some("process:302"));
     }
 
     /// A question is listed above the wall; its view holds the form, an answer that keeps
