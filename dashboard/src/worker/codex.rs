@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::{Order, Out, Phase, Report, Speaker, questions};
+use super::{Order, Out, Phase, Report, Speaker, questions, trust::Trust};
 use crate::model::{Ask, Prompt};
 
 /// The answers to a request to run a command or change files, and what Codex is told for each.
@@ -18,12 +18,22 @@ const DECISIONS: [(&str, &str); 3] = [
     ("Yes, for the rest of this session", "acceptForSession"),
     ("No", "decline"),
 ];
+/// What the user is told when Codex does not trust the folder, and so works read-only.
+const UNTRUSTED: &str = "Codex does not trust this folder yet, so it works read-only and asks before each change; to \
+                         let it work freely, run `codex` in this folder in a terminal once and say you trust it.";
+/// The same for a folder Codex does not ask about, as it is not a git repository.
+const NO_PROJECT: &str = "Codex does not trust this folder, and asks about one only in a git repository, so it works \
+                          read-only and asks before each change; to let it work freely, run `git init` in this folder, \
+                          then `codex` in it in a terminal once and say you trust it.";
 
 pub struct Codex {
     folder: String,
     model: Option<String>,
     /// Added to its instructions: that it works in a copy of a git project, for one.
     note: Option<String>,
+    /// Reads whether Codex trusts the folder (`worker::trust`): just before its thread starts,
+    /// so that what has come into the folder since the keeper started counts.
+    trust: Box<dyn Fn() -> Trust + Send>,
     task: String,
     /// The id of the next request of the keeper's own, and what those not answered yet were for.
     next: u64,
@@ -69,11 +79,12 @@ fn ask_id(rpc: &Value) -> String {
 }
 
 impl Codex {
-    pub fn new(folder: &str, model: Option<&str>, note: Option<&str>) -> Self {
+    pub fn new(folder: &str, model: Option<&str>, note: Option<&str>, trust: Box<dyn Fn() -> Trust + Send>) -> Self {
         Self {
             folder: folder.to_owned(),
             model: model.map(str::to_owned),
             note: note.map(str::to_owned),
+            trust,
             task: String::new(),
             next: 0,
             pending: HashMap::new(),
@@ -118,8 +129,19 @@ impl Codex {
                         "Codex is not logged in: run `codex login` in a terminal.".to_owned(),
                     )];
                 }
-                let mut params = json!({"cwd": self.folder, "approvalPolicy": "on-request",
-                    "sandbox": "workspace-write"});
+                // Asked for workspace-write in a folder it does not trust, Codex trusts it for good and at
+                // once runs what the folder configures for it (`.codex/config.toml`: MCP servers, hooks),
+                // which in a terminal it asks first. Read-only grants nothing and runs none of it: each
+                // change it wants then comes as a question.
+                let (sandbox, why) = match (self.trust)() {
+                    Trust::Trusted => ("workspace-write", None),
+                    Trust::Untrusted => ("read-only", Some(UNTRUSTED)),
+                    Trust::NoProject => ("read-only", Some(NO_PROJECT)),
+                };
+                if let Some(why) = why {
+                    report.said = Some(why.to_owned());
+                }
+                let mut params = json!({"cwd": self.folder, "approvalPolicy": "on-request", "sandbox": sandbox});
                 if let Some(model) = &self.model {
                     params["model"] = model.clone().into();
                 }
@@ -448,11 +470,45 @@ impl Speaker for Codex {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
+
     use crate::worker::tests::{lines, reply, report};
 
     fn codex() -> Codex {
-        Codex::new("/tmp/w", Some("qwen3:8b"), None)
+        Codex::new("/tmp/w", Some("qwen3:8b"), None, Box::new(|| Trust::Trusted))
+    }
+
+    /// In a folder Codex does not trust, its thread starts read-only, which makes it trust
+    /// nothing and run nothing of the folder's, and the user is told why and what to do. Trust
+    /// is read just before the thread starts: what the folder is then counts.
+    #[test]
+    fn in_a_folder_codex_does_not_trust_its_thread_starts_read_only_and_it_says_why() {
+        for (trust, sandbox, why) in [
+            (Trust::Trusted, "workspace-write", None),
+            (Trust::Untrusted, "read-only", Some(UNTRUSTED)),
+            (Trust::NoProject, "read-only", Some(NO_PROJECT)),
+        ] {
+            let now = Arc::new(Mutex::new(Trust::Trusted));
+            let read = Arc::clone(&now);
+            let trusts = Box::new(move || *read.lock().unwrap());
+            let (mut codex, mut report) = (Codex::new("/tmp/w", Some("qwen3:8b"), None, trusts), report());
+            codex.open("say hi", &mut report, 100);
+            codex.hear(&json!({"id": 1, "result": {}}), &mut report, 101);
+            *now.lock().unwrap() = trust;
+            let sent = lines(&codex.hear(
+                &json!({"id": 2, "result": {"account": null, "requiresOpenaiAuth": false}}),
+                &mut report,
+                102,
+            ));
+            assert_eq!(sent[0]["method"], "thread/start");
+            assert_eq!(
+                sent[0]["params"],
+                json!({"cwd": "/tmp/w", "model": "qwen3:8b", "approvalPolicy": "on-request", "sandbox": sandbox})
+            );
+            assert_eq!(report.said.as_deref(), why);
+        }
     }
 
     /// The handshake as `codex app-server` 0.171.0 answered it on 2026-11-23, then a turn with a

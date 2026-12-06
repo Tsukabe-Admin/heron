@@ -16,6 +16,7 @@ mod codex;
 mod omp;
 mod opencode;
 pub mod questions;
+pub mod trust;
 
 use std::{
     fs::{self, DirBuilder},

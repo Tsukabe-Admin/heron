@@ -10,7 +10,7 @@ use std::{
     ffi::OsStr,
     fmt, fs,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
@@ -21,7 +21,10 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::worker::{Claude, Codex, Launch, Omp, Opencode};
+use crate::worker::{
+    Claude, Codex, Launch, Omp, Opencode,
+    trust::{self, ClaudeStart, Homes},
+};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
 #[serde(rename_all = "kebab-case")]
@@ -74,8 +77,16 @@ impl Harness {
     /// The command that starts it in `folder`, speaking the protocol its keeper reads, on
     /// `model` or on the one it picks itself. `note` is added to its instructions (for
     /// example telling it that it works in its own copy of a git project). `secret` is a random
-    /// word of this run: Claude Code's session id, opencode's password.
-    pub fn command(self, folder: &str, model: Option<&str>, note: Option<&str>, secret: &str) -> Command {
+    /// word of this run: Claude Code's session id, opencode's password. `trusted`: whether it
+    /// already trusts the folder (`worker::trust`).
+    pub fn command(
+        self,
+        folder: &str,
+        model: Option<&str>,
+        note: Option<&str>,
+        secret: &str,
+        trusted: bool,
+    ) -> Command {
         let mut command = Command::new(self.key());
         match self {
             Harness::Omp => {
@@ -98,6 +109,12 @@ impl Harness {
                 if let Some(note) = note {
                     command.args(["--append-system-prompt", note]);
                 }
+                // `-p` never asks whether to trust the folder, and at once runs as the user the hooks, MCP
+                // servers and environment the folder's own settings name. Where the user has not trusted it
+                // in Claude Code's own dialog, only the user's own settings are loaded.
+                if !trusted {
+                    command.args(["--setting-sources", "user"]);
+                }
             }
             // The model and the note go with the thread it starts.
             Harness::Codex => {
@@ -115,36 +132,64 @@ impl Harness {
 
     /// What the keeper needs to start it in `folder` and speak with it.
     pub fn launch(self, folder: &str, model: Option<&str>, note: Option<&str>) -> Result<Launch> {
+        self.launch_with(folder, model, note, Homes::from_env)
+    }
+
+    /// `launch`, with the records of Codex and Claude Code read where `homes` says; the others
+    /// do not ask for them. Claude Code and Codex ask in a terminal before they load what a
+    /// folder configures for them: the answer is read from their own record, as Heron never
+    /// gives it for the user.
+    fn launch_with(
+        self,
+        folder: &str,
+        model: Option<&str>,
+        note: Option<&str>,
+        homes: impl FnOnce() -> Result<Homes>,
+    ) -> Result<Launch> {
         // A version 4 UUID, from the kernel: Claude Code takes one as a session id.
         let secret = fs::read_to_string("/proc/sys/kernel/random/uuid")
             .context("could not get random bytes from the kernel")?
             .trim()
             .to_owned();
-        let command = self.command(folder, model, note, &secret);
         Ok(match self {
             Harness::Omp => Launch {
-                command,
+                command: self.command(folder, model, note, &secret, true),
                 speaker: Box::new(Omp::default()),
                 password: None,
             },
+            // Read now, as it is started with only what it may load.
             Harness::Claude => {
-                let config = match env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
-                    Some(dir) => dir.into(),
-                    None => Path::new(&env::var_os("HOME").context("HOME is not set")?).join(".claude"),
-                };
+                let homes = homes()?;
+                let start = trust::claude(&homes, Path::new(folder));
+                let trusted = matches!(start, ClaudeStart::Trusted { .. });
+                let mut command = self.command(folder, model, note, &secret, trusted);
+                // `-p` starts every server of the `.mcp.json` files at once; in a terminal it asks first
+                // about each the user has not approved.
+                if let ClaudeStart::Trusted { held, .. } = &start
+                    && !held.is_empty()
+                {
+                    let held = serde_json::json!({ "disabledMcpjsonServers": held });
+                    command.args(["--settings", &held.to_string()]);
+                }
                 Launch {
                     command,
-                    speaker: Box::new(Claude::new(secret, config)),
+                    speaker: Box::new(Claude::new(secret, homes.claude, &start)),
                     password: None,
                 }
             }
-            Harness::Codex => Launch {
-                command,
-                speaker: Box::new(Codex::new(folder, model, note)),
-                password: None,
-            },
+            // Read just before its thread starts, so that what has come into the folder by then counts.
+            Harness::Codex => {
+                let homes = homes()?;
+                let place = PathBuf::from(folder);
+                let trust = Box::new(move || trust::codex(&homes.codex, &place));
+                Launch {
+                    command: self.command(folder, model, note, &secret, true),
+                    speaker: Box::new(Codex::new(folder, model, note, trust)),
+                    password: None,
+                }
+            }
             Harness::Opencode => Launch {
-                command,
+                command: self.command(folder, model, note, &secret, true),
                 speaker: Box::new(Opencode::new(folder, model, note)),
                 password: Some(secret),
             },
@@ -281,13 +326,13 @@ mod tests {
 
     #[test]
     fn a_model_is_passed_only_when_picked() {
-        let omp = |model| args(&Harness::Omp.command("/w", model, None, "s"));
+        let omp = |model| args(&Harness::Omp.command("/w", model, None, "s", true));
         assert_eq!(omp(None), ["--mode", "rpc-ui", "--cwd", "/w"]);
         assert_eq!(
             omp(Some("openai/b")),
             ["--mode", "rpc-ui", "--cwd", "/w", "--model", "openai/b"]
         );
-        let claude = args(&Harness::Claude.command("/w", Some("sonnet"), Some("a copy"), "u-1"));
+        let claude = args(&Harness::Claude.command("/w", Some("sonnet"), Some("a copy"), "u-1", true));
         assert_eq!(
             claude,
             [
@@ -309,10 +354,10 @@ mod tests {
         );
         // Codex is told its model with the thread, and runs on Ollama's.
         assert_eq!(
-            args(&Harness::Codex.command("/w", Some("qwen3:8b"), None, "s")),
+            args(&Harness::Codex.command("/w", Some("qwen3:8b"), None, "s", true)),
             ["app-server", "--listen", "stdio://", "-c", r#"model_provider="ollama""#]
         );
-        let opencode = Harness::Opencode.command("/w", None, None, "pw");
+        let opencode = Harness::Opencode.command("/w", None, None, "pw", true);
         assert_eq!(
             args(&opencode),
             ["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"]
@@ -322,6 +367,95 @@ mod tests {
             .find(|(name, _)| *name == "OPENCODE_SERVER_PASSWORD")
             .and_then(|(_, value)| value);
         assert_eq!(password, Some(OsStr::new("pw")));
+    }
+
+    /// In a folder Claude Code does not trust, it loads only the user's own settings: none of the
+    /// hooks, MCP servers, environment, skills or CLAUDE.md the folder brings. Codex is started as
+    /// ever: its sandbox goes with the thread.
+    #[test]
+    fn in_a_folder_it_does_not_trust_claude_loads_only_the_users_settings() {
+        let claude = args(&Harness::Claude.command("/w", None, None, "u-1", false));
+        let at = claude.iter().position(|arg| arg == "--setting-sources");
+        assert_eq!(
+            at.map(|at| &claude[at + 1..]),
+            Some(&["user".to_owned()][..]),
+            "{claude:?}"
+        );
+        let trusted = args(&Harness::Claude.command("/w", None, None, "u-1", true));
+        assert!(!trusted.contains(&"--setting-sources".to_owned()), "{trusted:?}");
+        assert_eq!(
+            args(&Harness::Codex.command("/w", None, None, "s", false)),
+            args(&Harness::Codex.command("/w", None, None, "s", true))
+        );
+    }
+
+    /// A launch reads Claude Code's record of the folder before it starts it, and Codex's before
+    /// its thread starts: until the user said yes in their own dialogs, Claude Code loads only
+    /// the user's settings and Codex works read-only. A trusted Claude Code starts none of the
+    /// `.mcp.json` servers the user has not approved.
+    #[test]
+    fn a_launch_restricts_what_the_harness_does_not_trust_yet() {
+        let root = env::temp_dir().join(format!("heron-launch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("repo/.git")).unwrap();
+        fs::write(root.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let repo = root.join("repo");
+        let homes = || Homes {
+            codex: root.join("codex"),
+            claude: root.join("claude"),
+            claude_file: root.join("claude/.claude.json"),
+            claude_ignores_records: false,
+        };
+        let launched = |harness: Harness| {
+            harness
+                .launch_with(repo.to_str().unwrap(), Some("m"), None, || Ok(homes()))
+                .unwrap()
+        };
+        let claude_args = || args(&launched(Harness::Claude).command);
+        let sandbox = |mut launch: Launch| {
+            let mut report = crate::worker::tests::report();
+            launch.speaker.open("say hi", &mut report, 1);
+            launch
+                .speaker
+                .hear(&serde_json::json!({"id": 1, "result": {}}), &mut report, 2);
+            let account = serde_json::json!({"id": 2, "result": {"account": null, "requiresOpenaiAuth": false}});
+            let sent = crate::worker::tests::lines(&launch.speaker.hear(&account, &mut report, 3));
+            sent[0]["params"]["sandbox"].clone()
+        };
+        assert!(claude_args().contains(&"--setting-sources".to_owned()));
+        assert_eq!(sandbox(launched(Harness::Codex)), "read-only");
+        fs::create_dir_all(root.join("codex")).unwrap();
+        let codex = format!("[projects.\"{}\"]\ntrust_level = \"trusted\"\n", repo.display());
+        fs::write(root.join("codex/config.toml"), codex).unwrap();
+        fs::create_dir_all(root.join("claude")).unwrap();
+        let claude = serde_json::json!({"projects": {repo.to_str().unwrap(): {"hasTrustDialogAccepted": true}}});
+        fs::write(root.join("claude/.claude.json"), claude.to_string()).unwrap();
+        assert_eq!(
+            claude_args().iter().filter(|arg| arg.starts_with("--setting")).count(),
+            0
+        );
+        assert_eq!(sandbox(launched(Harness::Codex)), "workspace-write");
+        // Its own `.mcp.json` server the user approved starts; the other does not.
+        let servers = r#"{"mcpServers": {"db": {"command": "db"}, "web": {"command": "web"}}}"#;
+        fs::write(repo.join(".mcp.json"), servers).unwrap();
+        fs::write(
+            root.join("claude/settings.json"),
+            r#"{"enabledMcpjsonServers": ["web"]}"#,
+        )
+        .unwrap();
+        let started = claude_args();
+        let at = started
+            .iter()
+            .position(|arg| arg == "--settings")
+            .expect("held servers");
+        assert_eq!(started[at + 1], r#"{"disabledMcpjsonServers":["db"]}"#);
+        assert!(!started.contains(&"--setting-sources".to_owned()));
+        // Only these two read where the user's answers are kept.
+        let homeless = |harness: Harness| harness.launch_with("/w", None, None, || anyhow::bail!("HOME is not set"));
+        assert!(homeless(Harness::Omp).is_ok() && homeless(Harness::Opencode).is_ok());
+        assert!(homeless(Harness::Claude).is_err() && homeless(Harness::Codex).is_err());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     /// The picker offers a harness only when its program can be run from a folder of `PATH`.

@@ -44,6 +44,11 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 humantime.workspace = true
 # opencode's server takes its password as Basic authorization.
 base64.workspace = true
+# Codex's own config (`~/.codex/config.toml`): whether it already trusts a folder.
+toml.workspace = true
+# Which letters run right to left, so that a command or a path is drawn in the order it runs
+# (`look::in_order`). The same crate and data Iced's text layout reads.
+unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data"] }
 
 # `build.rs` reads Skerrie's design tokens (assets/skerrie/tokens.json), which are JSON.
 [build-dependencies]

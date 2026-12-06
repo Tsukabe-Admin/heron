@@ -1127,6 +1127,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml",
+ "unicode-bidi",
  "wgpu",
 ]
 

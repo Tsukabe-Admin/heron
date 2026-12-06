@@ -18,7 +18,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::{Order, Out, Phase, Report, Speaker, questions};
+use super::{Order, Out, Phase, Report, Speaker, questions, trust::ClaudeStart};
 use crate::model::{Ask, Prompt};
 
 /// The answers to its request to use a tool. A third, which also takes the rules it suggests,
@@ -31,12 +31,20 @@ const LONGEST: usize = 200;
 const LISTING: Duration = Duration::from_secs(30);
 /// Its settings while it lists its models: none of the user's hooks run.
 const NO_HOOKS: &str = r#"{"disableAllHooks":true}"#;
+/// What the user is told when Claude Code does not trust the folder, and so runs without what
+/// the folder configures for it.
+const UNTRUSTED: &str = "Claude Code does not trust this folder yet, so it runs without the folder's own settings, \
+                         hooks, MCP servers, skills and CLAUDE.md; to let it use them, run `claude` in this folder in \
+                         a terminal once and say you trust it.";
 
 pub struct Claude {
     /// The session id it is started with, which names its transcript.
     session: String,
     /// Where it keeps its settings and transcripts: `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
     config: PathBuf,
+    /// What the user is told at the start about how it was started in the folder
+    /// (`worker::trust`), when it was not as ever.
+    told: Option<String>,
     task: String,
     /// What each open question was asked with, by the request's id.
     asks: HashMap<String, Asked>,
@@ -58,10 +66,12 @@ enum Kind {
 }
 
 impl Claude {
-    pub fn new(session: String, config: PathBuf) -> Self {
+    pub fn new(session: String, config: PathBuf, start: &ClaudeStart) -> Self {
+        let told = told(start, &config.join("settings.json"));
         Self {
             session,
             config,
+            told,
             task: String::new(),
             asks: HashMap::new(),
             sent: 0,
@@ -122,6 +132,32 @@ impl Claude {
             prompt,
         });
         Vec::new()
+    }
+}
+
+/// What the user is told of how Claude Code was started, `start`; `settings` are the user's own.
+fn told(start: &ClaudeStart, settings: &Path) -> Option<String> {
+    match start {
+        ClaudeStart::Untrusted => Some(UNTRUSTED.to_owned()),
+        ClaudeStart::Unreadable(file) => Some(format!(
+            "Claude Code runs without the folder's own settings, hooks, MCP servers, skills and CLAUDE.md, as Heron \
+             could not read {} to tell which MCP servers it would start; it starts as usual once that file is valid \
+             JSON.",
+            file.display()
+        )),
+        ClaudeStart::Trusted { held, .. } if held.is_empty() => None,
+        ClaudeStart::Trusted { held, own: true } => Some(format!(
+            "Claude Code started without the MCP servers of `.mcp.json` you have not approved ({}); to use them, run \
+             `claude` in this folder in a terminal once and say to use them.",
+            held.join(", ")
+        )),
+        ClaudeStart::Trusted { held, own: false } => Some(format!(
+            "Claude Code started without the MCP servers of `.mcp.json` you have not approved ({}); to use them, add \
+             them to `enabledMcpjsonServers` in {}, as Claude Code keeps an approval given in this folder for one \
+             session only.",
+            held.join(", "),
+            settings.display()
+        )),
     }
 }
 
@@ -230,8 +266,11 @@ fn approval(request: &Value) -> String {
 }
 
 impl Speaker for Claude {
-    fn open(&mut self, task: &str, _: &mut Report, _: u64) -> Vec<Out> {
+    fn open(&mut self, task: &str, report: &mut Report, _: u64) -> Vec<Out> {
         self.task = task.to_owned();
+        if let Some(told) = &self.told {
+            report.said = Some(told.clone());
+        }
         vec![Out::Line(
             json!({"type": "control_request", "request_id": "init", "request": {"subtype": "initialize"}}),
         )]
@@ -357,7 +396,8 @@ pub fn models() -> Result<Vec<String>> {
 }
 
 /// The models `command`, a `claude`, lists when it starts, with none of the user's hooks: what
-/// they run when a session starts is not for a list.
+/// they run when a session starts is not for a list. It starts in the temporary folder, which any
+/// program on this computer may write to: nothing a folder configures for it is loaded there.
 fn listed_by(mut command: Command) -> Result<Vec<String>> {
     command
         .args([
@@ -369,7 +409,7 @@ fn listed_by(mut command: Command) -> Result<Vec<String>> {
             "--verbose",
         ])
         .args(["--permission-prompt-tool", "stdio", "--no-session-persistence"])
-        .args(["--settings", NO_HOOKS])
+        .args(["--settings", NO_HOOKS, "--setting-sources", "user"])
         .current_dir(std::env::temp_dir());
     let asked = json!({"type": "control_request", "request_id": "init", "request": {"subtype": "initialize"}});
     let printed = run(command, &format!("{asked}\n"), LISTING).context("could not run claude")?;
@@ -447,7 +487,48 @@ mod tests {
     use crate::worker::tests::{lines, reply, report};
 
     fn claude(config: &Path) -> Claude {
-        Claude::new("0b7e5a4e-1f2c-4c38-9a8e-5d1b2c3d4e5f".to_owned(), config.to_owned())
+        Claude::new(
+            "0b7e5a4e-1f2c-4c38-9a8e-5d1b2c3d4e5f".to_owned(),
+            config.to_owned(),
+            &ClaudeStart::Trusted {
+                held: Vec::new(),
+                own: true,
+            },
+        )
+    }
+
+    /// In a folder Claude Code does not trust, the user is told why it runs without what the
+    /// folder configures, and what to do; so too when an `.mcp.json` server they have not
+    /// approved was held back. Where it starts as ever, nothing is said.
+    #[test]
+    fn how_claude_was_started_in_the_folder_is_said_with_what_to_do() {
+        let said = |start: ClaudeStart| {
+            let mut report = report();
+            let opened = lines(&Claude::new("s".to_owned(), "/c".into(), &start).open("say hi", &mut report, 100));
+            assert_eq!(opened[0]["request"]["subtype"], "initialize");
+            report.said
+        };
+        assert_eq!(said(ClaudeStart::Untrusted).as_deref(), Some(UNTRUSTED));
+        let unread = said(ClaudeStart::Unreadable("/p/.mcp.json".into())).unwrap();
+        assert!(unread.contains("could not read /p/.mcp.json"), "{unread}");
+        let held = |own| {
+            said(ClaudeStart::Trusted {
+                held: vec!["db".to_owned(), "web".to_owned()],
+                own,
+            })
+            .unwrap()
+        };
+        assert!(
+            held(true).contains("(db, web); to use them, run `claude` in this folder"),
+            "{}",
+            held(true)
+        );
+        assert!(
+            held(false).contains("(db, web); to use them, add them to `enabledMcpjsonServers` in /c/settings.json")
+        );
+        let mut report = self::report();
+        claude(Path::new("/nowhere")).open("say hi", &mut report, 100);
+        assert_eq!(report.said, None);
     }
 
     /// The frames of a turn with a request to run a command, as Claude Code prints them.
@@ -696,9 +777,10 @@ mod tests {
     }
 
     /// Listing its models starts a `claude` (here a stand-in that writes down how it was
-    /// started) with all of the user's hooks off, so that none runs for a list.
+    /// started) with all of the user's hooks off, so that none runs for a list, and without the
+    /// settings of the temporary folder it starts in.
     #[test]
-    fn listing_its_models_runs_none_of_the_users_hooks() {
+    fn listing_its_models_runs_none_of_the_users_hooks_nor_the_folders_settings() {
         let log = std::env::temp_dir().join(format!("heron-claude-models-{}.log", std::process::id()));
         let mut claude = Command::new("sh");
         claude
@@ -716,6 +798,7 @@ mod tests {
             started.contains("\n--settings\n{\"disableAllHooks\":true}\n"),
             "{started}"
         );
+        assert!(started.contains("\n--setting-sources\nuser\n"), "{started}");
     }
 
     /// The answer to `initialize` of a real run (Claude Code 2.1.328, 2026-11-23), shortened.
