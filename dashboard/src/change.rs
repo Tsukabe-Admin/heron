@@ -309,23 +309,14 @@ pub fn power(sandbox: &str, power: Power) -> Result<String> {
 }
 
 /// Copies the file `path` of the sandbox `sandbox` into `~/Downloads/heron/<sandbox>/`, never
-/// over a file there, and says where it went.
+/// over a file there, and says where it went. A file too large or too slow to come is refused
+/// (see `incus::file_copy`).
 pub fn copy_out(sandbox: &str, path: &str) -> Result<String> {
     logged("copy_out", sandbox, &format!("copy {path} to Downloads"), || {
         let home = std::env::var_os("HOME").context("HOME is not set")?;
         let folder = PathBuf::from(home).join("Downloads/heron").join(sandbox);
         let placed = copy_to(&folder, path, |to| {
-            let to = to.to_str().context("the Downloads folder's path is not text")?;
-            let out = Command::new("incus")
-                .args(incus::pull_line(sandbox, path, to)?)
-                .stdin(Stdio::null())
-                .output()
-                .context("could not run `incus`")?;
-            if !out.status.success() {
-                let said = String::from_utf8_lossy(&out.stderr);
-                bail!("{}", said.trim().trim_start_matches("Error: "));
-            }
-            Ok(())
+            runtime()?.block_on(incus::file_copy(sandbox, path, to))
         })?;
         Ok(format!("Copied to {}.", look::short_path(&placed.to_string_lossy())))
     })

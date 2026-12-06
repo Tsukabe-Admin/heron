@@ -26,7 +26,10 @@ something, Heron turns its card yellow and tells your desktop.
 - **Studio.** The same agents as little pixel people at desks in an office.
 - **Sandboxes for agents (optional).** `heron-server` is an MCP server (the way AI agents are
   given extra tools) that hands an agent throwaway Incus machines to run code in, with no network,
-  only the web sites you allow, or, after asking you, the whole internet.
+  only the web sites you allow, or, after asking you, the whole internet. A container sandbox
+  (`debian-13`) shares this PC's kernel: given a network, its root can hold up this PC's own
+  network settings for minutes. For code you do not trust at all, use the virtual machine,
+  `debian-13-vm`.
 
 | Dark mode | A sandbox asks to reach a web site |
 | --- | --- |

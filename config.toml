@@ -20,7 +20,7 @@ stop_after_minutes = 30
 
 # Templates. An AI agent picks one of these by name and cannot change the values.
 [templates.debian-13]
-description = "Debian 13 Linux, root shell. Starts in about 2 seconds. The usual choice."
+description = "Debian 13 Linux in a container, root shell. Starts in about 2 seconds. The usual choice. With no network, programs cannot make a network namespace of their own: run Chromium with --no-sandbox (Playwright does), bwrap with --share-net, and ping does not work. A container shares this PC's kernel: given a network, its root can hold up this PC's own network settings for minutes. For code you do not trust at all, use debian-13-vm."
 kind = "container"
 image = "images:debian/13"
 # The command line that runs one command from the AI: {secs} is replaced by the time limit

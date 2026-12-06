@@ -9,6 +9,8 @@ use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsStr,
     fmt::Write as _,
+    io::Write,
+    path::Path,
     process::Stdio,
     task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -27,6 +29,7 @@ pub const PROJECT: &str = "ai-sandbox";
 const INTERNET_PROFILE: &str = "internet";
 const SITES_PROFILE: &str = "sites";
 const AGENT_DISC_PROFILE: &str = "agent-disc";
+const OFFLINE_CONTAINER_PROFILE: &str = "offline-container";
 /// The bridge of "sites" sandboxes, whose only way out is Heron's site filter. `setup-incus.sh`
 /// makes it, with sudo; until then a "sites" sandbox cannot be made.
 pub const SITES_BRIDGE: &str = "heronbr1";
@@ -48,9 +51,18 @@ pub const IDLE_STOP: &str = "idle_stop";
 /// Profiles are rewritten from these on every spawn, so this file is their single source.
 /// A sandbox gets `default` only (no network card at all) unless it asked for a network:
 /// `internet` for the whole internet, `sites` for named sites through Heron's site filter.
-/// It gets `agent-disc` when its template says the guest takes the Incus agent from a disc.
+/// It gets `agent-disc` when its template says the guest takes the Incus agent from a disc,
+/// and `offline-container` when it is a container with no network.
+///
+/// `default` gives the guest no Incus API (`/dev/incus`): Heron uses nothing from it, and
+/// through it the guest's root could read what Heron notes on the sandbox (who started it, the
+/// task, the Tern pane) and call itself "Ready", which Incus then says in place of "Running".
+/// In a virtual machine the key only tells the Incus agent not to serve it; commands, files and
+/// state go over the agent's own channel.
 const DEFAULT_PROFILE_YAML: &str = "\
 description: Managed by Heron. Root disk only, no network.
+config:
+  security.guestapi: \"false\"
 devices:
   root:
     path: /
@@ -83,10 +95,40 @@ devices:
     source: agent:config
     type: disk
 ";
-const PROFILES: [(&str, &str); 3] = [
+/// A container shares this PC's kernel, and in it the one lock that every change to any
+/// network takes, the host's own included. With power over its own network (`net_admin`), a
+/// guest that gives itself a hundred thousand addresses holds that lock for minutes: `ip`,
+/// NetworkManager and Incus wait on it, and go on waiting for minutes after the sandbox is
+/// deleted. A container with no network needs no such power, so it has none (`net_raw` with
+/// it), and cannot make a new network of its own either, where a new user namespace would give
+/// that power back: `unshare` and `clone` with `CLONE_NEWNET` (0x40000000) and `setns` into a
+/// network namespace (or into a namespace of any kind, 0) are refused; `clone3`, whose flags
+/// sit where the filter cannot look, says it does not exist, so that the C library falls back
+/// to `clone`. Without the power the guest's systemd cannot bring up its loopback either, so
+/// LXC does, before the power is taken (the `empty` network; 99 stays clear of the numbers
+/// Incus gives network cards). A container with a network keeps its power, which it needs to
+/// take its address by DHCP; only a virtual machine, with a kernel of its own, takes that lock
+/// away from the host.
+const OFFLINE_CONTAINER_PROFILE_YAML: &str = "\
+description: Managed by Heron. A container with no network; no power over networks.
+config:
+  raw.lxc: |
+    lxc.net.99.type = empty
+    lxc.net.99.name = lo
+    lxc.net.99.flags = up
+    lxc.cap.drop = net_admin net_raw
+  security.syscalls.deny: |
+    unshare errno 1 [0,1073741824,SCMP_CMP_MASKED_EQ,1073741824]
+    clone errno 1 [0,1073741824,SCMP_CMP_MASKED_EQ,1073741824]
+    clone3 errno 38
+    setns errno 1 [1,1073741824,SCMP_CMP_MASKED_EQ,1073741824]
+    setns errno 1 [1,0,SCMP_CMP_EQ]
+";
+const PROFILES: [(&str, &str); 4] = [
     ("default", DEFAULT_PROFILE_YAML),
     (INTERNET_PROFILE, INTERNET_PROFILE_YAML),
     (AGENT_DISC_PROFILE, AGENT_DISC_PROFILE_YAML),
+    (OFFLINE_CONTAINER_PROFILE, OFFLINE_CONTAINER_PROFILE_YAML),
 ];
 
 /// The profiles to write: the `sites` one only when its bridge exists, since a profile that
@@ -644,8 +686,9 @@ impl Instance {
         self.config.get(KEY_TASK).map(String::as_str)
     }
 
+    /// Running, or "Ready", which Incus says in its place once the guest calls itself so.
     pub fn is_running(&self) -> bool {
-        self.status == "Running"
+        matches!(self.status.as_str(), "Running" | "Ready")
     }
 
     /// Paused, which Incus calls frozen: nothing in it runs, and it keeps its memory.
@@ -691,7 +734,15 @@ impl Instance {
     }
 
     /// Its IPv4 address on a network of its own, not its loopback: where this PC reaches it.
+    /// A sandbox made with no network has none, whatever its guest gives itself.
     pub fn address(&self) -> Option<&str> {
+        if self
+            .config
+            .get(KEY_NETWORK)
+            .is_some_and(|word| word == Network::None.word())
+        {
+            return None;
+        }
         let nics = self.state.as_ref()?.network.as_ref()?;
         let by_hwaddr = self.eth0_hwaddr().filter(|mac| !mac.is_empty()).and_then(|mac| {
             nics.iter()
@@ -1035,6 +1086,13 @@ pub async fn list_with_snapshots() -> Result<Vec<Instance>> {
     Ok(sandboxes)
 }
 
+/// The snapshots of `sandbox`, read on their own. An error when they cannot be read, where
+/// `list_with_snapshots` lists a sandbox without them: what counts them must not take that for none.
+pub async fn snapshots_of(sandbox: &Instance) -> Result<Vec<Snapshot>> {
+    let json = answer(&part_line(sandbox, "snapshots?recursion=1"), ADMIN, PART_TIME).await?;
+    serde_json::from_str(&json).context("unexpected list of snapshots from Incus")
+}
+
 /// Every instance in every Incus project, for the dashboard. Read only. One that is in `known`,
 /// an earlier list, keeps the snapshots it had there; those of the others are read.
 pub async fn list_everything(known: &[Instance]) -> Result<Vec<Instance>> {
@@ -1318,6 +1376,9 @@ fn launch_args(id: &str, making: &Making<'_>, now: u64) -> Vec<String> {
         args.extend(["--profile".into(), AGENT_DISC_PROFILE.into()]);
     }
     match making.network {
+        Network::None if template.kind == Kind::Container => {
+            args.extend(["--profile".into(), OFFLINE_CONTAINER_PROFILE.into()]);
+        }
         Network::None => {}
         Network::Sites => args.extend(["--profile".into(), SITES_PROFILE.into()]),
         Network::Internet => args.extend(["--profile".into(), INTERNET_PROFILE.into()]),
@@ -1446,6 +1507,98 @@ pub async fn file_push(id: &str, path: &str, content: &[u8]) -> Result<()> {
     let args = ["file", "push", "--quiet", "--create-dirs", "-", &target];
     admin(&args, Some(content), SHORT, "could not write the file").await?;
     Ok(())
+}
+
+/// How fast a copy out of a sandbox is counted on to arrive, in MiB a second, for its time
+/// limit; a virtual machine's agent is well above it. And the least time any copy is given.
+const COPY_MIB_PER_SEC: u64 = 20;
+const COPY_TIME_LEAST: Duration = Duration::from_secs(300);
+
+/// Copies the file `path` of the sandbox `id` into `to`, a new file on this PC, within
+/// `copy_limit`, else it is refused, and what arrived is left in `to` for the caller to remove.
+pub async fn file_copy(id: &str, path: &str, to: &Path) -> Result<()> {
+    let target = file_target(id, path)?;
+    let (max_mib, deadline) = copy_limit(&instance(id).await?)?;
+    let mut file = std::fs::File::create_new(to).with_context(|| format!("could not create {}", to.display()))?;
+    let mut incus = Command::new("incus");
+    incus.args(scoped(["file", "pull", "--quiet", &target, "-"].map(String::from)));
+    save_output(incus, &mut file, max_mib, deadline).await
+}
+
+/// The most a copy out of `sandbox` may hold, in MiB, and how long it may take. The guest
+/// decides what the file is: no real one is larger than its disk, but a sparse one can say it
+/// holds terabytes and a pipe never ends, and either would fill this PC's disk. So a copy holds
+/// no more than the sandbox's disk, and takes no longer than that would at `COPY_MIB_PER_SEC`.
+fn copy_limit(sandbox: &Instance) -> Result<(u64, Duration)> {
+    let disk_mib = sandbox.devices.get("root").and_then(|root| mib(root.get("size")?));
+    // Heron gives every sandbox its own disk size; one made otherwise is held to the budget,
+    // which Incus holds every disk in the project to.
+    let max_mib = match disk_mib {
+        Some(disk) => disk,
+        None => u64::from(crate::config::Config::load()?.budget.max_disk_gib) << 10,
+    };
+    let deadline = COPY_TIME_LEAST.max(Duration::from_secs(max_mib / COPY_MIB_PER_SEC));
+    Ok((max_mib, deadline))
+}
+
+/// Runs `command` and saves what it prints into `to`: no more than `max_mib` MiB, and only
+/// while it ends within `deadline`. A command that fails is said in its own words.
+async fn save_output(mut command: Command, to: &mut impl Write, max_mib: u64, deadline: Duration) -> Result<()> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("could not run the `incus` command; is Incus installed?")?;
+    let (output, errors) = (child.stdout.take().context("no output to read")?, child.stderr.take());
+    // A refused copy drops the output, which ends the client when it writes again.
+    let copy = async { tokio::join!(save_capped(output, to, max_mib), collect(errors, ADMIN)) };
+    let Ok((saved, said)) = tokio::time::timeout(deadline, copy).await else {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        anyhow::bail!(
+            "the file did not arrive whole within {} seconds, so the copy was stopped",
+            deadline.as_secs()
+        );
+    };
+    let status = child.wait().await.context("could not wait for the `incus` command")?;
+    saved?;
+    ensure!(
+        status.success(),
+        "{}",
+        said.into_text().trim().trim_start_matches("Error: ")
+    );
+    Ok(())
+}
+
+/// Copies what `from` gives into `to`, and refuses it once it passes `max_mib` MiB.
+async fn save_capped(from: impl AsyncRead + Unpin, to: &mut impl Write, max_mib: u64) -> Result<()> {
+    let max = max_mib << 20;
+    let mut from = from.take(max + 1);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut saved = 0;
+    loop {
+        let read = from.read(&mut buf).await.context("could not read the file")?;
+        if read == 0 {
+            return Ok(());
+        }
+        saved += read as u64;
+        ensure!(
+            saved <= max,
+            "the file is larger than {}, more than the sandbox's disk can hold, so it was not copied",
+            size_words(max_mib)
+        );
+        to.write_all(&buf[..read]).context("could not write the copy")?;
+    }
+}
+
+/// `mib` in words: `10 GiB`, `1536 MiB`.
+fn size_words(mib: u64) -> String {
+    match mib % 1024 {
+        0 => format!("{} GiB", mib >> 10),
+        _ => format!("{mib} MiB"),
+    }
 }
 
 /// One snapshot of a sandbox, as Incus describes it.
@@ -1896,10 +2049,86 @@ mod tests {
     #[test]
     fn the_sites_profile_is_written_only_when_its_bridge_exists() {
         let names = |bridge| profiles(bridge).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
-        assert_eq!(names(false), ["default", "internet", "agent-disc"]);
-        assert_eq!(names(true), ["default", "internet", "agent-disc", "sites"]);
+        assert_eq!(names(false), ["default", "internet", "agent-disc", "offline-container"]);
+        assert_eq!(
+            names(true),
+            ["default", "internet", "agent-disc", "offline-container", "sites"]
+        );
         assert!(SITES_PROFILE_YAML.contains(&format!("network: {SITES_BRIDGE}")));
         assert!(SITES_PROFILE_YAML.contains("security.ipv4_filtering: \"true\""));
+    }
+
+    /// The lines of a profile's `config:` under `key`, as Incus reads them: the one line of a
+    /// plain value, else each line of a `|` block.
+    fn setting<'a>(yaml: &'a str, key: &str) -> Vec<&'a str> {
+        let config = yaml.lines().skip_while(|line| *line != "config:").skip(1);
+        let mut under = config.take_while(|line| line.starts_with("  "));
+        let Some(head) = under.find(|line| line.trim_start().starts_with(&format!("{key}: "))) else {
+            return Vec::new();
+        };
+        match head.split_once(": ").map(|(_, value)| value) {
+            Some("|") => under
+                .take_while(|line| line.starts_with("    "))
+                .map(str::trim)
+                .collect(),
+            value => value.into_iter().collect(),
+        }
+    }
+
+    /// What keeps a guest from Heron's notes, and a container with no network from the host's
+    /// network lock, is only in the profiles' words, and only a real sandbox would show one
+    /// missing: each must stay where Incus reads it.
+    #[test]
+    fn the_profiles_keep_every_setting_that_fences_the_guest_in() {
+        assert_eq!(setting(DEFAULT_PROFILE_YAML, "security.guestapi"), ["\"false\""]);
+        assert_eq!(
+            setting(OFFLINE_CONTAINER_PROFILE_YAML, "raw.lxc"),
+            [
+                "lxc.net.99.type = empty",
+                "lxc.net.99.name = lo",
+                "lxc.net.99.flags = up",
+                "lxc.cap.drop = net_admin net_raw"
+            ]
+        );
+        assert_eq!(
+            setting(OFFLINE_CONTAINER_PROFILE_YAML, "security.syscalls.deny"),
+            [
+                "unshare errno 1 [0,1073741824,SCMP_CMP_MASKED_EQ,1073741824]",
+                "clone errno 1 [0,1073741824,SCMP_CMP_MASKED_EQ,1073741824]",
+                "clone3 errno 38",
+                "setns errno 1 [1,1073741824,SCMP_CMP_MASKED_EQ,1073741824]",
+                "setns errno 1 [1,0,SCMP_CMP_EQ]"
+            ]
+        );
+    }
+
+    /// Only a container with no network is made without power over networks: one with a network
+    /// needs it for DHCP, and a virtual machine's power stays in its own kernel.
+    #[test]
+    fn only_a_container_with_no_network_is_made_without_power_over_networks() {
+        let config = crate::config::Config::load().unwrap();
+        let origin = Origin {
+            ancestors: String::new(),
+            tern_pane: None,
+        };
+        let profiles = |template_name: &str, network| {
+            let making = Making {
+                template_name,
+                template: config.template(template_name).unwrap(),
+                network,
+                sites: &[],
+                expires_at: 1_795_400_000,
+                task: None,
+                origin: &origin,
+            };
+            let args = launch_args("debian-13-ab12cd", &making, 1_795_399_000);
+            let named = args.windows(2).filter(|pair| pair[0] == "--profile");
+            named.map(|pair| pair[1].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(profiles("debian-13", Network::None), ["default", "offline-container"]);
+        assert_eq!(profiles("debian-13", Network::Sites), ["default", "sites"]);
+        assert_eq!(profiles("debian-13", Network::Internet), ["default", "internet"]);
+        assert_eq!(profiles("debian-13-vm", Network::None), ["default"]);
     }
 
     #[test]
@@ -2249,6 +2478,44 @@ mod tests {
         assert_eq!(fallback.address(), Some("10.43.84.99"));
     }
 
+    /// A guest with no network has no address this PC reaches, whatever it gives itself: a link
+    /// to one would open some other machine, picked by the guest. A machine Heron did not make
+    /// is taken at its word.
+    #[test]
+    fn a_sandbox_made_without_a_network_offers_no_address() {
+        let address = |config: serde_json::Value| {
+            let made: Instance = serde_json::from_value(serde_json::json!({
+                "name": "debian-13-vm-ab12cd",
+                "status": "Running",
+                "config": config,
+                "state": {"network": {
+                    "eth0": {"addresses": [{"family": "inet", "scope": "global", "address": "192.168.0.1"}]},
+                    "lo": {"addresses": [{"family": "inet", "scope": "local", "address": "127.0.0.1"}]}
+                }}
+            }))
+            .unwrap();
+            made.address().map(str::to_owned)
+        };
+        assert_eq!(address(serde_json::json!({"user.heron.network": "none"})), None);
+        let reached = Some("192.168.0.1".to_owned());
+        assert_eq!(address(serde_json::json!({"user.heron.network": "internet"})), reached);
+        assert_eq!(address(serde_json::json!({})), reached);
+    }
+
+    /// A guest's root could call its sandbox "Ready" through the Incus API older sandboxes still
+    /// have: it runs all the same, so it is stopped, used and shown as running.
+    #[test]
+    fn a_sandbox_that_calls_itself_ready_counts_as_running() {
+        let running = |status: &str| {
+            let instance = serde_json::json!({"name": "debian-13-ab12cd", "status": status});
+            serde_json::from_value::<Instance>(instance).unwrap().is_running()
+        };
+        assert_eq!(
+            ["Running", "Ready", "Frozen", "Stopped"].map(running),
+            [true, true, false, false]
+        );
+    }
+
     /// A guest that says too much of itself, here with the 250 000 addresses one gives itself
     /// in a few minutes, loses its own numbers and nothing else: every machine is still listed,
     /// and the others keep their numbers and snapshots. The stand-in answers as Incus does: a
@@ -2451,5 +2718,60 @@ mod tests {
         );
         let bad = r#"[{"hostname": "x", "hwaddr": "aa", "address": "not-an-ip", "type": "dynamic"}]"#;
         assert!(parse_leases(bad).is_err());
+    }
+
+    /// A copy out of a sandbox takes no more than its limit: the guest decides what the file is,
+    /// and a sparse file or a pipe has no end. When the client fails, its own words are said.
+    #[tokio::test]
+    async fn a_copy_out_of_a_sandbox_stops_at_its_limit() {
+        let copy = async |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            let mut saved = Vec::new();
+            let done = save_output(command, &mut saved, 1, Duration::from_secs(60)).await;
+            (done.map_err(|error| format!("{error:#}")), saved.len())
+        };
+        assert_eq!(copy("head -c 1048576 /dev/zero").await, (Ok(()), 1 << 20));
+        let (endless, saved) = copy("yes").await;
+        assert_eq!(
+            endless.unwrap_err(),
+            "the file is larger than 1 MiB, more than the sandbox's disk can hold, so it was not copied"
+        );
+        assert!(saved <= 1 << 20);
+        assert_eq!(
+            copy("echo 'Error: not found' >&2; exit 1").await,
+            (Err("not found".to_owned()), 0)
+        );
+    }
+
+    /// A file as large as the sandbox's disk is copied, given the time that takes; never one
+    /// larger, since no real file in it is. A machine with no disk size of its own is held to
+    /// the budget, which holds every disk in the project.
+    #[test]
+    fn a_copy_out_of_a_sandbox_may_hold_as_much_as_its_disk() {
+        let limit = |root: serde_json::Value| {
+            let sandbox = serde_json::json!({"name": "windows-11-ab12cd", "status": "Running", "devices": root});
+            copy_limit(&serde_json::from_value(sandbox).unwrap()).unwrap()
+        };
+        let disk =
+            |size: &str| serde_json::json!({"root": {"path": "/", "pool": "default", "type": "disk", "size": size}});
+        assert_eq!(limit(disk("64GiB")), (64 << 10, Duration::from_secs(3276)));
+        assert_eq!(limit(disk("2048MiB")), (2048, Duration::from_secs(300)));
+        let budget = crate::config::Config::load().unwrap().budget.max_disk_gib;
+        assert_eq!(limit(serde_json::json!({})).0, u64::from(budget) << 10);
+        assert_eq!([size_words(10 << 10), size_words(1536)], ["10 GiB", "1536 MiB"]);
+    }
+
+    /// A pipe nothing writes to never ends: the copy is stopped when its time is up.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_that_never_ends_is_stopped_when_its_time_is_up() {
+        let mut command = Command::new("sleep");
+        command.arg("600");
+        let mut saved = Vec::new();
+        let refused = save_output(command, &mut saved, 1, Duration::from_secs(300)).await;
+        assert_eq!(
+            format!("{:#}", refused.unwrap_err()),
+            "the file did not arrive whole within 300 seconds, so the copy was stopped"
+        );
     }
 }
