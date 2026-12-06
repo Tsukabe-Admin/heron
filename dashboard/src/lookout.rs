@@ -26,7 +26,7 @@ use heron_core::{
 use iced::futures::channel::mpsc;
 
 use crate::{
-    model::{Gauge, Meter, NOT_INSTALLED, Sight, SourceState, Trace},
+    model::{Gauge, Meter, NOT_INSTALLED, NOT_RUNNING, Sight, SourceState, Trace},
     samples::{self, Recorder, Store},
     sight::{self, Facts, Load},
     sources::{
@@ -110,12 +110,16 @@ pub fn look_again() {
     }
 }
 
-/// The feeds: the program that prints a line per change, and what to ask again after one.
-const FEEDS: [(Src, &str, &[&str]); 3] = [
+/// A feed: what to ask again after one of its lines, the program that prints a line per
+/// change with what it is given, and whether the program may be started now.
+type Feed = (Src, &'static str, &'static [&'static str], fn() -> bool);
+
+const FEEDS: [Feed; 3] = [
     (
         Src::Incus,
         "incus",
         &["monitor", "--type=lifecycle", "--all-projects", "--format=json"],
+        || true,
     ),
     (
         Src::Docker,
@@ -132,8 +136,9 @@ const FEEDS: [(Src, &str, &[&str]); 3] = [
             "--filter=event=unpause",
             "--format={{.Action}}",
         ],
+        docker::runs,
     ),
-    (Src::Tern, "tern", &["events", "--filter", tern::EVENTS]),
+    (Src::Tern, "tern", &["events", "--filter", tern::EVENTS], || true),
 ];
 
 #[derive(Clone)]
@@ -157,17 +162,20 @@ fn run(sender: &mpsc::UnboundedSender<Update>) {
     if let Ok(mut slot) = POKE.lock() {
         *slot = Some(poke.clone());
     }
-    for (source, program, args) in FEEDS {
+    for (source, program, args, ready) in FEEDS {
         let poke = poke.clone();
-        feed::follow(program, args, move |_| poke.send(source).is_ok());
+        feed::follow(program, args, ready, move |_| poke.send(source).is_ok());
     }
     let (card_now, cards) = wake::channel();
-    feed::follow("nvidia-smi", gpu::EVERY_TWO_SECONDS, move |line| {
-        match line.map(gpu::now) {
+    feed::follow(
+        "nvidia-smi",
+        gpu::EVERY_TWO_SECONDS,
+        || true,
+        move |line| match line.map(gpu::now) {
             Some(Some(card)) => card_now.send(card).is_ok(),
             _ => true,
-        }
-    });
+        },
+    );
     lookout.cards_feed = Some(cards);
     lookout.recorder = Store::real().ok().map(Recorder::new);
     let mut log = audit::Tail::of_log(BACKLOG_BYTES).ok();
@@ -436,6 +444,10 @@ impl Lookout {
         self.facts.procs.all().any(|proc| proc.name == "ollama")
     }
 
+    fn docker_runs(&self) -> bool {
+        self.facts.procs.all().any(|proc| proc.name == docker::DAEMON)
+    }
+
     /// Whether a session of Claude Code has written down a new state since it was last read.
     /// Costs one `stat` call per session.
     fn claude_changed(&self) -> bool {
@@ -477,11 +489,16 @@ impl Lookout {
         match source {
             Src::Processes => {
                 let agy_was_running = sight::antigravity_running(&self.facts.procs);
+                let docker_was_running = self.docker_runs();
                 self.facts.procs = self.scanner.look();
                 self.read_claude();
                 self.read_deeds();
                 if sight::antigravity_running(&self.facts.procs) != agy_was_running {
                     self.asked.remove(&Src::Antigravity);
+                }
+                // Docker that was started or stopped is asked in this same round.
+                if self.docker_runs() != docker_was_running {
+                    self.asked.remove(&Src::Docker);
                 }
                 // A model runtime that came or went changes what is on the cards.
                 let runtimes = sight::runtime_roots(&self.facts.procs, &[]);
@@ -525,7 +542,14 @@ impl Lookout {
                 self.read_antigravity();
             }
             Src::Asks => self.facts.rule_asks = asks::questions(),
-            Src::Docker => self.facts.containers = docker::containers().map_err(said),
+            // Never asked while its daemon is down: see `docker::runs`.
+            Src::Docker => {
+                self.facts.containers = if self.docker_runs() {
+                    docker::containers().map_err(said)
+                } else {
+                    Err(NOT_RUNNING.to_owned())
+                };
+            }
             Src::Incus => {
                 self.facts.instances = self.runtime.block_on(incus::list_everything()).map_err(said);
                 if self.facts.instances.is_ok() {
@@ -537,7 +561,7 @@ impl Lookout {
                 self.facts.loaded = if self.ollama_runs() {
                     ollama::loaded().map_err(said)
                 } else {
-                    Err("not running".to_owned())
+                    Err(NOT_RUNNING.to_owned())
                 };
                 let models: Vec<String> = self
                     .facts

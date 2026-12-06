@@ -69,6 +69,25 @@ impl Container {
     }
 }
 
+/// The name of Docker's daemon in the process table.
+pub const DAEMON: &str = "dockerd";
+
+/// Whether Docker's daemon runs, told by the process table. `docker` itself is not asked:
+/// where systemd starts the daemon on demand (`docker.socket`), any `docker` command that
+/// talks to it starts it, and Heron would keep a Docker running that its owner had stopped.
+pub fn runs() -> bool {
+    let entries = fs::read_dir("/proc").into_iter().flatten().flatten();
+    entries
+        .map(|entry| entry.path().join("comm"))
+        .any(|name| fs::read_to_string(name).is_ok_and(|name| name.trim_end() == DAEMON))
+}
+
+/// An error while the daemon is down, for what would start it by asking.
+pub fn awake() -> Result<()> {
+    ensure!(runs(), "Docker is not running");
+    Ok(())
+}
+
 pub fn containers() -> Result<Vec<Container>> {
     let out = feed::output_within(
         "docker",

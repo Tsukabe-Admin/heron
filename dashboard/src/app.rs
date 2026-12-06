@@ -6034,6 +6034,13 @@ mod tests {
         ));
         sees(&mut app, Some("Cannot connect"), Some("permission denied"));
         assert_eq!(app.summary(), "1 agent · Incus and Docker did not answer");
+        // Installed and not started: no fault, and its tab says that Heron leaves it so.
+        sees(&mut app, Some(crate::model::NOT_RUNNING), None);
+        assert_eq!(app.summary(), "1 agent");
+        assert!(shows(
+            &app,
+            "Docker is not running. Heron does not start it: its containers show up here once it runs."
+        ));
     }
 
     /// A sandbox that waits on a yes to reach a site, asked `at`.

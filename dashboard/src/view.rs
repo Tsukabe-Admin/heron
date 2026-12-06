@@ -24,7 +24,7 @@ use crate::{
     change, changes, copy,
     model::{Detail, Ending, Gauge, Holder, Isolation, Item},
     sources::{
-        antigravity, gpu, holders, omp,
+        antigravity, docker, gpu, holders, omp,
         runtimes::{self, Runtime},
         workers,
     },
@@ -274,10 +274,13 @@ impl Want {
             Self::Console { project, name } => {
                 printed("incus", &["console", name, "--project", project, "--show-log"]).map(Seen::Lines)
             }
-            Self::DockerLog { name } => {
-                printed("docker", &["logs", "--tail", &LINES.to_string(), name]).map(Seen::Lines)
-            }
-            Self::DockerLimits { id } => change::docker_limits(id).map(Seen::Limits),
+            // A log or limits read once Docker has been stopped would start it again.
+            Self::DockerLog { name } => docker::awake()
+                .and_then(|()| printed("docker", &["logs", "--tail", &LINES.to_string(), name]))
+                .map(Seen::Lines),
+            Self::DockerLimits { id } => docker::awake()
+                .and_then(|()| change::docker_limits(id))
+                .map(Seen::Limits),
             Self::Cards => gpu::cards().map(Seen::Cards),
             Self::Runtime { runtime, pid } => runtimes::look(*runtime, *pid).map(Seen::Runtime),
             Self::Snapshots { name } => incus_get(&format!(

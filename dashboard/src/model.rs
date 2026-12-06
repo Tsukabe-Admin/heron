@@ -478,6 +478,9 @@ pub struct SourceState {
 
 /// What a source says that could not be asked because its program is not on this PC.
 pub const NOT_INSTALLED: &str = "not installed";
+/// What a source says whose program is on this PC and has not been started. It is not asked:
+/// nothing would answer, or the asking itself would start it (Docker behind `docker.socket`).
+pub const NOT_RUNNING: &str = "not running";
 
 impl SourceState {
     /// Its program is not on this PC: nothing is wrong, there is only nothing of it to show.
@@ -485,9 +488,16 @@ impl SourceState {
         self.missing.as_deref() == Some(NOT_INSTALLED)
     }
 
-    /// It is on this PC, and did not answer.
+    /// Its program is on this PC and has not been started: nothing is wrong.
+    pub fn is_stopped(&self) -> bool {
+        self.missing.as_deref() == Some(NOT_RUNNING)
+    }
+
+    /// It runs, and did not answer.
     pub fn failed(&self) -> Option<&str> {
-        self.missing.as_deref().filter(|why| *why != NOT_INSTALLED)
+        self.missing
+            .as_deref()
+            .filter(|why| ![NOT_INSTALLED, NOT_RUNNING].contains(why))
     }
 }
 

@@ -16,15 +16,19 @@ const RETRY: Duration = Duration::from_secs(60);
 
 /// Starts `program` and calls `told` with every line it prints, and once with `None` whenever
 /// the program has just been started, because anything may have happened while it was away.
+/// While `ready` says no the program is not started, and `ready` is asked again after `RETRY`.
 /// Ends, and ends the program, as soon as `told` returns false.
 pub fn follow(
     program: &'static str,
     args: &'static [&'static str],
+    ready: fn() -> bool,
     mut told: impl FnMut(Option<&str>) -> bool + Send + 'static,
 ) {
     thread::spawn(move || {
         loop {
-            if let Ok(mut child) = start(program, args) {
+            if ready()
+                && let Ok(mut child) = start(program, args)
+            {
                 let lines = child
                     .stdout
                     .take()
@@ -148,5 +152,28 @@ mod tests {
             "took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn follow_starts_its_program_only_when_it_may() {
+        // Docker behind `docker.socket` is started by any `docker` command: a feed that may
+        // not start must leave its program alone.
+        // `$PPID` in the script is this test's own process, which names the file apart.
+        const READY: &[&str] = &["-c", r#"touch "${TMPDIR:-/tmp}/heron-feed-ready-$PPID""#];
+        const NOT_READY: &[&str] = &["-c", r#"touch "${TMPDIR:-/tmp}/heron-feed-not-ready-$PPID""#];
+        let made = |name: &str, args: &'static [&'static str], ready: fn() -> bool, wait: Duration| {
+            let file = std::env::temp_dir().join(format!("heron-feed-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_file(&file);
+            follow("sh", args, ready, |_| true);
+            let since = Instant::now();
+            while !file.exists() && since.elapsed() < wait {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let made = file.exists();
+            let _ = std::fs::remove_file(&file);
+            made
+        };
+        assert!(made("ready", READY, || true, Duration::from_secs(5)));
+        assert!(!made("not-ready", NOT_READY, || false, Duration::from_millis(300)));
     }
 }

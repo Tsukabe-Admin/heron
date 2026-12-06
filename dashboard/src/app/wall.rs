@@ -375,7 +375,8 @@ impl App {
     }
 
     /// What `tab` says of the programs its things are read from: one that is not on this PC,
-    /// and one that did not answer, with why. `None` when each answered.
+    /// one that has not been started, and one that did not answer, with why. `None` when each
+    /// answered.
     fn heard(&self, tab: Tab) -> Option<Column<'_, Message>> {
         let sources = self.sight.iter().flat_map(|sight| &sight.sources);
         let lines: Vec<Element<'_, Message>> = sources
@@ -383,6 +384,7 @@ impl App {
             .filter_map(|source| match source.failed() {
                 Some(why) => Some(format!("{} did not answer: {why}", capital(&said(source.name)))),
                 None if source.is_absent() => absent(source.name).map(str::to_owned),
+                None if source.is_stopped() => stopped(source.name).map(str::to_owned),
                 None => None,
             })
             .map(|line| fact(line, Tone::Soft).wrapping(Wrapping::Word).into())
@@ -483,6 +485,13 @@ fn absent(source: &str) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// What a tab says of a program it reads from that has not been started, when Heron leaves
+/// it so.
+fn stopped(source: &str) -> Option<&'static str> {
+    (source == "docker")
+        .then_some("Docker is not running. Heron does not start it: its containers show up here once it runs.")
 }
 
 /// A count on a yellow plate, on a tab: yellow asks for your eye, as on the card of what asks.
