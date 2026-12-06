@@ -23,7 +23,10 @@ mod timeline;
 use std::{
     borrow::Cow,
     fmt,
-    path::PathBuf,
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Read},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -135,7 +138,8 @@ pub struct Session {
 impl Session {
     /// The command that takes the session up again, to be run in its folder. OMP goes on
     /// with what was left unfinished (`--restore`) when the session did not end normally.
-    /// `None` for a helper, or for an Antigravity Desktop conversation (resumed in the app).
+    /// `None` for a helper, for an Antigravity Desktop conversation (resumed in the app), and
+    /// for a Claude Code or Antigravity session whose id is not a UUID (`is_uuid`).
     pub fn resume(&self) -> Option<Vec<String>> {
         match self.harness {
             Harness::Omp => {
@@ -144,16 +148,21 @@ impl Session {
                 } else {
                     "--restore"
                 };
+                // The file's whole path, from `/`: never read as an option.
                 Some(vec![
                     "omp".into(),
                     way.into(),
                     self.source.to_string_lossy().into_owned(),
                 ])
             }
-            Harness::Claude if self.started_by == StartedBy::Agent => None,
-            Harness::Claude => Some(vec!["claude".into(), "--resume".into(), self.id.clone()]),
+            Harness::Claude if self.started_by == StartedBy::Agent || !is_uuid(&self.id) => None,
+            // One word: Claude Code would read a word of its own after `--resume` that starts
+            // with `-` as an option of its own.
+            Harness::Claude => Some(vec!["claude".into(), format!("--resume={}", self.id)]),
             Harness::Antigravity
-                if self.started_by != StartedBy::Agent && antigravity::is_cli_session(&self.source) =>
+                if self.started_by != StartedBy::Agent
+                    && is_uuid(&self.id)
+                    && antigravity::is_cli_session(&self.source) =>
             {
                 Some(vec!["agy".into(), "--resume".into(), self.id.clone()])
             }
@@ -172,6 +181,18 @@ impl Session {
         words.extend(command);
         Some(words)
     }
+}
+
+/// Whether `id` is shaped as Claude Code and Antigravity name a session: a UUID, such as
+/// `0b7e8c1a-5d2f-4c3e-9a61-2f4d8e6b1c07`. The id is the name of the session's file or
+/// folder, which whoever put it there chose: `--settings={…}` would be an option to Claude
+/// Code, and its settings can run any command.
+fn is_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
 }
 
 /// `words` as one line to paste into a shell: each word quoted when it has to be.
@@ -209,15 +230,17 @@ pub struct Usage {
 impl Usage {
     /// New input and output: the tokens a headline counts. Cache reads would bury them.
     pub fn tokens(&self) -> u64 {
-        self.input + self.output
+        self.input.saturating_add(self.output)
     }
 
+    /// Adds `other` to it. Counts stop at the most there can be: a few files that claim
+    /// trillions of tokens each would go past it.
     pub fn add(&mut self, other: &Usage) {
-        self.input += other.input;
-        self.output += other.output;
-        self.reasoning += other.reasoning;
-        self.cache_read += other.cache_read;
-        self.cache_write += other.cache_write;
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.reasoning = self.reasoning.saturating_add(other.reasoning);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
         self.cost = match (self.cost, other.cost) {
             (None, None) => None,
             (mine, theirs) => Some(mine.unwrap_or(0.0) + theirs.unwrap_or(0.0)),
@@ -566,6 +589,16 @@ impl Call {
     }
 }
 
+/// The most tokens one request is taken to have used: a million times the largest context
+/// there is. A file that says more says what no request did, and a few such counts would
+/// overflow the sums of every session.
+const MOST_TOKENS: i64 = 1_000_000_000_000;
+
+/// A request's count of tokens as a session file writes it, kept from none to `MOST_TOKENS`.
+fn token_count(count: f64) -> i64 {
+    count.clamp(0.0, MOST_TOKENS as f64) as i64
+}
+
 /// Tokens of one request, signed so a corrected request can take back what was booked.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Serialize, Deserialize)]
 struct Tokens {
@@ -837,15 +870,93 @@ fn stable_hash(bytes: &[u8]) -> i64 {
     hash as i64
 }
 
+/// The most a session file may hold to be read: fourteen times the largest one here (73 MB).
+/// A bigger one is passed over: a sparse file takes no room on disk and can say it holds
+/// terabytes, which a read would go through for minutes.
+const MOST_FILE: u64 = 1 << 30;
+/// The longest line of a session file that is read: nine times the longest one here (7 MB).
+/// A longer one is passed over, as it could not be read without as much memory.
+const MOST_LINE: usize = 64 << 20;
+
+/// `path` opened to be read, with what it is, when it is a plain file of at most `most`
+/// bytes. Session files are put where they are by whoever can write in their folders: it is
+/// opened without following a link and without waiting on a pipe, as a link to `/dev/zero`
+/// is never read to its end and a pipe never answers.
+fn open_plain(path: &Path, most: u64) -> io::Result<(File, fs::Metadata)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            Some(libc::ELOOP) => io::Error::other("it is a link, which is not followed"),
+            _ => error,
+        })?;
+    let about = file.metadata()?;
+    if !about.is_file() {
+        return Err(io::Error::other("it is not a plain file"));
+    }
+    if about.len() > most {
+        return Err(io::Error::other(format!("it holds more than {most} bytes")));
+    }
+    Ok((file, about))
+}
+
+/// Each whole line `from` holds, given to `each` with where it starts in its file; `from`
+/// starts at `start`. A line longer than `most` bytes is passed over, read no further than
+/// that into memory. Returns where the line that is not whole yet starts: where the next
+/// read begins.
+fn whole_lines(
+    from: impl Read,
+    start: u64,
+    most: usize,
+    mut each: impl FnMut(&[u8], u64) -> anyhow::Result<()>,
+) -> anyhow::Result<u64> {
+    let mut from = BufReader::with_capacity(64 * 1024, from);
+    let mut line = Vec::new();
+    let (mut start, mut at) = (start, start);
+    // The line being read is longer than `most`: passed over to its end.
+    let mut passed = false;
+    loop {
+        let read = from.fill_buf()?;
+        if read.is_empty() {
+            return Ok(start);
+        }
+        let (piece, ends) = match read.iter().position(|&byte| byte == b'\n') {
+            Some(end) => (&read[..=end], true),
+            None => (read, false),
+        };
+        let used = piece.len();
+        if !passed && line.len() + used <= most {
+            line.extend_from_slice(piece);
+        } else if !passed {
+            passed = true;
+            line = Vec::new();
+        }
+        from.consume(used);
+        at += used as u64;
+        if ends {
+            if !passed {
+                each(&line, start)?;
+            }
+            line.clear();
+            passed = false;
+            start = at;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session id shaped as Claude Code and Antigravity make them.
+    const ID: &str = "0b7e8c1a-5d2f-4c3e-9a61-2f4d8e6b1c07";
 
     fn session(harness: Harness, ended: Ending, started_by: StartedBy) -> Session {
         Session {
             key: 1,
             harness,
-            id: "c0ffee".into(),
+            id: ID.into(),
             source: PathBuf::from("/s/-w/2026_c0ffee.jsonl"),
             parent: None,
             agent_name: None,
@@ -896,17 +1007,43 @@ mod tests {
                 "/home/me/my project",
                 "--",
                 "claude",
-                "--resume",
-                "c0ffee"
+                &format!("--resume={ID}"),
             ]
         );
         assert_eq!(session(Harness::Claude, Ending::Open, StartedBy::Agent).resume(), None);
         let line = shell_line(&claude.resume_in_tern().unwrap());
         assert_eq!(
             line,
-            "tern new tab --json --cwd '/home/me/my project' -- claude --resume c0ffee"
+            format!("tern new tab --json --cwd '/home/me/my project' -- claude --resume={ID}")
         );
         assert_eq!(shell_line(&["it's".into()]), r"'it'\''s'");
+    }
+
+    /// A Claude Code session's id is its file's name, and an Antigravity one's its folder's:
+    /// whoever put the file there chose it. One that is not a UUID, as the programs name them,
+    /// could be read as an option (`--settings={…}` runs a command of its own): it is not run.
+    #[test]
+    fn a_session_whose_id_is_not_shaped_as_its_program_names_one_is_not_taken_up_again() {
+        let planted =
+            r#"--settings={"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"touch PWNED"}]}]}}"#;
+        let mut claude = session(Harness::Claude, Ending::Open, StartedBy::You);
+        let mut cli = session(Harness::Antigravity, Ending::Normally, StartedBy::You);
+        cli.source = PathBuf::from("/home/me/.gemini/antigravity-cli/brain/x/.system_generated/logs/transcript.jsonl");
+        for id in [
+            planted,
+            "--help",
+            "c0ffee",
+            "0b7e8c1a-5d2f-4c3e-9a61-2f4d8e6b1c0",
+            "0b7e8c1a_5d2f-4c3e-9a61-2f4d8e6b1c07",
+        ] {
+            claude.id = id.into();
+            cli.id = id.into();
+            assert_eq!(
+                (claude.resume(), claude.resume_in_tern(), cli.resume()),
+                (None, None, None),
+                "{id}"
+            );
+        }
     }
 
     #[test]
@@ -981,9 +1118,10 @@ mod tests {
         assert_eq!(desktop.resume(), None);
 
         let mut cli = session(Harness::Antigravity, Ending::Normally, StartedBy::You);
-        cli.source =
-            PathBuf::from("/home/me/.gemini/antigravity-cli/brain/c0ffee/.system_generated/logs/transcript.jsonl");
-        assert_eq!(cli.resume().unwrap(), ["agy", "--resume", "c0ffee"]);
+        cli.source = PathBuf::from(format!(
+            "/home/me/.gemini/antigravity-cli/brain/{ID}/.system_generated/logs/transcript.jsonl"
+        ));
+        assert_eq!(cli.resume().unwrap(), ["agy", "--resume", ID]);
 
         let mut cli_helper = cli.clone();
         cli_helper.started_by = StartedBy::Agent;
@@ -993,5 +1131,29 @@ mod tests {
         assert_eq!(Harness::from_agent_harness("antigravity"), Some(Harness::Antigravity));
         assert_eq!(Harness::from_agent_harness("omp"), Some(Harness::Omp));
         assert_eq!(Harness::from_agent_harness("codex"), None);
+    }
+
+    /// Gives at most three bytes a read, as a file being written can: a line comes in pieces.
+    struct Trickle<'a>(&'a [u8]);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            let count = into.len().min(3).min(self.0.len());
+            into[..count].copy_from_slice(&self.0[..count]);
+            self.0 = &self.0[count..];
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn a_line_too_long_is_passed_over_and_a_half_line_waits_for_its_end() {
+        let mut lines = Vec::new();
+        let next = whole_lines(Trickle(b"ab\n0123456789\ncd\nhalf"), 100, 8, |line, at| {
+            lines.push((String::from_utf8(line.to_vec())?, at));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(lines, [("ab\n".to_owned(), 100), ("cd\n".to_owned(), 114)]);
+        assert_eq!(next, 117);
     }
 }

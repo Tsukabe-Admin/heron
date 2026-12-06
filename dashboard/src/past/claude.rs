@@ -11,16 +11,19 @@
 
 use std::{
     borrow::Cow,
+    io::Read,
     path::{Path, PathBuf},
 };
 
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 
-use super::{Asker, Call, Ending, Event, Spend, Tokens, iso_ms};
+use super::{Asker, Call, Ending, Event, Spend, Tokens, iso_ms, open_plain, token_count};
 
 /// The provider of every model Claude Code runs.
 const PROVIDER: &str = "anthropic";
+/// The most a helper's `.meta.json` is read of: it holds its type and a few words of its task.
+const MOST_META: u64 = 64 * 1024;
 
 #[derive(Deserialize)]
 struct Entry<'a> {
@@ -138,13 +141,17 @@ pub(super) fn parent_of(helper: &Path) -> Option<PathBuf> {
     Some(session.with_extension("jsonl"))
 }
 
-/// What a helper's `.meta.json` beside its file says, if there is one.
+/// What a helper's `.meta.json` beside its file says, if there is one. One that is not a
+/// plain file of at most `MOST_META` bytes says nothing: a pipe there never answers, and a
+/// link to `/dev/zero` never ends.
 pub(super) fn meta_of(helper: &Path) -> Meta {
-    let meta = helper.with_extension("meta.json");
-    std::fs::read(meta)
-        .ok()
-        .and_then(|json| serde_json::from_slice(&json).ok())
-        .unwrap_or_default()
+    let read = || {
+        let (file, _) = open_plain(&helper.with_extension("meta.json"), MOST_META).ok()?;
+        let mut json = Vec::new();
+        file.take(MOST_META).read_to_end(&mut json).ok()?;
+        serde_json::from_slice(&json).ok()
+    };
+    read().unwrap_or_default()
 }
 
 /// What `line` says, added to `out`. Returns the line's time (Unix milliseconds).
@@ -187,18 +194,17 @@ pub(super) fn events<'a>(line: &'a [u8], out: &mut Vec<Event<'a>>) -> Option<i64
                     message.id.as_deref().unwrap_or(""),
                     entry.request_id.as_deref().unwrap_or("")
                 );
-                let count = |tokens: f64| tokens.max(0.0) as i64;
                 let tokens = Tokens {
-                    input: count(usage.input_tokens),
-                    output: count(usage.output_tokens),
-                    reasoning: count(
+                    input: token_count(usage.input_tokens),
+                    output: token_count(usage.output_tokens),
+                    reasoning: token_count(
                         usage
                             .output_tokens_details
                             .map_or(0.0, |details| details.thinking_tokens),
                     ),
-                    cache_read: count(usage.cache_read_input_tokens),
-                    cache_write: count(usage.cache_creation_input_tokens),
-                    write_1h: count(
+                    cache_read: token_count(usage.cache_read_input_tokens),
+                    cache_write: token_count(usage.cache_creation_input_tokens),
+                    write_1h: token_count(
                         usage
                             .cache_creation
                             .map_or(0.0, |cache| cache.ephemeral_1h_input_tokens),

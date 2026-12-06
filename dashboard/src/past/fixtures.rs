@@ -1,7 +1,16 @@
 //! Small session files in the shapes OMP and Claude Code write, made in a folder of their own
 //! for each test and taken away after it.
 
-use std::{fs, io::Write, path::PathBuf};
+use std::{
+    ffi::CString,
+    fs,
+    io::Write,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
 
 use super::Places;
 
@@ -144,4 +153,21 @@ pub fn append(path: &std::path::Path, text: &str) {
         .unwrap()
         .write_all(text.as_bytes())
         .unwrap();
+}
+
+/// Makes a pipe at `path`: opened to be read, it waits for a writer that never comes.
+pub fn pipe(path: &Path) {
+    let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: mkfifo reads the path it is given, a string that ends in a nul byte.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+}
+
+/// What `work` ends in, which it must end in within ten seconds: a read that waits on a pipe
+/// never would, and the test fails instead of waiting with it.
+pub fn soon<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (send, got) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = send.send(work());
+    });
+    got.recv_timeout(Duration::from_secs(10)).expect("it waited for good")
 }

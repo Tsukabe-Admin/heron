@@ -18,7 +18,7 @@ use std::{
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 
-use super::{Asker, Call, Ending, Event, Priced, Spend, Tokens, iso_ms, strip_glyphs};
+use super::{Asker, Call, Ending, Event, Priced, Spend, Tokens, iso_ms, strip_glyphs, token_count};
 
 #[derive(Deserialize)]
 struct Entry<'a> {
@@ -387,14 +387,13 @@ fn joined_text(content: Option<&RawValue>) -> Cow<'_, str> {
 
 /// A request's spend: the cost OMP wrote down, or the table's when it wrote none.
 fn spend(at: i64, provider: &str, model: &str, call: Call, usage: &Usage) -> Spend {
-    let count = |tokens: f64| tokens.max(0.0) as i64;
     let tokens = Tokens {
-        input: count(usage.input),
-        output: count(usage.output),
-        reasoning: count(usage.reasoning),
-        cache_read: count(usage.cache_read),
-        cache_write: count(usage.cache_write),
-        write_1h: count(usage.cttl.as_ref().map_or(0.0, |cttl| cttl.one_hour)),
+        input: token_count(usage.input),
+        output: token_count(usage.output),
+        reasoning: token_count(usage.reasoning),
+        cache_read: token_count(usage.cache_read),
+        cache_write: token_count(usage.cache_write),
+        write_1h: token_count(usage.cttl.as_ref().map_or(0.0, |cttl| cttl.one_hour)),
     };
     let mut spend = Spend::by_table(at, provider, model, call, tokens);
     if let (Some(cost), false) = (&usage.cost, spend.priced == Priced::Local) {

@@ -4,7 +4,6 @@
 
 use std::{
     collections::HashMap,
-    fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     ops::Range,
     os::unix::fs::MetadataExt,
@@ -15,8 +14,8 @@ use std::{
 use anyhow::{Context, Result};
 
 use super::{
-    Call, Event, Harness, Hit, Kind, Session, Step, Tool, WordKind, agents_in, argument_words, cut, describe,
-    first_line, index, time_of,
+    Call, Event, Harness, Hit, Kind, MOST_FILE, MOST_LINE, Session, Step, Tool, WordKind, agents_in, argument_words,
+    cut, describe, first_line, index, open_plain, time_of, whole_lines,
 };
 
 /// How long a step's summary may be, in characters.
@@ -69,10 +68,12 @@ impl Timeline {
 
     /// Reads what was added to the file since the last read, up to its last whole line.
     /// A file that was replaced or shrank is read again from the start. Returns whether
-    /// anything was read.
+    /// anything was read. Its name may come from another program, and the file may be put
+    /// there by anyone who writes in its folder: only a plain file of a size a session has is
+    /// read, line by line, as far as it went when it was opened.
     pub fn read_more(&mut self) -> Result<bool> {
-        let mut file = File::open(&self.source).with_context(|| format!("could not open {}", self.source.display()))?;
-        let about = file.metadata()?;
+        let (mut file, about) =
+            open_plain(&self.source, MOST_FILE).with_context(|| format!("could not read {}", self.source.display()))?;
         let mut byte = [0];
         let kept = about.ino() == self.inode
             && about.len() >= self.offset
@@ -84,17 +85,14 @@ impl Timeline {
             *self = Timeline::empty(self.harness, std::mem::take(&mut self.source));
             self.inode = about.ino();
         }
-        let mut bytes = Vec::new();
-        file.seek(SeekFrom::Start(self.offset))?;
-        file.read_to_end(&mut bytes)?;
-        let end = bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |last| last + 1);
-        let mut offset = self.offset;
-        for line in bytes[..end].split_inclusive(|&byte| byte == b'\n') {
-            self.line(line, offset);
-            offset += line.len() as u64;
-        }
-        self.offset = offset;
-        Ok(end > 0)
+        let from = self.offset;
+        file.seek(SeekFrom::Start(from))?;
+        let next = whole_lines(file.take(about.len() - from), from, MOST_LINE, |line, at| {
+            self.line(line, at);
+            Ok(())
+        })?;
+        self.offset = next;
+        Ok(next > from)
     }
 
     fn line(&mut self, line: &[u8], offset: u64) {
@@ -324,12 +322,12 @@ fn snippet_of(text: &str, lower: &str, range: Range<usize>, terms: &[String]) ->
     Snippet { text: shown, marks }
 }
 
-/// The line that starts at `offset` in `path`.
+/// The line that starts at `offset` in `path`, at most `MOST_LINE` bytes of it.
 fn line_at(path: &Path, offset: u64) -> Result<Vec<u8>> {
-    let mut file = File::open(path).with_context(|| format!("could not open {}", path.display()))?;
+    let (mut file, _) = open_plain(path, MOST_FILE).with_context(|| format!("could not read {}", path.display()))?;
     file.seek(SeekFrom::Start(offset))?;
     let mut line = Vec::new();
-    BufReader::new(file).read_until(b'\n', &mut line)?;
+    BufReader::new(file.take(MOST_LINE as u64)).read_until(b'\n', &mut line)?;
     Ok(line)
 }
 
@@ -441,5 +439,36 @@ mod tests {
         assert_eq!(&snippet.text[snippet.marks[0].clone()], "needle");
         assert_eq!(around("nothing here", &["needle".to_owned()]), None);
         assert_eq!(around_start("short").text, "short");
+    }
+
+    /// A session file replaced by a link or a pipe is not opened: the follower read a link to
+    /// `/dev/zero` until the memory ran out, and waited on a pipe for good. One bigger than any
+    /// session is not read either.
+    #[test]
+    fn a_session_file_that_is_a_link_a_pipe_or_too_big_is_not_read() {
+        let fixture = Fixture::new();
+        let step = Timeline::read(Harness::Omp, &fixture.omp_main).unwrap().steps[3].clone();
+        let link = fixture.root.join("link.jsonl");
+        std::os::unix::fs::symlink(&fixture.omp_main, &link).unwrap();
+        assert!(Timeline::read(Harness::Omp, &link).is_err());
+        assert!(unfold(Harness::Omp, &link, &step).is_err());
+        let pipe = fixture.root.join("pipe.jsonl");
+        fixtures::pipe(&pipe);
+        let refused = fixtures::soon(move || {
+            (
+                Timeline::read(Harness::Omp, &pipe).is_err(),
+                unfold(Harness::Omp, &pipe, &step).is_err(),
+            )
+        });
+        assert_eq!(refused, (true, true));
+        let big = fixture.root.join("big.jsonl");
+        fixtures::write(&big, &fixtures::omp_main_lines());
+        fs::File::options()
+            .write(true)
+            .open(&big)
+            .unwrap()
+            .set_len(MOST_FILE + 1)
+            .unwrap();
+        assert!(Timeline::read(Harness::Omp, &big).is_err());
     }
 }

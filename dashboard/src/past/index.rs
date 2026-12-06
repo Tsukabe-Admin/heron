@@ -33,9 +33,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params, ty
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Call, Ending, Event, Harness, Places, Priced, Session, Snippet, Spend, StartedBy, Usage, WordKind, antigravity,
-    argument_words, claude, cut, first_line, local_date, month_start, ms_of, omp, plans::Plan, plans::Plans,
-    stable_hash, time_of, timeline,
+    Call, Ending, Event, Harness, MOST_FILE, MOST_LINE, Places, Priced, Session, Snippet, Spend, StartedBy, Usage,
+    WordKind, antigravity, argument_words, claude, cut, first_line, local_date, month_start, ms_of, omp, open_plain,
+    plans::Plan, plans::Plans, stable_hash, time_of, timeline, whole_lines,
 };
 
 /// The shape of the tables. A file with another number was made by another version of
@@ -585,8 +585,8 @@ impl Index {
             Group::Session => "sp.session",
         };
         let sql = format!(
-            "SELECT {by}, sp.priced, sum(sp.requests), sum(sp.input), sum(sp.output), sum(sp.reasoning),
-                    sum(sp.cache_read), sum(sp.cache_write), sum(sp.cost)
+            "SELECT {by}, sp.priced, sum(sp.requests), total(sp.input), total(sp.output), total(sp.reasoning),
+                    total(sp.cache_read), total(sp.cache_write), sum(sp.cost)
              FROM spend sp JOIN session s ON s.key = sp.session
              WHERE sp.hour >= ?1 AND sp.hour < ?2 GROUP BY {by}, sp.priced"
         );
@@ -721,8 +721,8 @@ impl Index {
         let parents = self.parents()?;
         let mut own: HashMap<i64, Usage> = HashMap::new();
         let mut statement = self.db.prepare_cached(
-            "SELECT session, priced, sum(input), sum(output), sum(reasoning), sum(cache_read), sum(cache_write),
-                    sum(cost)
+            "SELECT session, priced, total(input), total(output), total(reasoning), total(cache_read),
+                    total(cache_write), sum(cost)
              FROM spend GROUP BY session, priced",
         )?;
         let mut rows = statement.query([])?;
@@ -802,8 +802,10 @@ impl Index {
         old: Option<&Known>,
     ) -> Result<FileRead> {
         let text = path.to_str().context("a path that is not UTF-8")?;
-        // A file gone since the folder was read is taken away by the next refresh.
-        let Ok(mut file) = File::open(path) else {
+        // A file gone since the folder was read is taken away by the next refresh. One that is
+        // not a plain file of a size a session has is passed over, and looked at again each
+        // time.
+        let Ok((mut file, _)) = open_plain(path, MOST_FILE) else {
             return Ok(FileRead::default());
         };
         let mut head = Vec::new();
@@ -825,10 +827,10 @@ impl Index {
         // of it, as they are: one older than the session it is now filed under is such a copy.
         let copy =
             harness == Harness::Omp && old.is_none_or(|old| old.session.is_none()) && copied_by_a_fork(path, header);
-        let tx = self.db.transaction()?;
         if harness == Harness::Omp && (copy || !omp::is_session(&head)) {
             // Another kind of file in OMP's folders, or a copy counted where it was written:
             // passed over until it changes.
+            let tx = self.db.transaction()?;
             write_source(
                 &tx,
                 text,
@@ -850,26 +852,36 @@ impl Index {
                 && size >= old.offset
                 && ends_a_line(&mut file, old.offset)
         });
-        let saved_facts = if can_append {
-            let state: Option<String> = tx
-                .query_row("SELECT state FROM source WHERE path = ?1", [text], |row| row.get(0))
-                .optional()?
-                .flatten();
-            state.and_then(|raw| serde_json::from_str::<Facts>(&raw).ok())
-        } else {
-            None
+        // What was read of it before, when only what was added is read now.
+        let before = match old {
+            Some(old) if can_append => {
+                let state: Option<String> = self
+                    .db
+                    .query_row("SELECT state FROM source WHERE path = ?1", [text], |row| row.get(0))
+                    .optional()?
+                    .flatten();
+                state
+                    .and_then(|raw| serde_json::from_str::<Facts>(&raw).ok())
+                    .map(|facts| (facts, old))
+            }
+            _ => None,
         };
-        let appending = saved_facts.is_some();
-        let (mut facts, key, start, new, kin) = match (saved_facts, old) {
-            (Some(facts), Some(old)) => (
-                facts,
+        let appending = before.is_some();
+        // Before the index is held for writing: a helper's facts are read from a file of its
+        // own (`.meta.json`).
+        let (mut facts, before) = match before {
+            Some((facts, old)) => (facts, Some(old)),
+            None => (Facts::new(harness, path), None),
+        };
+        let tx = self.db.transaction()?;
+        let (key, start, new, kin) = match before {
+            Some(old) => (
                 old.session.context("a read file without its session")?,
                 old.offset as u64,
                 false,
                 Vec::new(),
             ),
-            _ => {
-                let facts = Facts::new(harness, path);
+            None => {
                 let existing: Option<i64> = tx
                     .query_row("SELECT key FROM session WHERE source = ?1", [text], |row| row.get(0))
                     .optional()?;
@@ -882,7 +894,7 @@ impl Index {
                     }
                     None => write_session(&tx, text, harness, &facts)?,
                 };
-                (facts, key, 0, existing.is_none(), kin)
+                (key, 0, existing.is_none(), kin)
             }
         };
         let claims = Claims { tx: &tx, session: key };
@@ -891,15 +903,12 @@ impl Index {
             // OMP rewrites its first line, the title, in place.
             facts.line(harness, first, 0, &mut batch, &claims)?;
         }
-        let mut bytes = Vec::new();
+        // Line by line, up to the size it had when its folder was read: what is written to it
+        // meanwhile is read the next time.
         file.seek(SeekFrom::Start(start))?;
-        file.read_to_end(&mut bytes)?;
-        let end = bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |last| last + 1);
-        let mut offset = start;
-        for line in bytes[..end].split_inclusive(|&byte| byte == b'\n') {
-            facts.line(harness, line, offset, &mut batch, &claims)?;
-            offset += line.len() as u64;
-        }
+        let offset = whole_lines((&mut file).take(about.len() - start), start, MOST_LINE, |line, at| {
+            facts.line(harness, line, at, &mut batch, &claims)
+        })?;
         if facts.agent_name.is_none() && facts.parent.is_some() {
             facts.agent_name = helper_name(path, &facts.id);
         }
@@ -928,7 +937,7 @@ impl Index {
         Ok(FileRead {
             session: Some(key),
             new,
-            bytes: end as u64,
+            bytes: offset - start,
             kin,
         })
     }
@@ -1270,12 +1279,13 @@ impl Batch {
         );
         let sum = self.spend.entry(key).or_default();
         sum.requests += requests;
+        // A file can claim any count: a sum stops at the most an integer holds, not past it.
         let tokens = &mut sum.tokens;
-        tokens.input += spend.tokens.input;
-        tokens.output += spend.tokens.output;
-        tokens.reasoning += spend.tokens.reasoning;
-        tokens.cache_read += spend.tokens.cache_read;
-        tokens.cache_write += spend.tokens.cache_write;
+        tokens.input = tokens.input.saturating_add(spend.tokens.input);
+        tokens.output = tokens.output.saturating_add(spend.tokens.output);
+        tokens.reasoning = tokens.reasoning.saturating_add(spend.tokens.reasoning);
+        tokens.cache_read = tokens.cache_read.saturating_add(spend.tokens.cache_read);
+        tokens.cache_write = tokens.cache_write.saturating_add(spend.tokens.cache_write);
         sum.cost = add_cost(sum.cost, spend.cost);
     }
 }
@@ -1804,7 +1814,7 @@ fn copied_by_a_fork(path: &Path, header: &[u8]) -> bool {
     let Some(session) = omp::folder_session(path) else {
         return false;
     };
-    let Ok(file) = File::open(&session) else {
+    let Ok((file, _)) = open_plain(&session, MOST_FILE) else {
         return false;
     };
     let mut head = Vec::new();
@@ -1879,7 +1889,9 @@ fn walk_antigravity(
             .join(".system_generated")
             .join("logs")
             .join("transcript.jsonl");
-        if transcript.is_file() && seen_ids.insert(id) {
+        // Its own kind, not the kind of what a link there leads to.
+        let plain = fs::symlink_metadata(&transcript).is_ok_and(|about| about.is_file());
+        if plain && seen_ids.insert(id) {
             files.push((transcript, Harness::Antigravity));
         }
     }
@@ -2006,8 +2018,10 @@ fn conditions_of(filter: &Filter) -> (Vec<String>, Vec<Sql>) {
 }
 
 /// The usage in the columns from `first` on: input, output, reasoning, cache read and write, cost.
+/// Tokens are added up by `total()`, in real numbers: an integer `sum()` that overflows fails
+/// the whole query, and with it the list of every session.
 fn usage_of(row: &rusqlite::Row, first: usize, priced: Priced) -> rusqlite::Result<Usage> {
-    let count = |column: usize| -> rusqlite::Result<u64> { Ok(row.get::<_, i64>(column)?.max(0) as u64) };
+    let count = |column: usize| -> rusqlite::Result<u64> { Ok(row.get::<_, f64>(column)? as u64) };
     Ok(Usage {
         input: count(first)?,
         output: count(first + 1)?,
@@ -2065,7 +2079,7 @@ mod tests {
 
     use super::*;
     use crate::past::{
-        Ending, Index, Priced, StartedBy, WordKind,
+        Ending, Index, MOST_TOKENS, Priced, StartedBy, WordKind,
         fixtures::{self, Fixture},
     };
 
@@ -2908,5 +2922,120 @@ mod tests {
         let unfolded = crate::past::unfold(Harness::Antigravity, &main_transcript, tool_step).unwrap();
         assert!(unfolded.text.contains("/home/me/heron/src/scene.rs"), "{unfolded:?}");
         assert_eq!(unfolded.output.as_deref(), Some("scene contents"));
+    }
+
+    /// Requests no one could make, of 5e18 tokens each, in one file: the sums of every
+    /// session are still read. SQLite stopped them all with "integer overflow".
+    #[test]
+    fn token_counts_no_request_could_have_leave_every_sum_readable() {
+        let fixture = Fixture::new();
+        let request = |hour: &str, id: &str| {
+            format!(
+                r#"{{"type":"assistant","cwd":"/w/h","timestamp":"2026-11-23T{hour}:00:00.000Z","requestId":"{id}","message":{{"model":"claude-opus-5-5","id":"{id}","content":[],"usage":{{"input_tokens":5e18}}}}}}"#
+            )
+        };
+        let file = fixture
+            .root
+            .join("claude/-w-h/0b7e8c1a-5d2f-4c3e-9a61-2f4d8e6b1c07.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fixtures::write(&file, &[request("10", "h1"), request("11", "h2")]);
+        let (mut index, _) = refreshed(&fixture);
+        // One more in an hour already booked, read on its own: added to it in the index.
+        fixtures::append(&file, &format!("{}\n", request("10", "h3")));
+        index.refresh(&fixture.places, &mut |_| {}).unwrap();
+        let sessions = index.sessions(&Filter::default()).unwrap();
+        assert_eq!(sessions.len(), 3);
+        let huge = sessions.iter().find(|session| session.folder == "/w/h").unwrap();
+        // Each count is taken as the most a request can use.
+        assert_eq!(huge.usage.input, 3 * MOST_TOKENS as u64);
+        for group in [Group::Day, Group::Model, Group::Folder, Group::Provider, Group::Session] {
+            index.usage(group, UNIX_EPOCH, SystemTime::now()).unwrap();
+        }
+    }
+
+    /// An index made before counts were cut still holds what its files said, and a session
+    /// may hold more requests than a sum of the most each can use fits: its sums are still read.
+    #[test]
+    fn sums_are_read_whatever_counts_the_index_holds() {
+        let fixture = Fixture::new();
+        let (index, _) = refreshed(&fixture);
+        let key = index.session_at(&fixture.claude_main).unwrap().unwrap().key;
+        for hour in [100, 101] {
+            index
+                .db
+                .execute(
+                    "INSERT INTO spend (session, hour, provider, model, call, priced, requests, input, output,
+                                        reasoning, cache_read, cache_write, cost)
+                     VALUES (?1, ?2, 'anthropic', 'claude-opus-5-5', 0, ?3, 1, 5000000000000000000, 0, 0, 0, 0,
+                             NULL)",
+                    params![key, hour, Priced::Table.number()],
+                )
+                .unwrap();
+        }
+        let session = index.session(key).unwrap().unwrap();
+        assert!(session.usage.input >= 10_000_000_000_000_000_000, "{:?}", session.usage);
+        index.usage(Group::Provider, UNIX_EPOCH, SystemTime::now()).unwrap();
+    }
+
+    /// A pipe where a helper's `.meta.json` is, and a link where an Antigravity transcript is,
+    /// are not opened: the pipe held the index and its lock for good, and a link to
+    /// `/dev/zero` was read until the memory ran out.
+    #[test]
+    fn a_pipe_or_a_link_in_the_session_folders_is_not_opened() {
+        let fixture = Fixture::new();
+        let meta = fixture.claude_helper.with_extension("meta.json");
+        fs::remove_file(&meta).unwrap();
+        fixtures::pipe(&meta);
+        let antigravity = fixture.root.join(".gemini/antigravity");
+        let logs = antigravity.join("brain/0b7e8c1a-5d2f-4c3e-9a61-2f4d8e6b1c07/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let elsewhere = fixture.root.join("transcript.jsonl");
+        fixtures::write(
+            &elsewhere,
+            &[r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T14:00:00Z","content":"Linked in"}"#.into()],
+        );
+        std::os::unix::fs::symlink(&elsewhere, logs.join("transcript.jsonl")).unwrap();
+        let places = Places {
+            antigravity_dirs: vec![antigravity],
+            ..fixture.places.clone()
+        };
+        let path = fixture.index.clone();
+        let index = fixtures::soon(move || {
+            let mut index = Index::open(&path).unwrap();
+            index.refresh(&places, &mut |_| {}).unwrap();
+            index
+        });
+        // The helper is read, named by its file as one without a `.meta.json` is.
+        let helper = index.session_at(&fixture.claude_helper).unwrap().unwrap();
+        assert_eq!(helper.agent_name.as_deref(), Some("agent-a1"));
+        let linked = Filter {
+            harness: Some(Harness::Antigravity),
+            ..Filter::default()
+        };
+        assert_eq!(index.sessions(&linked).unwrap(), []);
+    }
+
+    /// A file bigger than any session (a sparse one costs nothing on disk) is not read: read
+    /// whole, it took as much memory as it said it held.
+    #[test]
+    fn a_session_file_bigger_than_any_session_is_not_read() {
+        let fixture = Fixture::new();
+        let file = fixture
+            .root
+            .join("claude/-w-big/0b7e8c1a-5d2f-4c3e-9a61-2f4d8e6b1c07.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fixtures::write(
+            &file,
+            &[r#"{"type":"user","origin":{"kind":"human"},"cwd":"/w/big","timestamp":"2026-11-23T09:00:00.000Z","message":{"role":"user","content":"Big"}}"#.into()],
+        );
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(MOST_FILE + 1)
+            .unwrap();
+        let (index, _) = refreshed(&fixture);
+        assert_eq!(index.session_at(&file).unwrap(), None);
+        assert_eq!(index.sessions(&Filter::default()).unwrap().len(), 2);
     }
 }

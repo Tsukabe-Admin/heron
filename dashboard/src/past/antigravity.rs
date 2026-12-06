@@ -17,7 +17,7 @@ use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::{Asker, Call, Event, Spend, Tokens, iso_ms};
+use super::{Asker, Call, Event, MOST_TOKENS, Spend, Tokens, iso_ms};
 use crate::sources::antigravity as live;
 
 /// Provider name recorded in Heron's Usage index for all Antigravity sessions, keeping
@@ -190,10 +190,10 @@ pub(super) fn events<'a>(line: &'a [u8], out: &mut Vec<Event<'a>>) -> Option<i64
 
             let model_name = entry.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
             let tokens = Tokens {
-                input: entry.input_tokens.max(0),
-                output: entry.output_tokens.max(0),
+                input: entry.input_tokens.clamp(0, MOST_TOKENS),
+                output: entry.output_tokens.clamp(0, MOST_TOKENS),
                 reasoning: 0,
-                cache_read: entry.cache_read_tokens.max(0),
+                cache_read: entry.cache_read_tokens.clamp(0, MOST_TOKENS),
                 cache_write: 0,
                 write_1h: 0,
             };
@@ -215,10 +215,10 @@ pub(super) fn events<'a>(line: &'a [u8], out: &mut Vec<Event<'a>>) -> Option<i64
         "CHECKPOINT" => {
             out.push(Event::Compacted);
             let tokens = Tokens {
-                input: entry.input_tokens.max(0),
-                output: entry.output_tokens.max(0),
+                input: entry.input_tokens.clamp(0, MOST_TOKENS),
+                output: entry.output_tokens.clamp(0, MOST_TOKENS),
                 reasoning: 0,
-                cache_read: entry.cache_read_tokens.max(0),
+                cache_read: entry.cache_read_tokens.clamp(0, MOST_TOKENS),
                 cache_write: 0,
                 write_1h: 0,
             };

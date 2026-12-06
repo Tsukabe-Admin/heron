@@ -10,8 +10,9 @@
 
 use std::{
     collections::HashMap,
-    fmt,
+    fmt, fs,
     future::Future,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, mpsc as channel},
@@ -341,8 +342,8 @@ struct Opened {
     helpers: Vec<Session>,
     /// The session of the agent that started it, for a helper.
     parent: Option<Session>,
-    /// Whether its folder is still there: it is taken up again in it.
-    folder_there: bool,
+    /// What its folder is to take it up again in.
+    folder: Folder,
     /// Its steps, once read.
     steps: Option<Vec<Step>>,
     trouble: Option<String>,
@@ -367,7 +368,7 @@ impl Opened {
             session,
             helpers: Vec::new(),
             parent: None,
-            folder_there: true,
+            folder: Folder::Ours,
             steps: None,
             trouble: None,
             from: 0,
@@ -424,7 +425,58 @@ pub struct Facts {
     session: Option<Session>,
     helpers: Vec<Session>,
     parent: Option<Session>,
-    folder_there: bool,
+    folder: Folder,
+}
+
+/// What a session's folder is to take the session up again in. The agent takes what is in
+/// it as its project's: an `AGENTS.md` to follow, an `.mcp.json` whose servers it starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Folder {
+    /// There, and the user's or root's.
+    Ours,
+    Gone,
+    /// Another account on this PC owns it, or the link at its path, and can put files in it:
+    /// as `/tmp/<name>` is when another account made it again after `/tmp` was cleared.
+    Shared,
+}
+
+/// What `folder` is to take a session up again in: it, and what a link there leads to, must be
+/// the user's or root's.
+fn folder_of(folder: &str) -> Folder {
+    let (Ok(link), Ok(about)) = (fs::symlink_metadata(folder), fs::metadata(folder)) else {
+        return Folder::Gone;
+    };
+    if !about.is_dir() {
+        return Folder::Gone;
+    }
+    // SAFETY: geteuid takes nothing and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    match another_account(me, [link.uid(), about.uid()]) {
+        true => Folder::Shared,
+        false => Folder::Ours,
+    }
+}
+
+/// Whether a folder whose owners are `owners` (the folder's and the link's at its path) is
+/// another account's: one that is neither the user's (`me`) nor root's. Root's `/tmp` is open
+/// to every account, but a session there is one the user started there themself.
+fn another_account(me: u32, owners: [u32; 2]) -> bool {
+    owners.into_iter().any(|owner| owner != me && owner != 0)
+}
+
+/// Why a session is not taken up again in its folder `path`, which is `folder`.
+fn why_not_in(folder: Folder, path: &str) -> Option<String> {
+    let shown = look::short_path(path);
+    match folder {
+        Folder::Ours => None,
+        Folder::Gone => Some(format!(
+            "Its folder {shown} is gone, so it cannot be taken up again there."
+        )),
+        Folder::Shared => Some(format!(
+            "Another account on this PC owns its folder {shown}, or the link to it, and can put files \
+             there that the agent would take as its project's. It is not taken up again from here."
+        )),
+    }
 }
 
 /// What the Usage tab shows.
@@ -672,6 +724,11 @@ impl Sent {
 /// window of its own, started in the session's folder. On a PC without Tern, in a window of
 /// the desktop's terminal, in the session's folder.
 pub fn take_up_again(session: &Session) -> anyhow::Result<String> {
+    // Looked at again as it starts: the folder may have gone, or been made again by another
+    // account, since the session was opened.
+    if let Some(why) = why_not_in(folder_of(&session.folder), &session.folder) {
+        bail!(why);
+    }
     if !crate::terminal::has_tern() {
         let command = session.resume().context("it cannot be taken up again")?;
         let opened = crate::terminal::open(Path::new(&session.folder), &command)?;
@@ -947,7 +1004,7 @@ impl App {
                         opened.session = facts.session.or(opened.session.take());
                         opened.helpers = facts.helpers;
                         opened.parent = facts.parent;
-                        opened.folder_there = facts.folder_there;
+                        opened.folder = facts.folder;
                     }
                     Err(why) => opened.trouble = Some(why),
                 }
@@ -995,7 +1052,12 @@ impl App {
                 Task::none()
             }
             Act::Resume => {
-                let session = self.past.opened.as_ref().and_then(|opened| opened.session.clone());
+                let session = self
+                    .past
+                    .opened
+                    .as_ref()
+                    .filter(|opened| opened.folder == Folder::Ours)
+                    .and_then(|opened| opened.session.clone());
                 // Once: until the wall shows the agent it starts, or that has had its time.
                 let Some(session) = session.filter(|session| {
                     session.resume().is_some() && !self.resuming(session.key) && self.writer(session).is_none()
@@ -1214,7 +1276,7 @@ impl App {
                         session,
                         helpers: Vec::new(),
                         parent: None,
-                        folder_there: true,
+                        folder: Folder::Ours,
                     });
                 };
                 let parent = match found.parent {
@@ -1224,7 +1286,7 @@ impl App {
                 Ok(Facts {
                     helpers: index.helpers(found.key)?,
                     parent,
-                    folder_there: Path::new(&found.folder).is_dir(),
+                    folder: folder_of(&found.folder),
                     session,
                 })
             }),
@@ -1859,16 +1921,20 @@ impl App {
                             "A helper of Antigravity has no session of its own to take up again."
                         }
                         (Harness::Antigravity, _) => "Open this conversation in Antigravity to continue it.",
-                        _ => "A helper of Claude Code has no session of its own to take up again.",
+                        (_, StartedBy::Agent) => "A helper of Claude Code has no session of its own to take up again.",
+                        _ => {
+                            "Its file is not named as Claude Code names a session (a UUID), so it is not taken up \
+                             again from here."
+                        }
                     }
                     .to_owned(),
                 );
             }
-            None if !opened.folder_there => {
-                why_not = Some(format!(
-                    "Its folder {} is gone, so it cannot be taken up again there.",
-                    look::short_path(&session.folder)
-                ));
+            None if opened.folder == Folder::Gone => why_not = why_not_in(opened.folder, &session.folder),
+            None if opened.folder == Folder::Shared => {
+                // Run by hand, as the user chooses: as it would be had they gone there themselves.
+                buttons.push(press("Copy the command", Press::Plain, Message::Past(Act::Copy)));
+                why_not = why_not_in(opened.folder, &session.folder);
             }
             None => {
                 // Not while it is taken up again: until the wall shows its agent.
@@ -3688,7 +3754,9 @@ mod tests {
     fn a_claude_code_session_its_agent_still_writes_is_shown_in_tern_and_not_resumed() {
         let fixture = Fixture::new();
         let folder = fixture.root.display().to_string();
-        let file = fixture.root.join("claude/-here/c9.jsonl");
+        let file = fixture
+            .root
+            .join("claude/-here/0b7e8c1a-5d2f-4c3e-9a61-2f4d8e6b1c07.jsonl");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         fixtures::write(
             &file,
@@ -3794,6 +3862,62 @@ mod tests {
             .chain([fixture.omp_main.display().to_string()])
             .collect();
         assert_eq!(tern_words(&session, false), Some(alone));
+    }
+
+    /// A session in `/tmp`, which root owns, is the user's to take up again: anyone can put
+    /// files there, but the user started the agent there themself. One in a folder another
+    /// account owns (one made again after `/tmp` was cleared) is not taken up again from here:
+    /// the agent would take what that account put there (an `AGENTS.md`, an `.mcp.json` it
+    /// starts) as its project's. Its command can still be copied, to be run by hand.
+    #[test]
+    fn a_session_in_another_accounts_folder_is_not_taken_up_again_from_here() {
+        let fixture = Fixture::new();
+        let file = fixture.root.join("omp/-tmp/2026-11-23T10-00-00-000Z_s8.jsonl");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut lines = vec![
+            fixtures::omp_title("In tmp"),
+            r#"{"type":"session","version":3,"id":"s8","timestamp":"2026-11-23T10:00:00.000Z","cwd":"/tmp"}"#.into(),
+        ];
+        lines.extend(prompts(0, 1));
+        lines.push(r#"{"type":"custom","customType":"session_exit","data":{"reason":"dispose","kind":"normal"},"timestamp":"2026-11-23T11:00:00.000Z"}"#.into());
+        fixtures::write(&file, &lines);
+        let mut app = reading(&fixture, None);
+        open_history(&mut app);
+        let opened = clicks(&app, "In tmp");
+        settle(&mut app, opened);
+        assert!(shows(&app, "Resume in Tern"));
+        // As `folder_of` finds a folder another account owns.
+        app.past.opened.as_mut().unwrap().folder = Folder::Shared;
+        assert!(!shows(&app, "Resume in Tern"));
+        assert!(says(&app, "Another account on this PC owns its folder"));
+        assert!(shows(&app, "Copy the command"));
+        settle(&mut app, vec![Message::Past(Act::Resume)]);
+        assert_eq!(launched_for(&file), Vec::<Vec<String>>::new());
+    }
+
+    #[test]
+    fn a_folder_is_another_accounts_when_neither_the_user_nor_root_owns_it_or_the_link_to_it() {
+        let (me, other) = (1000, 965);
+        assert!(!another_account(me, [me, me]));
+        assert!(!another_account(me, [0, 0]));
+        assert!(!another_account(me, [me, 0]));
+        assert!(another_account(me, [other, other]));
+        assert!(another_account(me, [other, me]));
+        assert!(another_account(me, [me, other]));
+        assert_eq!(folder_of("/tmp"), Folder::Ours);
+    }
+
+    /// A Claude Code session is known by its file's name, which whoever put the file there
+    /// chose; one not named as Claude Code names a session (a UUID) is not run.
+    #[test]
+    fn a_claude_code_file_not_named_as_claude_code_names_one_is_not_taken_up_again() {
+        let fixture = Fixture::new();
+        let mut app = reading(&fixture, None);
+        open_history(&mut app);
+        let opened = clicks(&app, "My snapshot");
+        settle(&mut app, opened);
+        assert!(says(&app, "not named as Claude Code names a session"));
+        assert!(!shows(&app, "Copy the command"));
     }
 
     /// A session a search finds while an agent on the wall waits for you in it is drawn in its
