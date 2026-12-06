@@ -1275,7 +1275,7 @@ impl Sandbox {
             }
             line
         };
-        let instances = incus::list().await?;
+        let instances = incus::list_with_snapshots().await?;
         let lines: Vec<String> = if instances.is_empty() {
             vec!["no sandboxes".to_owned()]
         } else {

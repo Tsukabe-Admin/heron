@@ -12,7 +12,8 @@ use std::{
     fs, io,
     path::PathBuf,
     sync::{
-        Mutex,
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self as wake, RecvTimeoutError},
     },
     thread,
@@ -63,7 +64,7 @@ const STALE: Duration = Duration::from_secs(6);
 /// How often a source is asked that tells of its changes itself, in case one was missed.
 const SELDOM: Duration = Duration::from_secs(300);
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Src {
     Processes,
     Tern,
@@ -164,7 +165,15 @@ fn run(sender: &mpsc::UnboundedSender<Update>) {
     }
     for (source, program, args, ready) in FEEDS {
         let poke = poke.clone();
-        feed::follow(program, args, ready, move |_| poke.send(source).is_ok());
+        let snapshots_told = Arc::clone(&lookout.snapshots_told);
+        feed::follow(program, args, ready, move |line| {
+            // Snapshots are read again when Incus tells of a change to them, and when its feed
+            // starts again, having perhaps missed one.
+            if source == Src::Incus && line.is_none_or(changes_snapshots) {
+                snapshots_told.store(true, Ordering::Relaxed);
+            }
+            poke.send(source).is_ok()
+        });
     }
     let (card_now, cards) = wake::channel();
     feed::follow(
@@ -247,6 +256,8 @@ pub fn once() -> anyhow::Result<Sight> {
     thread::sleep(Duration::from_millis(500));
     lookout.meters_at = None;
     lookout.sampled_at = None;
+    // Incus is asked again sooner than it may be: how busy each machine is takes two looks.
+    lookout.asked.remove(&Src::Incus);
     lookout.refresh(&mut [Src::Processes, Src::Incus].into());
     Ok(lookout.sight())
 }
@@ -264,6 +275,14 @@ struct Lookout {
     incus_polled_at: Option<Instant>,
     /// Processor time each Incus instance had used, and when that was read.
     incus_cpu: HashMap<String, (u64, Instant)>,
+    /// Incus told of a change while it had been asked too lately to be asked again: it is asked
+    /// as soon as it may be (see `incus_turn`).
+    incus_held: bool,
+    /// When the snapshots of every Incus instance were last read: between reads, each instance
+    /// keeps those it had (see `snapshots_due`).
+    snapshots_at: Option<Instant>,
+    /// Set by Incus's feed when it tells of a change to some snapshots.
+    snapshots_told: Arc<AtomicBool>,
     /// The budget in use, and what it was counted from: it changes only when that does, as when
     /// a sandbox comes or goes or the window gives one more processors. `None`: count it again.
     budget: Usage,
@@ -312,6 +331,9 @@ impl Lookout {
             incus_at: None,
             incus_polled_at: None,
             incus_cpu: HashMap::new(),
+            incus_held: false,
+            snapshots_at: None,
+            snapshots_told: Arc::new(AtomicBool::new(false)),
             budget: Usage::default(),
             budget_for: None,
             deeds_at: HashMap::new(),
@@ -336,31 +358,16 @@ impl Lookout {
     /// Asks every source that has news or whose turn it is, and says whether any was asked.
     /// `news` is emptied.
     fn refresh(&mut self, news: &mut HashSet<Src>) -> bool {
-        // News from a feed usually means new processes too.
-        if !news.is_empty() {
-            news.insert(Src::Processes);
-        }
-        if self.sessions_changed() {
-            news.insert(Src::Tern);
-        }
-        if self.antigravity_transcripts_changed() {
-            news.insert(Src::Antigravity);
-        }
-        if self.claude_changed() {
-            news.insert(Src::Claude);
-        }
-        let mut asked = false;
-        for source in ALL {
-            let due = self
-                .asked
-                .get(&source)
-                .is_none_or(|at| at.elapsed() >= self.period(source));
-            if news.remove(&source) || due {
-                self.asked.insert(source, Instant::now());
-                self.ask(source);
-                asked = true;
-            }
-        }
+        let written = [
+            (Src::Tern, self.sessions_changed()),
+            (Src::Antigravity, self.antigravity_transcripts_changed()),
+            (Src::Claude, self.claude_changed()),
+        ];
+        let written: Vec<Src> = written
+            .into_iter()
+            .filter_map(|(source, changed)| changed.then_some(source))
+            .collect();
+        let mut asked = ask_due(self, news, &written, Instant::now);
         let machines = self
             .facts
             .instances
@@ -551,7 +558,20 @@ impl Lookout {
                 };
             }
             Src::Incus => {
-                self.facts.instances = self.runtime.block_on(incus::list_everything()).map_err(said);
+                let now = Instant::now();
+                let told = self.snapshots_told.swap(false, Ordering::Relaxed);
+                let fresh = snapshots_due(self.snapshots_at, told, now);
+                // Between reads of the snapshots, each instance keeps those it had.
+                let known = match (&self.facts.instances, fresh) {
+                    (Ok(known), false) => known.as_slice(),
+                    _ => &[],
+                };
+                let listed = self.runtime.block_on(incus::list_everything(known)).map_err(said);
+                if fresh {
+                    // Snapshots that could not be read now are read at the next look.
+                    self.snapshots_at = listed.is_ok().then_some(now);
+                }
+                self.facts.instances = listed;
                 if self.facts.instances.is_ok() {
                     self.incus_at = Some(Instant::now());
                 }
@@ -792,6 +812,110 @@ impl Lookout {
             .collect(),
         }
     }
+}
+
+/// A lookout as `ask_due` sees it: which sources it asks can then be tried without asking any.
+trait Sources {
+    /// How long after it was last asked a source's turn comes again.
+    fn every(&self, source: Src) -> Duration;
+    /// Asks `source`, which may make the turn of another that comes later in `ALL` come at once.
+    fn ask_now(&mut self, source: Src);
+    /// When each source was last asked.
+    fn asked(&mut self) -> &mut HashMap<Src, Instant>;
+    /// Incus told of a change that is not seen yet: see `incus_turn`.
+    fn incus_held(&mut self) -> &mut bool;
+}
+
+impl Sources for Lookout {
+    fn every(&self, source: Src) -> Duration {
+        self.period(source)
+    }
+
+    fn ask_now(&mut self, source: Src) {
+        self.ask(source);
+    }
+
+    fn asked(&mut self) -> &mut HashMap<Src, Instant> {
+        &mut self.asked
+    }
+
+    fn incus_held(&mut self) -> &mut bool {
+        &mut self.incus_held
+    }
+}
+
+/// Asks, in the order of `ALL`, each of `sources` that has news or whose turn has come at `now()`,
+/// and says whether any was asked. `news` is emptied. News from a feed usually means new
+/// processes too; files that were `written` do not. Incus tells of every change, and a guest can
+/// make it tell without end (it says it is ready, again and again): it is asked at most once per
+/// `METERS`, and what it told meanwhile is seen at that look (see `incus_turn`).
+fn ask_due(sources: &mut impl Sources, news: &mut HashSet<Src>, written: &[Src], now: impl Fn() -> Instant) -> bool {
+    let incus_asked = sources.asked().get(&Src::Incus).copied();
+    let held = sources.incus_held();
+    let (incus_now, still) = incus_turn(news.remove(&Src::Incus), *held, incus_asked, now());
+    *held = still;
+    if incus_now {
+        news.insert(Src::Incus);
+    }
+    if !news.is_empty() {
+        news.insert(Src::Processes);
+    }
+    news.extend(written);
+    let mut asked = false;
+    for source in ALL {
+        let at = now();
+        let last = sources.asked().get(&source).copied();
+        let due = last.is_none_or(|then| at.duration_since(then) >= sources.every(source));
+        if news.remove(&source) || due {
+            sources.asked().insert(source, at);
+            sources.ask_now(source);
+            asked = true;
+        }
+    }
+    asked
+}
+
+/// Whether Incus is asked now, when it told of a change (`news`) or had told of one that is
+/// not seen yet (`held`) and was last asked `asked_at`; and whether a change is still to be seen
+/// then. However often it tells, it is asked at most once per `METERS`: what it tells meanwhile
+/// is held, and seen at the first look that may be.
+fn incus_turn(news: bool, held: bool, asked_at: Option<Instant>, now: Instant) -> (bool, bool) {
+    let told = news || held;
+    let may = asked_at.is_none_or(|at| now.duration_since(at) >= METERS);
+    (told && may, told && !may)
+}
+
+/// Whether the snapshots of every Incus instance are read at this look: when Incus told of a
+/// change to some (`told`), and every `SELDOM` in case it was missed. They change only when
+/// someone takes, restores or deletes one, which Incus tells of.
+fn snapshots_due(read_at: Option<Instant>, told: bool, now: Instant) -> bool {
+    told || read_at.is_none_or(|at| now.duration_since(at) >= SELDOM)
+}
+
+/// Whether a line of `incus monitor --type=lifecycle` tells of a change to an instance's
+/// snapshots: one taken, renamed, restored or deleted, or an instance made, renamed or deleted
+/// with its own. A guest can tell of none of these.
+fn changes_snapshots(line: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Event {
+        metadata: Lifecycle,
+    }
+    #[derive(serde::Deserialize)]
+    struct Lifecycle {
+        action: String,
+    }
+    let Ok(Event { metadata }) = serde_json::from_str(line) else {
+        return false;
+    };
+    let action = metadata.action.as_str();
+    action.starts_with("instance-snapshot-")
+        || [
+            "instance-created",
+            "instance-deleted",
+            "instance-renamed",
+            "instance-restored",
+        ]
+        .contains(&action)
 }
 
 /// Computes CPU% and memory usage for running Incus instances. CPU% deltas are only computed
@@ -1058,5 +1182,104 @@ mod tests {
             &prev_load,
         );
         assert_eq!(prev_load[id].cpu_percent, Some(50));
+    }
+
+    /// A lookout that asks nothing, and writes down what it was made to ask.
+    #[derive(Default)]
+    struct Asking {
+        asked: HashMap<Src, Instant>,
+        incus_held: bool,
+        made: Vec<Src>,
+    }
+
+    impl Sources for Asking {
+        fn every(&self, _: Src) -> Duration {
+            SELDOM
+        }
+
+        fn ask_now(&mut self, source: Src) {
+            self.made.push(source);
+        }
+
+        fn asked(&mut self) -> &mut HashMap<Src, Instant> {
+            &mut self.asked
+        }
+
+        fn incus_held(&mut self) -> &mut bool {
+            &mut self.incus_held
+        }
+    }
+
+    /// However often Incus tells of a change, as a guest that says it is ready again and again
+    /// makes it, it is asked at most once per `METERS`; and the last change it told of is still
+    /// seen, at the first look that may be, though nothing more is told.
+    #[test]
+    fn incus_is_asked_at_most_once_a_turn_and_no_change_it_told_of_is_lost() {
+        let start = Instant::now();
+        // Every source was just asked: from here on only news has one asked.
+        let mut lookout = Asking {
+            asked: ALL.map(|source| (source, start)).into(),
+            ..Asking::default()
+        };
+        let mut look = |millis: u64, news: &[Src]| {
+            lookout.made.clear();
+            let at = start + Duration::from_millis(millis);
+            ask_due(&mut lookout, &mut news.iter().copied().collect(), &[], || at);
+            lookout.made.clone()
+        };
+        assert_eq!(look(2_000, &[Src::Incus]), [Src::Processes, Src::Incus]);
+        // Told again 150 ms after each look, for ten seconds.
+        let mut asked_at = Vec::new();
+        for millis in (2_150..=12_000).step_by(150) {
+            match look(millis, &[Src::Incus]).as_slice() {
+                [] => {}
+                [Src::Processes, Src::Incus] => asked_at.push(millis),
+                other => panic!("{other:?} asked at {millis}"),
+            }
+        }
+        assert_eq!(asked_at, [4_100, 6_200, 8_300, 10_400]);
+        // What it told after that look is seen as soon as it may be, though it tells no more.
+        assert!(look(12_300, &[]).is_empty());
+        assert_eq!(look(12_400, &[]), [Src::Processes, Src::Incus]);
+        assert!(look(12_550, &[]).is_empty());
+        // Another feed's news is not held with it.
+        assert_eq!(look(12_700, &[Src::Docker]), [Src::Processes, Src::Docker]);
+    }
+
+    /// The snapshots are read at the first look, when Incus tells of a change to them, and every
+    /// `SELDOM`: not at every look. A guest can tell of no change to them.
+    #[test]
+    fn snapshots_are_read_when_incus_tells_of_a_change_to_them_and_seldom_else() {
+        let start = Instant::now();
+        assert!(snapshots_due(None, false, start));
+        assert!(!snapshots_due(Some(start), false, start + METERS));
+        assert!(!snapshots_due(Some(start), false, start + SELDOM - METERS));
+        assert!(snapshots_due(Some(start), false, start + SELDOM));
+        assert!(snapshots_due(Some(start), true, start + METERS));
+        let event = |action: &str| {
+            json!({"type": "lifecycle", "project": "default", "metadata": {
+                "action": action, "source": "/1.0/instances/c1/snapshots/s1", "project": "default"}})
+            .to_string()
+        };
+        let snapshots = [
+            "instance-snapshot-created",
+            "instance-snapshot-deleted",
+            "instance-snapshot-renamed",
+            "instance-restored",
+            "instance-created",
+            "instance-deleted",
+        ];
+        for action in snapshots {
+            assert!(changes_snapshots(&event(action)), "{action}");
+        }
+        for action in [
+            "instance-ready",
+            "instance-started",
+            "instance-shutdown",
+            "instance-updated",
+        ] {
+            assert!(!changes_snapshots(&event(action)), "{action}");
+        }
+        assert!(!changes_snapshots("instance-snapshot-created"));
     }
 }

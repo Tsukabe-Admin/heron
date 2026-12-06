@@ -7,12 +7,15 @@
 
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::unix::net::UnixStream,
     path::Path,
     process::{Child, Command, Output, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
-    thread,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -46,6 +49,25 @@ const CHANGES_EVERY: u64 = 10;
 /// is there to end a command that hangs, not one that is slow: listing a large folder of a
 /// Windows sandbox takes many seconds, most of them before PowerShell has started.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+// How much of what a command prints or Incus answers is read, by what it is. Some of it is a
+// guest's to decide: `ss` and `find` run in it and may be its own programs that never stop
+// printing, and its screen and what it says of itself are as large as it makes them. Past its
+// limit a command is stopped and nothing of it is shown.
+/// What `ss -ltnH` prints: a line for each socket that listens.
+const PORTS_BYTES: usize = 1024 * 1024;
+/// A folder's listing: `ENTRIES` entries, each with a long name.
+const FOLDER_BYTES: usize = 4 * 1024 * 1024;
+/// What a console or a log prints, of which the last `LINES` are shown. Incus keeps up to 8 MiB
+/// of a virtual machine's console.
+const LOG_BYTES: usize = 16 * 1024 * 1024;
+/// What a command says on its error output when it is not a log.
+const SAID_BYTES: usize = 64 * 1024;
+/// A picture of a virtual machine's screen: a large one in noise.
+const SCREEN_BYTES: usize = 32 * 1024 * 1024;
+/// Any other answer of Incus.
+const ANSWER_BYTES: usize = 8 * 1024 * 1024;
+/// How many entries of a folder are listed: one that holds more says so instead.
+const ENTRIES: usize = 10_000;
 /// Slice duration when sleeping between `watch()` polls so closed views exit promptly.
 const WATCH_SLICE: Duration = Duration::from_millis(200);
 /// Raised to have what agents changed read again at once.
@@ -269,7 +291,12 @@ impl Want {
     pub fn look(&self) -> Seen {
         let seen = match self {
             Self::Screen { project, name } => {
-                incus_get(&format!("/1.0/instances/{name}/console?type=vga&project={project}")).map(Seen::Screen)
+                let (name, project) = (incus::escaped(name), incus::escaped(project));
+                incus_get(
+                    &format!("/1.0/instances/{name}/console?type=vga&project={project}"),
+                    SCREEN_BYTES,
+                )
+                .map(Seen::Screen)
             }
             Self::Console { project, name } => {
                 printed("incus", &["console", name, "--project", project, "--show-log"]).map(Seen::Lines)
@@ -283,16 +310,17 @@ impl Want {
                 .map(Seen::Limits),
             Self::Cards => gpu::cards().map(Seen::Cards),
             Self::Runtime { runtime, pid } => runtimes::look(*runtime, *pid).map(Seen::Runtime),
-            Self::Snapshots { name } => incus_get(&format!(
-                "/1.0/instances/{name}/snapshots?recursion=1&project={}",
-                incus::PROJECT
-            ))
+            Self::Snapshots { name } => incus_get(
+                &format!("/1.0/instances/{name}/snapshots?recursion=1&project={}", incus::PROJECT),
+                ANSWER_BYTES,
+            )
             .and_then(|answer| snapshots(&answer))
             .map(Seen::Snapshots),
             Self::Sandbox { name } => sandbox(name).map(Seen::Sandbox),
             Self::Folder { name, path, windows } => incus::folder_line(name, path, *windows)
-                .and_then(|line| incus_out(&line))
-                .map(|printed| Seen::Folder(entries(&printed))),
+                .and_then(|line| incus_out(&line, FOLDER_BYTES))
+                .and_then(|printed| entries(&printed))
+                .map(Seen::Folder),
             Self::File { name, path } => file_start(name, path),
             Self::Session { session_file } => Ok(if antigravity::is_transcript(session_file) {
                 Seen::Session {
@@ -448,16 +476,30 @@ fn sleep_while_open<T>(sender: &mpsc::UnboundedSender<T>, duration: Duration) {
     }
 }
 
-/// The body of a GET on Incus's own local address. HTTP/1.0, so the answer ends when Incus
-/// closes the connection.
-fn incus_get(path: &str) -> Result<Vec<u8>> {
+/// The body of a GET on Incus's own local address, if it is no longer than `limit`.
+fn incus_get(path: &str, limit: usize) -> Result<Vec<u8>> {
     let patience = Some(Duration::from_secs(3));
-    let mut stream = UnixStream::connect(INCUS_SOCKET).context("Incus cannot be reached")?;
+    let stream = UnixStream::connect(INCUS_SOCKET).context("Incus cannot be reached")?;
     stream.set_read_timeout(patience)?;
     stream.set_write_timeout(patience)?;
+    get(stream, path, limit)
+}
+
+/// The body of a GET of `path` on `stream`, if the whole answer is no longer than `limit`: some
+/// answers are as large as a guest makes them. HTTP/1.0, so the answer ends when the other side
+/// closes the connection.
+fn get(mut stream: impl Read + Write, path: &str, limit: usize) -> Result<Vec<u8>> {
     write!(stream, "GET {path} HTTP/1.0\r\nHost: incus\r\n\r\n")?;
     let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).context("Incus stopped answering")?;
+    stream
+        .take(limit as u64 + 1)
+        .read_to_end(&mut answer)
+        .context("Incus stopped answering")?;
+    ensure!(
+        answer.len() <= limit,
+        "Incus's answer is too long: more than {} MiB",
+        limit >> 20
+    );
     let end = answer
         .windows(4)
         .position(|bytes| bytes == b"\r\n\r\n")
@@ -515,13 +557,16 @@ fn sandbox(name: &str) -> Result<Sandbox> {
     struct Answer {
         metadata: incus::Instance,
     }
-    let answer = incus_get(&format!("/1.0/instances/{name}?recursion=1&project={}", incus::PROJECT))?;
+    let answer = incus_get(
+        &format!("/1.0/instances/{name}?recursion=1&project={}", incus::PROJECT),
+        ANSWER_BYTES,
+    )?;
     let Answer { metadata: instance } =
         serde_json::from_slice(&answer).context("Incus's answer is not the sandbox it was asked for")?;
     let address = instance.address().map(str::to_owned);
     let ports = match instance.is_running() && !instance.is_windows() && address.is_some() {
         true => incus::listening_line(name)
-            .and_then(|line| incus_out(&line))
+            .and_then(|line| incus_out(&line, PORTS_BYTES))
             .map(|printed| ports(&printed))
             .map_err(|error| format!("{error:#}")),
         false => Ok(Vec::new()),
@@ -553,8 +598,9 @@ fn ports(printed: &[u8]) -> Vec<u16> {
 }
 
 /// The entries of a folder, as `incus::folder_line` printed them: folders first, then files,
-/// each by name, as a person sorts them.
-fn entries(printed: &[u8]) -> Vec<Entry> {
+/// each by name, as a person sorts them. No more than `ENTRIES`: a folder that holds more is
+/// said to.
+fn entries(printed: &[u8]) -> Result<Vec<Entry>> {
     let mut entries: Vec<Entry> = printed
         .split(|byte| *byte == 0)
         .filter_map(|record| {
@@ -570,9 +616,14 @@ fn entries(printed: &[u8]) -> Vec<Entry> {
                 changed: changed.split('.').next()?.parse().ok(),
             })
         })
+        .take(ENTRIES + 1)
         .collect();
+    ensure!(
+        entries.len() <= ENTRIES,
+        "This folder holds more than {ENTRIES} entries, too many to list here."
+    );
     entries.sort_by_cached_key(|entry| (!entry.folder, entry.name.to_lowercase()));
-    entries
+    Ok(entries)
 }
 
 /// Kills and reaps a spawned child if dropped before explicit completion.
@@ -606,28 +657,26 @@ impl Drop for ChildGuard {
 }
 
 /// Runs `cmd` with null stdin, draining stdout/stderr on background threads, killing and reaping
-/// the child if it does not finish within `timeout`.
-fn run_bounded(mut cmd: Command, program: &str, timeout: Duration) -> Result<Output> {
+/// the child if it does not finish within `timeout`, or once it prints more than `caps` allow
+/// on stdout or on stderr: then it is refused as too long, and what it printed is dropped.
+fn run_bounded(mut cmd: Command, program: &str, timeout: Duration, caps: Caps) -> Result<Output> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut guard = ChildGuard::new(cmd.spawn().with_context(|| format!("could not run `{program}`"))?);
     let child = guard.child_mut().expect("child present");
-    let mut stdout_pipe = child.stdout.take().context("no stdout pipe")?;
-    let mut stderr_pipe = child.stderr.take().context("no stderr pipe")?;
-    let out_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stdout_pipe.read_to_end(&mut buf);
-        (buf, res)
-    });
-    let err_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stderr_pipe.read_to_end(&mut buf);
-        (buf, res)
-    });
+    let stdout_pipe = child.stdout.take().context("no stdout pipe")?;
+    let stderr_pipe = child.stderr.take().context("no stderr pipe")?;
+    let too_long = Arc::new(AtomicBool::new(false));
+    let out_reader = read_up_to(stdout_pipe, caps.stdout, Arc::clone(&too_long));
+    let err_reader = read_up_to(stderr_pipe, caps.stderr, Arc::clone(&too_long));
     let deadline = Instant::now() + timeout;
     let status = loop {
+        // A reader at its limit reads no more, so the child is left writing into a full pipe.
+        if too_long.load(Ordering::Relaxed) {
+            break None;
+        }
         if let Some(status) = guard.child_mut().expect("child present").try_wait()? {
             guard.take();
-            break status;
+            break Some(status);
         }
         let now = Instant::now();
         if now >= deadline {
@@ -638,11 +687,40 @@ fn run_bounded(mut cmd: Command, program: &str, timeout: Duration) -> Result<Out
         }
         thread::sleep((deadline - now).min(Duration::from_millis(20)));
     };
+    guard.kill_and_wait();
     let (stdout, out_res) = out_reader.join().unwrap_or_else(|_| (Vec::new(), Ok(0)));
     let (stderr, err_res) = err_reader.join().unwrap_or_else(|_| (Vec::new(), Ok(0)));
+    // It may also have printed too much just before it ended.
+    let Some(status) = status.filter(|_| !too_long.load(Ordering::Relaxed)) else {
+        bail!("`{program}` printed too much and was stopped: output too long");
+    };
     out_res?;
     err_res?;
     Ok(Output { status, stdout, stderr })
+}
+
+/// How much of each of its outputs `run_bounded` reads of a command.
+#[derive(Clone, Copy)]
+struct Caps {
+    stdout: usize,
+    stderr: usize,
+}
+
+/// Reads `pipe` to its end on a thread of its own, but no more than `limit` bytes: one more
+/// raises `too_long`, and the rest stays unread.
+fn read_up_to(
+    pipe: impl Read + Send + 'static,
+    limit: usize,
+    too_long: Arc<AtomicBool>,
+) -> JoinHandle<(Vec<u8>, io::Result<usize>)> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = pipe.take(limit as u64 + 1).read_to_end(&mut buf);
+        if buf.len() > limit {
+            too_long.store(true, Ordering::Relaxed);
+        }
+        (buf, res)
+    })
 }
 
 /// The first `FILE_START` bytes of the file `path` of the sandbox `name`, as text when it is.
@@ -712,12 +790,17 @@ fn file_start(name: &str, path: &str) -> Result<Seen> {
     Ok(Seen::File { text, more })
 }
 
-/// Runs `incus` with `line`, made by `heron_core::incus`: what it printed, or Incus's own words
-/// when it printed nothing and failed. A listing can fail for one entry and still list the rest.
-fn incus_out(line: &[String]) -> Result<Vec<u8>> {
+/// Runs `incus` with `line`, made by `heron_core::incus`: what it printed, up to `limit` bytes,
+/// or Incus's own words when it printed nothing and failed. A listing can fail for one entry and
+/// still list the rest.
+fn incus_out(line: &[String], limit: usize) -> Result<Vec<u8>> {
     let mut cmd = Command::new("incus");
     cmd.args(line);
-    let out = run_bounded(cmd, "incus", COMMAND_TIMEOUT)?;
+    let caps = Caps {
+        stdout: limit,
+        stderr: SAID_BYTES,
+    };
+    let out = run_bounded(cmd, "incus", COMMAND_TIMEOUT, caps)?;
     if !out.status.success() && out.stdout.is_empty() {
         let said = String::from_utf8_lossy(&out.stderr);
         bail!("{}", said.trim().trim_start_matches("Error: "));
@@ -729,7 +812,11 @@ fn incus_out(line: &[String]) -> Result<Vec<u8>> {
 fn printed(program: &str, args: &[&str]) -> Result<Vec<String>> {
     let mut cmd = Command::new(program);
     cmd.args(args);
-    let out = run_bounded(cmd, program, COMMAND_TIMEOUT)?;
+    let caps = Caps {
+        stdout: LOG_BYTES,
+        stderr: LOG_BYTES,
+    };
+    let out = run_bounded(cmd, program, COMMAND_TIMEOUT, caps)?;
     let text = [out.stdout, out.stderr].concat();
     let text = plain(&String::from_utf8_lossy(&text));
     ensure!(out.status.success(), "{}", text.trim().to_owned());
@@ -882,13 +969,55 @@ LISTEN 0      4096            [::]:5355    [::]:*
     fn a_folder_lists_folders_first_then_files_by_name() {
         let printed = b"f\t607\t1784307900.0000000000\t.bashrc\0d\t4096\t1795480285.5\tsrc\0\
 f\t12\t1795480000\tNotes with\ttab.txt\0d\t4096\t1795480285\tBuild\0f\tx\ty\tbroken\0half\0";
-        let entries = entries(printed);
+        let entries = entries(printed).unwrap();
         let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, ["Build", "src", ".bashrc", "broken", "Notes with\ttab.txt"]);
         assert_eq!(entries[1].bytes, None);
         assert_eq!(entries[1].changed, Some(1_795_480_285));
         assert_eq!(entries[2].bytes, Some(607));
         assert_eq!((entries[3].bytes, entries[3].changed), (None, None));
+    }
+
+    /// A folder that holds more than is listed says so, instead of showing a part of it as if
+    /// it were all; a guest's `find` that prints tiny records without end cannot fill the window.
+    #[test]
+    fn a_folder_with_more_entries_than_are_listed_says_so() {
+        let printed = |count: usize| b"f\t1\t1\tx\0".repeat(count);
+        assert_eq!(entries(&printed(ENTRIES)).unwrap().len(), ENTRIES);
+        let error = entries(&printed(ENTRIES + 1)).unwrap_err().to_string();
+        assert!(error.contains("more than 10000 entries"), "{error}");
+    }
+
+    /// An answer longer than its limit is refused, read no further than the limit: a guest
+    /// makes its screen and what it says of itself as large as it likes.
+    #[test]
+    fn an_answer_of_incus_longer_than_its_limit_is_refused() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        // As Incus does: the request is read, then answered.
+        let answer = |mut theirs: UnixStream, head: &'static [u8]| {
+            let mut request = [0; 1024];
+            let _ = theirs.read(&mut request);
+            let _ = theirs.write_all(head);
+            theirs
+        };
+        let answering = thread::spawn(move || {
+            let mut theirs = answer(theirs, b"HTTP/1.0 200 OK\r\n\r\n");
+            let chunk = vec![b'a'; 64 * 1024];
+            // 64 MiB at most: once the answer is refused nothing reads it, and writing fails.
+            let sent = (0..1024).take_while(|_| theirs.write_all(&chunk).is_ok()).count();
+            sent * chunk.len()
+        });
+        let error = get(&ours, "/1.0/instances/x?recursion=1", 1024 * 1024).unwrap_err();
+        drop(ours);
+        assert!(error.to_string().contains("too long"), "{error:#}");
+        assert!(answering.join().unwrap() < 4 * 1024 * 1024, "the answer was read on");
+
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let answering = thread::spawn(move || {
+            answer(theirs, b"HTTP/1.0 200 OK\r\nX: y\r\n\r\n{}");
+        });
+        assert_eq!(get(&ours, "/1.0", 1024).unwrap(), b"{}");
+        answering.join().unwrap();
     }
 
     #[test]
@@ -987,16 +1116,58 @@ f\t12\t1795480000\tNotes with\ttab.txt\0d\t4096\t1795480285\tBuild\0f\tx\ty\tbro
     fn run_bounded_kills_hanging_process_and_captures_output() {
         let mut ok_cmd = Command::new("sh");
         ok_cmd.args(["-c", "printf 'hello\\n'"]);
-        let out = run_bounded(ok_cmd, "sh", Duration::from_secs(2)).unwrap();
+        let caps = Caps {
+            stdout: 1024,
+            stderr: 1024,
+        };
+        let out = run_bounded(ok_cmd, "sh", Duration::from_secs(2), caps).unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout, b"hello\n");
 
         let mut hang_cmd = Command::new("sh");
         hang_cmd.args(["-c", "sleep 30"]);
         let begun = Instant::now();
-        let err = run_bounded(hang_cmd, "sh", Duration::from_millis(100)).unwrap_err();
+        let err = run_bounded(hang_cmd, "sh", Duration::from_millis(100), caps).unwrap_err();
         assert!(begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
         assert!(err.to_string().contains("timed out"), "{err:#}");
+    }
+
+    /// A program that prints more than is read, as a guest's own `ss` or `find` may without
+    /// end, is stopped at once and refused: neither kept running nor read for a minute.
+    #[test]
+    fn a_command_that_prints_too_much_is_stopped_at_its_limit() {
+        let caps = Caps {
+            stdout: 64 * 1024,
+            stderr: 1024,
+        };
+        let run = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            let begun = Instant::now();
+            let result = run_bounded(cmd, "sh", Duration::from_secs(20), caps);
+            (result.map(|out| out.stdout.len()), begun.elapsed())
+        };
+        // Five megabytes, then it stays, as a program that never ends would.
+        let (result, took) = run("head -c 5000000 /dev/zero; exec sleep 30");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("output too long"), "{error}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        // Too much on its error output is refused as well.
+        let error = run("head -c 100000 /dev/zero >&2; exec sleep 30")
+            .0
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("output too long"), "{error}");
+        // Printing for ever: it is killed, not left running.
+        let pid_file = std::env::temp_dir().join(format!("heron-view-yes-{}", std::process::id()));
+        let (result, took) = run(&format!("echo $$ > {}; exec yes", pid_file.display()));
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        let _ = fs::remove_file(&pid_file);
+        assert!(result.unwrap_err().to_string().contains("output too long"));
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert!(!Path::new(&format!("/proc/{}", pid.trim())).exists(), "yes still runs");
+        // Up to its limit, all of it is read.
+        assert_eq!(run("head -c 65536 /dev/zero").0.unwrap(), 64 * 1024);
     }
 
     #[test]

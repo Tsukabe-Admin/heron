@@ -8,7 +8,9 @@
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsStr,
+    fmt::Write as _,
     process::Stdio,
+    task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -147,6 +149,14 @@ const ADMIN: Limits = Limits {
     head: 16 * 1024 * 1024,
     tail: 0,
     stop_when_full: false,
+};
+/// What one running instance says of itself (`/1.0/instances/<name>/state`): a few KiB, more
+/// for a guest with many network cards. The guest decides how long it is, so it is read for
+/// that instance alone and no further than this.
+const STATE: Limits = Limits {
+    head: 1024 * 1024,
+    tail: 0,
+    stop_when_full: true,
 };
 /// Build logs put the error at the end, so most of the budget goes to the tail.
 const EXEC: Limits = Limits {
@@ -336,7 +346,7 @@ const NETWORK_LIST_ARGS: [&str; 4] = ["network", "list", "--format", "json"];
 const NETWORK_GET_IPV4_ARGS: [&str; 4] = ["network", "get", SITES_BRIDGE, "ipv4.address"];
 const NETWORK_LEASES_ARGS: [&str; 5] = ["network", "list-leases", SITES_BRIDGE, "--format", "json"];
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Named {
     name: String,
 }
@@ -534,7 +544,11 @@ pub struct Instance {
     /// here, with its size.
     #[serde(default)]
     devices: BTreeMap<String, BTreeMap<String, String>>,
+    /// What a running guest says of itself: its network cards and addresses, its processor
+    /// time and memory. Only `list_everything` and `wait_ready` read it, for each instance
+    /// alone (see `list`).
     state: Option<State>,
+    /// Only `list_everything` and `list_with_snapshots` read them.
     snapshots: Option<Vec<Named>>,
 }
 
@@ -1003,18 +1017,176 @@ async fn change_with(
     Ok(())
 }
 
+/// The sandboxes, as Incus keeps them: name, status, settings and devices. Without what each
+/// guest says of itself, which grows with every address the guest gives itself (about 75 bytes
+/// each): with it, one guest could make the whole list too long to read, and with it every
+/// sandbox lost to the reaper, the tools and the window. `--columns n` leaves it out.
 pub async fn list() -> Result<Vec<Instance>> {
-    let json = admin(&["list", "--format", "json"], None, SHORT, "could not list sandboxes").await?;
+    let args = ["list", "--format", "json", "--columns", "n"];
+    let json = admin(&args, None, SHORT, "could not list sandboxes").await?;
     serde_json::from_str(&json).context("unexpected `incus list` output")
 }
 
-/// Every instance in every Incus project, for the dashboard. Read only.
-pub async fn list_everything() -> Result<Vec<Instance>> {
-    let out = run_in(&[], &["list", "--all-projects", "--format", "json"], None, SHORT, ADMIN).await?;
-    if out.code != Some(0) || out.deadline_hit {
-        return Err(failure(out, "could not list the Incus instances"));
+/// The sandboxes as `list` gives them, each with its snapshots, for list_envs. One whose
+/// snapshots cannot be read, such as one deleted meanwhile, is listed without them.
+pub async fn list_with_snapshots() -> Result<Vec<Instance>> {
+    let mut sandboxes = list().await?;
+    read_parts(&mut sandboxes, false, &answer).await;
+    Ok(sandboxes)
+}
+
+/// Every instance in every Incus project, for the dashboard. Read only. One that is in `known`,
+/// an earlier list, keeps the snapshots it had there; those of the others are read.
+pub async fn list_everything(known: &[Instance]) -> Result<Vec<Instance>> {
+    everything_with(known, &answer).await
+}
+
+/// `list_everything` with `ask`, which runs one whole `incus` command line within a deadline,
+/// with its output kept to limits, and returns what it printed. The list leaves out what each
+/// guest says of itself (see `list`) and the snapshots: `read_parts` reads them.
+async fn everything_with(
+    known: &[Instance],
+    ask: &impl AsyncFn(&[String], Limits, Duration) -> Result<String>,
+) -> Result<Vec<Instance>> {
+    let list = ["list", "--all-projects", "--format", "json", "--columns", "n"].map(String::from);
+    let json = ask(&list, ADMIN, SHORT)
+        .await
+        .context("could not list the Incus instances")?;
+    let mut instances: Vec<Instance> = serde_json::from_str(&json).context("unexpected `incus list` output")?;
+    for instance in &mut instances {
+        let before = known
+            .iter()
+            .find(|before| before.project == instance.project && before.name == instance.name);
+        instance.snapshots = before.and_then(|before| before.snapshots.clone());
     }
-    serde_json::from_str(&out.stdout.into_text()).context("unexpected `incus list` output")
+    read_parts(&mut instances, true, ask).await;
+    Ok(instances)
+}
+
+/// How long Incus has to answer for one part of one instance. What a virtual machine says of
+/// itself comes from its own agent, which may never answer: that instance is left without it,
+/// and holds up no other for long.
+const PART_TIME: Duration = Duration::from_secs(5);
+/// How many instances' parts are asked for at once.
+const PARTS_AT_ONCE: usize = 4;
+
+/// Reads, with `ask` (see `everything_with`), what a list leaves out: the snapshots of each
+/// instance whose snapshots are not known, and with `state` what each running one says of
+/// itself. Each instance alone, `PARTS_AT_ONCE` at a time and each part within `PART_TIME`, so
+/// that the whole takes a few such turns at most. A part that cannot be read is left out, of
+/// that instance alone.
+async fn read_parts(
+    instances: &mut [Instance],
+    state: bool,
+    ask: &impl AsyncFn(&[String], Limits, Duration) -> Result<String>,
+) {
+    // Made all before any is awaited, each by a function of its own: a future that holds a
+    // closure over borrowed instances cannot be shown to be `Send`, which the server's tools need.
+    let reads: Vec<_> = instances
+        .iter()
+        .map(|instance| parts_of(instance, state, ask))
+        .collect();
+    let parts = together(reads, PARTS_AT_ONCE).await;
+    for (instance, (snapshots, said)) in instances.iter_mut().zip(parts) {
+        if let Some(json) = snapshots {
+            instance.snapshots = serde_json::from_str(&json).ok();
+        }
+        instance.state = said.and_then(|json| serde_json::from_str(&json).ok());
+    }
+}
+
+/// What `read_parts` asks Incus of `instance`: its snapshots, when they are not known, and with
+/// `state` what it says of itself, when it runs. Each as Incus answered, if it did.
+async fn parts_of(
+    instance: &Instance,
+    state: bool,
+    ask: &impl AsyncFn(&[String], Limits, Duration) -> Result<String>,
+) -> (Option<String>, Option<String>) {
+    let snapshots = match instance.snapshots {
+        Some(_) => None,
+        None => ask(&part_line(instance, "snapshots?recursion=1"), ADMIN, PART_TIME)
+            .await
+            .ok(),
+    };
+    let said = match state && instance.is_running() {
+        true => ask(&part_line(instance, "state"), STATE, PART_TIME).await.ok(),
+        false => None,
+    };
+    (snapshots, said)
+}
+
+/// Runs `jobs`, no more than `width` at a time (one at least), and gives what each came to, in
+/// their order.
+async fn together<F: Future>(jobs: Vec<F>, width: usize) -> Vec<F::Output> {
+    let width = width.max(1);
+    let mut waiting = jobs.into_iter().enumerate();
+    let mut running = Vec::new();
+    let mut done = Vec::new();
+    std::future::poll_fn(|context| {
+        loop {
+            let room = width - running.len();
+            running.extend(waiting.by_ref().take(room).map(|(at, job)| (at, Box::pin(job))));
+            if running.is_empty() {
+                return Poll::Ready(());
+            }
+            let before = running.len();
+            running.retain_mut(|(at, job)| match job.as_mut().poll(context) {
+                Poll::Ready(out) => {
+                    done.push((*at, out));
+                    false
+                }
+                Poll::Pending => true,
+            });
+            if running.len() == before {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await;
+    done.sort_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, out)| out).collect()
+}
+
+/// The whole `incus` command line that asks Incus for `part` of `instance`, `state` or
+/// `snapshots?recursion=1`, in its own project.
+fn part_line(instance: &Instance, part: &str) -> Vec<String> {
+    let joint = if part.contains('?') { '&' } else { '?' };
+    let (name, project) = (escaped(&instance.name), escaped(&instance.project));
+    vec![
+        "query".to_owned(),
+        format!("/1.0/instances/{name}/{part}{joint}project={project}"),
+    ]
+}
+
+/// `text` as one part of a URL, a path segment or a query value: every byte but ASCII letters,
+/// digits and `-._~` as `%XX`. Incus allows `&`, `#`, `?` and spaces in a project's name: as
+/// they are, `dev&ci` would ask for project `dev`.
+pub fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(char::from(byte)),
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Runs a whole command line within `deadline`, its output kept to `limits`: what it printed, or
+/// why not. Output past `limits` is refused, not cut: cut JSON says nothing.
+async fn answer(line: &[String], limits: Limits, deadline: Duration) -> Result<String> {
+    let out = run_in(&[], line, None, deadline, limits).await?;
+    ensure!(
+        out.stdout.omitted() == 0,
+        "Incus's answer is too long: more than {} KiB",
+        limits.head / 1024
+    );
+    if out.code != Some(0) || out.deadline_hit {
+        return Err(failure(out, "could not ask Incus"));
+    }
+    Ok(out.stdout.into_text())
 }
 
 /// Where a request for a sandbox comes from, as far as this process can tell: the programs
@@ -1190,7 +1362,7 @@ pub async fn wait_ready(id: &str, template: &Template, network: Network) -> Resu
         let started = exec(id, &probe, None, Duration::from_secs(15))
             .await
             .is_ok_and(|out| out.code == Some(0));
-        if started && (network == Network::None || instance(id).await?.address().is_some()) {
+        if started && (network == Network::None || has_address(id).await?) {
             return Ok(());
         }
         ensure!(
@@ -1200,6 +1372,15 @@ pub async fn wait_ready(id: &str, template: &Template, network: Network) -> Resu
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// Whether the sandbox `id` has an address of its own yet. Its addresses are in what it says of
+/// itself, read for it alone: only it can make that too long to read.
+async fn has_address(id: &str) -> Result<bool> {
+    let mut sandbox = instance(id).await?;
+    let state = answer(&part_line(&sandbox, "state"), STATE, SHORT).await?;
+    sandbox.state = Some(serde_json::from_str(&state).context("unexpected `incus query` output")?);
+    Ok(sandbox.address().is_some())
 }
 
 /// Run `argv` inside the sandbox. `deadline` only stops the local client: the command itself
@@ -2066,6 +2247,192 @@ mod tests {
             }),
         );
         assert_eq!(fallback.address(), Some("10.43.84.99"));
+    }
+
+    /// A guest that says too much of itself, here with the 250 000 addresses one gives itself
+    /// in a few minutes, loses its own numbers and nothing else: every machine is still listed,
+    /// and the others keep their numbers and snapshots. The stand-in answers as Incus does: a
+    /// list carries what each guest says of itself unless only names are asked for, and an
+    /// answer longer than its limit is refused.
+    #[test]
+    fn a_guest_that_says_too_much_of_itself_loses_only_its_own_numbers() {
+        let state = |name: &str| {
+            let address = r#"{"family":"inet","address":"10.99.0.1","netmask":"32","scope":"global"},"#;
+            let addresses = if name == "noisy" {
+                address.repeat(250_000)
+            } else {
+                String::new()
+            };
+            let lo = format!(r#"{addresses}{{"family":"inet","address":"127.0.0.1","netmask":"8","scope":"local"}}"#);
+            format!(
+                r#"{{"cpu":{{"usage":494613000}},"memory":{{"usage":83386368}},"network":{{"lo":{{"addresses":[{lo}]}}}}}}"#
+            )
+        };
+        let snapshots = r#"[{"name":"before","stateful":false}]"#;
+        let machine = |name: &str, names_only: bool| {
+            let (state, snapshots) = match names_only {
+                true => ("null".to_owned(), "null"),
+                false => (state(name), snapshots),
+            };
+            format!(
+                r#"{{"name":"{name}","status":"Running","project":"ai-sandbox","type":"container","config":{{}},"state":{state},"snapshots":{snapshots}}}"#
+            )
+        };
+        let ask = async |line: &[String], limits: Limits, _: Duration| {
+            let answer = match line[0].as_str() {
+                "list" => {
+                    let names_only = line.windows(2).any(|pair| pair == ["--columns", "n"]);
+                    format!("[{},{}]", machine("calm", names_only), machine("noisy", names_only))
+                }
+                _ => {
+                    let path = line[1].strip_prefix("/1.0/instances/").unwrap();
+                    let (name, part) = path.split_once('/').unwrap();
+                    match part.starts_with("state") {
+                        true => state(name),
+                        false => snapshots.to_owned(),
+                    }
+                }
+            };
+            ensure!(answer.len() <= limits.head, "Incus's answer is too long");
+            Ok(answer)
+        };
+        let listed = at_once(everything_with(&[], &ask)).unwrap();
+        let seen: Vec<_> = listed
+            .iter()
+            .map(|machine| {
+                let snapshots: Vec<&str> = machine.snapshots().collect();
+                (
+                    machine.name.as_str(),
+                    machine.memory_bytes(),
+                    machine.cpu_nanos(),
+                    snapshots,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("calm", Some(83_386_368), Some(494_613_000), vec!["before"]),
+                ("noisy", None, None, vec!["before"])
+            ]
+        );
+    }
+
+    /// A machine's snapshots are read once and kept: a later look reads those of a machine it
+    /// did not know, and of none other, however often the window looks.
+    #[test]
+    fn snapshots_known_from_an_earlier_list_are_kept_and_not_asked_for_again() {
+        let machines = std::cell::Cell::new(&["first", "second"][..]);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ask = async |line: &[String], _: Limits, _: Duration| {
+            if line[0] == "list" {
+                let listed = machines.get().iter().map(|name| {
+                    format!(
+                        r#"{{"name":"{name}","status":"Stopped","project":"default","state":null,"snapshots":null}}"#
+                    )
+                });
+                return Ok(format!("[{}]", listed.collect::<Vec<_>>().join(",")));
+            }
+            asked.borrow_mut().push(line[1].clone());
+            let name = line[1]
+                .strip_prefix("/1.0/instances/")
+                .unwrap()
+                .split('/')
+                .next()
+                .unwrap();
+            Ok(format!(r#"[{{"name":"{name}-before"}}]"#))
+        };
+        let snapshots = |listed: &[Instance]| -> Vec<Vec<String>> {
+            let names = |machine: &Instance| machine.snapshots().map(str::to_owned).collect();
+            listed.iter().map(names).collect()
+        };
+        let first = at_once(everything_with(&[], &ask)).unwrap();
+        assert_eq!(snapshots(&first), [["first-before"], ["second-before"]]);
+        assert_eq!(asked.take().len(), 2);
+
+        let again = at_once(everything_with(&first, &ask)).unwrap();
+        assert_eq!(snapshots(&again), snapshots(&first));
+        assert!(asked.take().is_empty(), "snapshots asked for again");
+
+        machines.set(&["first", "second", "third"]);
+        let third = at_once(everything_with(&again, &ask)).unwrap();
+        assert_eq!(snapshots(&third)[2], ["third-before"]);
+        assert_eq!(
+            asked.take(),
+            ["/1.0/instances/third/snapshots?recursion=1&project=default"]
+        );
+    }
+
+    /// Guests whose agents never answer hold up a look for a few seconds, not a minute each:
+    /// each loses its own numbers, and a guest that answers keeps its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_at_incus_takes_a_few_seconds_however_many_guests_never_answer() {
+        let names = ["calm", "stuck-1", "stuck-2", "stuck-3", "stuck-4", "stuck-5", "stuck-6"];
+        let ask = async |line: &[String], _: Limits, deadline: Duration| {
+            if line[0] == "list" {
+                let listed = names.map(|name| {
+                    format!(
+                        r#"{{"name":"{name}","status":"Running","project":"default","state":null,"snapshots":null}}"#
+                    )
+                });
+                return Ok(format!("[{}]", listed.join(",")));
+            }
+            if line[1].contains("/snapshots") {
+                return Ok("[]".to_owned());
+            }
+            if line[1].starts_with("/1.0/instances/stuck-") {
+                tokio::time::sleep(deadline).await;
+                anyhow::bail!("could not ask Incus: Incus did not answer in time");
+            }
+            Ok(r#"{"memory":{"usage":83386368}}"#.to_owned())
+        };
+        let begun = tokio::time::Instant::now();
+        let listed = everything_with(&[], &ask).await.unwrap();
+        assert!(begun.elapsed() <= PART_TIME * 2, "{:?}", begun.elapsed());
+        let memory: Vec<_> = listed.iter().map(Instance::memory_bytes).collect();
+        assert_eq!(memory, [Some(83_386_368), None, None, None, None, None, None]);
+    }
+
+    /// Jobs run together come back whole and in their order, a few at a time or, asked for
+    /// none at a time, one at a time.
+    #[test]
+    fn jobs_run_together_all_come_back_in_their_order() {
+        let jobs = || (1..=6).map(|job| async move { job * 10 }).collect::<Vec<_>>();
+        assert_eq!(at_once(together(jobs(), PARTS_AT_ONCE)), [10, 20, 30, 40, 50, 60]);
+        assert_eq!(at_once(together(jobs(), 0)), [10, 20, 30, 40, 50, 60]);
+    }
+
+    /// The server's tools await the lists on any of its threads, so what they await must be
+    /// `Send`: this does not compile when one is not.
+    #[test]
+    fn the_lists_can_be_awaited_on_any_thread() {
+        fn must_send<T: Send>(_: T) {}
+        must_send(list());
+        must_send(list_with_snapshots());
+        must_send(list_everything(&[]));
+    }
+
+    /// Incus allows `&`, `#`, `?`, `%`, spaces and more in a project's name: each name reaches
+    /// Incus whole, not cut at the first of them.
+    #[test]
+    fn names_reach_incus_whole_whatever_they_hold() {
+        let instance: Instance = serde_json::from_value(serde_json::json!({
+            "name": "a&b#c?d%e/f g\u{e9}",
+            "status": "Running",
+            "project": "dev&ci #2?x=%1/\u{e9}",
+        }))
+        .unwrap();
+        assert_eq!(
+            part_line(&instance, "state"),
+            [
+                "query",
+                "/1.0/instances/a%26b%23c%3Fd%25e%2Ff%20g%C3%A9/state?project=dev%26ci%20%232%3Fx%3D%251%2F%C3%A9"
+            ]
+        );
+        assert_eq!(
+            part_line(&instance, "snapshots?recursion=1")[1],
+            "/1.0/instances/a%26b%23c%3Fd%25e%2Ff%20g%C3%A9/snapshots?recursion=1&project=dev%26ci%20%232%3Fx%3D%251%2F%C3%A9"
+        );
     }
 
     #[test]
