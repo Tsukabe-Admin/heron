@@ -116,6 +116,16 @@ impl App {
         }
     }
 
+    /// Whether Tern is on this PC, as far as the window has seen: until it has looked, it says so.
+    pub(super) fn sees_tern(&self) -> bool {
+        let tern = self
+            .sight
+            .iter()
+            .flat_map(|sight| &sight.sources)
+            .find(|source| source.name == "tern");
+        !tern.is_some_and(crate::model::SourceState::is_absent)
+    }
+
     /// The wall, `width` wide; in a `short` window with fewer rows of what asks and a lower
     /// panel.
     pub(super) fn wall(&self, width: f32, short: bool) -> Column<'_, Message> {

@@ -507,7 +507,7 @@ pub struct App {
     ender: fn(&Ending) -> anyhow::Result<String>,
     /// What the History page holds: its index, what it shows, the session open on it.
     past: history_view::Page,
-    /// How a past session is taken up again in Tern: `history_view::run_in_tern`. Tests put
+    /// How a past session is taken up again in a terminal: `history_view::take_up_again`. Tests put
     /// their own here, so that nothing is started.
     launcher: fn(&past::Session) -> anyhow::Result<String>,
     /// State of the full-window Changes page.
@@ -681,7 +681,7 @@ impl App {
             keeper: workers::order,
             ender: end::end,
             past: history_view::Page::default(),
-            launcher: history_view::run_in_tern,
+            launcher: history_view::take_up_again,
             changes_page: changes_view::Page::default(),
             finishing: None,
             finished_note: None,

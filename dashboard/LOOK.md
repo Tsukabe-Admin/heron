@@ -447,7 +447,11 @@ uses": the views of rule 12 and the Markdown of rule 20.
   higher than the cards; in a window narrower than 1150 pixels it takes the place of the wall.
   The view of a sandbox or a Docker container lists what it may use as fields, with "Save
   changes" under them, and "Delete it" beside its other buttons ("Open a shell" for a running
-  Incus machine). A sandbox's buttons follow what it is doing: "Pause" and "Stop" while it runs,
+  Incus machine: in a new Tern tab, or on a PC without Tern in a window of the desktop's
+  terminal, the one `xdg-terminal-exec` or `$TERMINAL` names, else the first of kitty, foot,
+  alacritty, wezterm, ghostty, gnome-terminal, konsole, xfce4-terminal and xterm; History's
+  "Resume in Tern" is then "Resume in a terminal" and opens the same way, in the session's
+  folder). A sandbox's buttons follow what it is doing: "Pause" and "Stop" while it runs,
   "Resume" and "Stop" while it is paused, "Start" once it is stopped; under them, in the softer
   ink, why it rests and what wakes it ("Stopped after 30 idle minutes, to give its memory back
   to this PC…"), and its card says "paused, 12 min left" or "stopped, 12 min left". While it
@@ -517,7 +521,10 @@ either (twelve agents, a question, a virtual machine): `HERON_PICTURES=<folder> 
 heron app::pictures -- --ignored` stages pretend things, feeds them to the window as a look at
 the PC and draws the real view at 1280×800, 900×800, 1280×640 and 900×560 in both modes
 (`pictures/wall/`, where `before-*.png` are the same states on the wall as it was until
-2026-12-03). The ones it last passed on are in `pictures/`.
+2026-12-03). The ones it last passed on are in `pictures/`. That folder, and every picture this
+file names in it, is kept on the PC it was made on and left out of the repository, since
+pictures of the real window show real agents, folders and machines; a clone has the staged
+ones the README shows, in `screenshots/`, and draws the rest with the commands above.
 
 Eleven tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
 ink on every ground it is used on, in both modes, at rest, under the pointer, pressed and in

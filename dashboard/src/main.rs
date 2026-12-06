@@ -44,6 +44,7 @@ mod sources;
 mod status;
 mod studio;
 mod switches;
+mod terminal;
 mod view;
 mod worker;
 

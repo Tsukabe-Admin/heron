@@ -21,7 +21,7 @@ use heron_core::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::{look, sight, sources::workers};
+use crate::{look, sight, sources::workers, terminal};
 
 /// What the window's own entries in the action log go by, where an agent's go by its program.
 pub const CLIENT: &str = "heron window";
@@ -376,11 +376,18 @@ fn numbered(name: &str, number: u32) -> String {
     }
 }
 
-/// Opens a shell in the machine `name` of the Incus project `project`, in Tern, and says where.
+/// Opens a shell in the machine `name` of the Incus project `project`, in Tern, else in the
+/// desktop's terminal, and says where.
 pub fn open_shell(project: &str, name: &str) -> Result<String> {
     logged("shell", name, "open a shell", || {
         let os = runtime()?.block_on(incus::guest_os(project, name))?;
         let line = incus::shell_line(project, name, &os);
+        if !terminal::has_tern() {
+            let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+            let command: Vec<String> = std::iter::once("incus".to_owned()).chain(line).collect();
+            let opened = terminal::open(&home, &command)?;
+            return Ok(format!("Opened a shell in a new {opened} window."));
+        }
         let window_runs = tern_window_runs();
         let mut tern = Command::new("tern");
         tern.args(tern_line(&line, window_runs)).stdin(Stdio::null());

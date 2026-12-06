@@ -663,8 +663,14 @@ impl Sent {
 
 /// Takes `session` up again in Tern: in a new tab of the Tern window that runs, brought
 /// forward when Tern says which block it is; else, as `change::open_shell` does, in a Tern
-/// window of its own, started in the session's folder.
-pub fn run_in_tern(session: &Session) -> anyhow::Result<String> {
+/// window of its own, started in the session's folder. On a PC without Tern, in a window of
+/// the desktop's terminal, in the session's folder.
+pub fn take_up_again(session: &Session) -> anyhow::Result<String> {
+    if !crate::terminal::has_tern() {
+        let command = session.resume().context("it cannot be taken up again")?;
+        let opened = crate::terminal::open(Path::new(&session.folder), &command)?;
+        return Ok(format!("It is taken up again in a new {opened} window."));
+    }
     let window_runs = change::tern_window_runs();
     let words = tern_words(session, window_runs).context("it cannot be taken up again")?;
     let (program, arguments) = words.split_first().context("there is no command")?;
@@ -992,7 +998,11 @@ impl App {
                 };
                 let key = session.key;
                 self.past.resuming.insert(key, Instant::now());
-                self.past.said = Some((key, "Opening a Tern tab…".to_owned()));
+                let opening = match self.sees_tern() {
+                    true => "Opening a Tern tab…",
+                    false => "Opening a terminal…",
+                };
+                self.past.said = Some((key, opening.to_owned()));
                 let launcher = self.launcher;
                 Task::perform(
                     background(move || launcher(&session).map_err(|error| format!("{error:#}"))),
@@ -1859,7 +1869,8 @@ impl App {
                 if !self.resuming(session.key) {
                     let again = match (session.harness, &session.ended) {
                         (Harness::Omp, ended) if *ended != Ending::Normally => "Pick up where it stopped",
-                        _ => "Resume in Tern",
+                        _ if self.sees_tern() => "Resume in Tern",
+                        _ => "Resume in a terminal",
                     };
                     buttons.push(press(again, Press::Go, Message::Past(Act::Resume)));
                 }
@@ -3483,6 +3494,28 @@ mod tests {
             command_line(app.past.opened.as_ref().unwrap().session.as_ref().unwrap()),
             Some(format!("cd {} && omp --resume {}", folder.display(), file.display()))
         );
+    }
+
+    /// On a PC without Tern the button names no Tern: it says a terminal.
+    #[test]
+    fn without_tern_a_session_is_resumed_in_a_terminal() {
+        use crate::model::{NOT_INSTALLED, SourceState};
+        let fixture = Fixture::new();
+        omp_session(&fixture, CLOSED, "Closed one", None, 1, true);
+        let mut app = reading(&fixture, None);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            sources: vec![SourceState {
+                name: "tern",
+                missing: Some(NOT_INSTALLED.to_owned()),
+            }],
+            ..Sight::default()
+        })));
+        open_history(&mut app);
+        let opened = clicks(&app, "Closed one");
+        settle(&mut app, opened);
+        assert!(!shows(&app, "Resume in Tern"));
+        let resume = clicks(&app, "Resume in a terminal");
+        assert!(matches!(&resume[..], [Message::Past(Act::Resume)]));
     }
 
     #[test]

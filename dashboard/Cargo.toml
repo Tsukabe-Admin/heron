@@ -3,6 +3,7 @@ name = "heron"
 description = "A window that shows everything on this PC that runs AI or is run by one"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

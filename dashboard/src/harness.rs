@@ -10,7 +10,6 @@ use std::{
     ffi::OsStr,
     fmt, fs,
     io::Read,
-    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -60,13 +59,9 @@ impl Harness {
 
     /// The harnesses whose program is in one of the folders of `path`, as `PATH` lists them.
     pub fn installed_on(path: &OsStr) -> Vec<Harness> {
-        let runs = |file: &Path| {
-            fs::metadata(file).is_ok_and(|about| about.is_file() && about.permissions().mode() & 0o111 != 0)
-        };
-        let folders: Vec<_> = env::split_paths(path).collect();
         Self::ALL
             .into_iter()
-            .filter(|harness| folders.iter().any(|folder| runs(&folder.join(harness.key()))))
+            .filter(|harness| crate::terminal::on_path(harness.key(), path).is_some())
             .collect()
     }
 
@@ -255,6 +250,8 @@ fn omp_models(json: &[u8]) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]

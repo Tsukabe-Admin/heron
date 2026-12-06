@@ -227,9 +227,9 @@ fn furniture() -> Vec<Item> {
     vec![
         runtime("Ollama", "ollama", Some("bge-m3"), 1_180),
         runtime("notes-rerank/serve.py", "python", None, 2_050),
-        docker("shop-chromadb-1", "Exited (0) 5 months ago"),
-        docker("shop-ntfy-1", "Exited (2) 5 months ago"),
-        docker("shop-searxng-1", "Exited (0) 5 months ago"),
+        docker("shop-db-1", "Exited (0) 5 months ago"),
+        docker("shop-mail-1", "Exited (2) 5 months ago"),
+        docker("shop-search-1", "Exited (0) 5 months ago"),
         docker("ollama", "Created"),
         docker("open-webui", "Created"),
     ]
