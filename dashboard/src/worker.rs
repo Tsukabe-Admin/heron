@@ -210,6 +210,22 @@ pub fn dir() -> Result<PathBuf> {
     Ok(heron_core::state_dir()?.join("workers"))
 }
 
+/// The folder a harness is started in to list its models: `models` in Heron's own state folder
+/// `state`, which only the user may enter. Each loads what the folder it starts in configures for
+/// it (OMP its extensions, opencode its plugins and MCP servers, and those of every folder above
+/// it too), so it is not the temporary folder, which any program may write to, a sandboxed
+/// agent's too. The same one each time: opencode keeps each folder it is started in as one of
+/// the user's projects.
+pub(crate) fn listing_folder(state: &Path) -> Result<PathBuf> {
+    let folder = state.join("models");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&folder)
+        .with_context(|| format!("could not create {}", folder.display()))?;
+    Ok(folder)
+}
+
 pub fn report_file(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.json"))
 }
@@ -825,6 +841,14 @@ pub(crate) mod tests {
     /// The reply the window sends for `pairs`.
     pub(crate) fn reply(pairs: Value) -> Map<String, Value> {
         pairs.as_object().cloned().expect("an object")
+    }
+
+    /// A folder of the test's alone in the temporary folder, made anew under a name no one can
+    /// guess, so that nothing planted there first is followed or used.
+    pub(crate) fn private_folder(tag: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("heron-{tag}-{}", heron_core::random_hex(12).unwrap()));
+        DirBuilder::new().mode(0o700).create(&folder).unwrap();
+        folder
     }
 
     /// Reports written before a harness and a model could be picked are still read.

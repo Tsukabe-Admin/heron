@@ -204,7 +204,7 @@ impl Harness {
             Harness::Omp => {
                 let mut cmd = Command::new("omp");
                 cmd.args(["models", "--json"]);
-                omp_models_by(cmd, OMP_MODELS_TIMEOUT)
+                omp_models_by(cmd, &heron_core::state_dir()?, OMP_MODELS_TIMEOUT)
             }
             Harness::Claude => crate::worker::claude_models(),
             Harness::Codex => crate::sources::ollama::tool_models(),
@@ -226,9 +226,13 @@ impl Drop for ChildGuard {
     }
 }
 
-fn omp_models_by(mut command: Command, patience: Duration) -> Result<Vec<String>> {
+/// The models `command`, an `omp models`, lists. It runs the extensions of the folder it starts
+/// in (`.omp/extensions`), so it starts in Heron's own folder for listing in `state`
+/// (`worker::listing_folder`), not wherever the window was started.
+fn omp_models_by(mut command: Command, state: &Path, patience: Duration) -> Result<Vec<String>> {
     let mut guard = ChildGuard(Some(
         command
+            .current_dir(crate::worker::listing_folder(state)?)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -484,23 +488,45 @@ mod tests {
 
     #[test]
     fn omp_models_by_parses_output_reports_errors_and_times_out() {
+        let state = crate::worker::tests::private_folder("omp-models");
         let mut ok_cmd = Command::new("sh");
         ok_cmd.args([
             "-c",
             r#"printf '{"models":[{"kind":"chat","selector":"openai/gpt-5"}]}'"#,
         ]);
-        assert_eq!(omp_models_by(ok_cmd, Duration::from_secs(2)).unwrap(), ["openai/gpt-5"]);
+        assert_eq!(
+            omp_models_by(ok_cmd, &state, Duration::from_secs(2)).unwrap(),
+            ["openai/gpt-5"]
+        );
 
         let mut err_cmd = Command::new("sh");
         err_cmd.args(["-c", "echo 'bad flag' >&2; exit 2"]);
-        let err = omp_models_by(err_cmd, Duration::from_secs(2)).unwrap_err();
+        let err = omp_models_by(err_cmd, &state, Duration::from_secs(2)).unwrap_err();
         assert!(format!("{err:#}").contains("bad flag"), "{err:#}");
 
         let mut hang_cmd = Command::new("sh");
         hang_cmd.args(["-c", "exec sleep 30"]);
         let start = Instant::now();
-        let err = omp_models_by(hang_cmd, Duration::from_millis(100)).unwrap_err();
+        let err = omp_models_by(hang_cmd, &state, Duration::from_millis(100)).unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
         assert!(format!("{err:#}").contains("did not answer in time"), "{err:#}");
+        fs::remove_dir_all(&state).unwrap();
+    }
+
+    /// `omp models` runs the extensions of the folder it starts in (`.omp/extensions`): it
+    /// starts in Heron's own folder for listing, which only the user may enter, not wherever the
+    /// window was started (here a stand-in that lists where it was started, and how that folder
+    /// may be entered).
+    #[test]
+    fn omp_lists_its_models_in_heron_s_own_folder() {
+        let state = crate::worker::tests::private_folder("omp-listing");
+        let mut omp = Command::new("sh");
+        omp.args([
+            "-c",
+            r#"printf '{"models":[{"kind":"chat","selector":"%s"},{"kind":"chat","selector":"%s"}]}' "$PWD" "$(stat -c %a .)""#,
+        ]);
+        let listed = omp_models_by(omp, &state, Duration::from_secs(5));
+        fs::remove_dir_all(&state).unwrap();
+        assert_eq!(listed.unwrap(), [state.join("models").to_str().unwrap(), "700"]);
     }
 }

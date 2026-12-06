@@ -25,8 +25,9 @@ use crate::model::{Ask, Prompt};
 /// says what they allow (`always`).
 const YES: &str = "Yes";
 const NO: &str = "No";
-/// The longest third answer offered: one that takes more words is not plain.
-const LONGEST: usize = 200;
+/// The longest third answer offered: one that takes more words is not plain. Long enough for what
+/// Claude Code suggests for a file outside its folders, that folder and its mode for edits.
+const LONGEST: usize = 300;
 /// How long it may take to list its models.
 const LISTING: Duration = Duration::from_secs(30);
 /// Its settings while it lists its models: none of the user's hooks run.
@@ -162,8 +163,8 @@ fn told(start: &ClaudeStart, settings: &Path) -> Option<String> {
 }
 
 /// The answer that also takes the rules it suggests (Agent SDK `PermissionUpdate`s), saying all
-/// they allow and for how long: "Yes, and allow every edit for the rest of this session". `None`
-/// when there are none, or one cannot be said plainly: then it is not offered.
+/// they allow and for how long: "Yes, and let it use the folder /srv/data for the rest of this
+/// session". `None` when there are none, or one cannot be said plainly: then it is not offered.
 fn always(suggestions: &[Value]) -> Option<String> {
     let said: Vec<String> = suggestions.iter().map(suggestion).collect::<Option<_>>()?;
     let words = format!("Yes, and {}", said.join(", and "));
@@ -180,7 +181,11 @@ fn suggestion(update: &Value) -> Option<String> {
         _ => return None,
     };
     let what = match update["type"].as_str()? {
-        "setMode" if update["mode"] == "acceptEdits" => "allow every edit".to_owned(),
+        // Claude Code's mode for edits also runs these commands without asking, on what is in its
+        // folders.
+        "setMode" if update["mode"] == "acceptEdits" => {
+            "allow every edit and the commands mkdir, touch, rm, rmdir, mv, cp and sed in its folders".to_owned()
+        }
         "addDirectories" => {
             let folders = update["directories"].as_array()?.iter().map(Value::as_str);
             match folders.collect::<Option<Vec<&str>>>()?.as_slice() {
@@ -392,13 +397,15 @@ impl Speaker for Claude {
 /// The models it can use, as `--model` takes them, from what it says when it starts: its
 /// aliases, but for "default", which is its own choice. Spends no tokens.
 pub fn models() -> Result<Vec<String>> {
-    listed_by(Command::new("claude"))
+    listed_by(Command::new("claude"), &heron_core::state_dir()?)
 }
 
-/// The models `command`, a `claude`, lists when it starts, with none of the user's hooks: what
-/// they run when a session starts is not for a list. It starts in the temporary folder, which any
-/// program on this computer may write to: nothing a folder configures for it is loaded there.
-fn listed_by(mut command: Command) -> Result<Vec<String>> {
+/// The models `command`, a `claude`, lists when it starts, with none of the user's hooks and none
+/// of their MCP servers: what they run when a session starts is not for a list. It starts with the
+/// user's own settings only, in Heron's own folder for listing in `state` (`worker::listing_folder`):
+/// `-p` loads at once what the folder it starts in configures for it, and the `.mcp.json` of every
+/// folder above.
+fn listed_by(mut command: Command, state: &Path) -> Result<Vec<String>> {
     command
         .args([
             "-p",
@@ -410,7 +417,8 @@ fn listed_by(mut command: Command) -> Result<Vec<String>> {
         ])
         .args(["--permission-prompt-tool", "stdio", "--no-session-persistence"])
         .args(["--settings", NO_HOOKS, "--setting-sources", "user"])
-        .current_dir(std::env::temp_dir());
+        .arg("--strict-mcp-config")
+        .current_dir(super::listing_folder(state)?);
     let asked = json!({"type": "control_request", "request_id": "init", "request": {"subtype": "initialize"}});
     let printed = run(command, &format!("{asked}\n"), LISTING).context("could not run claude")?;
     let answer = printed
@@ -534,7 +542,7 @@ mod tests {
     /// The frames of a turn with a request to run a command, as Claude Code prints them.
     #[test]
     fn a_turn_with_a_request_is_followed_from_start_to_end() {
-        let config = std::env::temp_dir().join(format!("heron-claude-{}", std::process::id()));
+        let config = crate::worker::tests::private_folder("claude");
         let projects = config.join("projects/-tmp-w");
         fs::create_dir_all(&projects).unwrap();
         let transcript = projects.join("0b7e5a4e-1f2c-4c38-9a8e-5d1b2c3d4e5f.jsonl");
@@ -702,7 +710,10 @@ mod tests {
         };
         assert_eq!(
             said(json!([session(json!({"type": "setMode", "mode": "acceptEdits"}))])).as_deref(),
-            Some("Yes, and allow every edit for the rest of this session")
+            Some(
+                "Yes, and allow every edit and the commands mkdir, touch, rm, rmdir, mv, cp and sed in its folders for \
+                 the rest of this session"
+            )
         );
         assert_eq!(
             said(json!([session(
@@ -716,8 +727,23 @@ mod tests {
                 {"type": "addDirectories", "directories": ["/a", "/b", "/c"], "destination": "localSettings"}]))
             .as_deref(),
             Some(
-                "Yes, and allow every edit for the rest of this session, and let it use the folders /a, /b and /c \
-                 in this project for good (saved in your Claude Code settings)"
+                "Yes, and allow every edit and the commands mkdir, touch, rm, rmdir, mv, cp and sed in its folders for \
+                 the rest of this session, and let it use the folders /a, /b and /c in this project for good (saved in \
+                 your Claude Code settings)"
+            )
+        );
+        // What Claude Code 2.1.332 suggests for a file outside its folders.
+        let outside = "/home/u/projects/notes-for-the-parser-rewrite";
+        assert_eq!(
+            said(json!([session(json!({"type": "addDirectories", "directories": [outside]})),
+                session(json!({"type": "setMode", "mode": "acceptEdits"}))]))
+            .as_deref(),
+            Some(
+                format!(
+                    "Yes, and let it use the folder {outside} for the rest of this session, and allow every edit and the \
+                     commands mkdir, touch, rm, rmdir, mv, cp and sed in its folders for the rest of this session"
+                )
+                .as_str()
             )
         );
         assert_eq!(
@@ -776,29 +802,30 @@ mod tests {
         assert!(claude.order(&unsaid, &mut report, 2).is_err());
     }
 
-    /// Listing its models starts a `claude` (here a stand-in that writes down how it was
-    /// started) with all of the user's hooks off, so that none runs for a list, and without the
-    /// settings of the temporary folder it starts in.
+    /// Listing its models starts a `claude` (here a stand-in that answers with where and how it
+    /// was started) in Heron's own folder for listing, which only the user may enter, not in the
+    /// temporary folder, which any program may write to; with all of the user's hooks off, only
+    /// the user's own settings, and no MCP server, not even the user's own.
     #[test]
-    fn listing_its_models_runs_none_of_the_users_hooks_nor_the_folders_settings() {
-        let log = std::env::temp_dir().join(format!("heron-claude-models-{}.log", std::process::id()));
+    fn listing_its_models_runs_in_heron_s_own_folder_with_no_hook_no_mcp_server_and_no_folder_s_settings() {
+        let state = crate::worker::tests::private_folder("claude-listing");
         let mut claude = Command::new("sh");
-        claude
-            .args([
-                "-c",
-                r#"printf '%s\n' "$@" > "$0"; cat > /dev/null
-                echo '{"type":"control_response","response":{"subtype":"success","request_id":"init","response":{"models":[{"value":"default"},{"value":"sonnet"}]}}}'"#,
-            ])
-            .arg(&log);
-        let listed = listed_by(claude);
-        let started = fs::read_to_string(&log).unwrap_or_default();
-        let _ = fs::remove_file(&log);
-        assert_eq!(listed.unwrap(), ["sonnet"]);
+        claude.args([
+            "-c",
+            r#"cat > /dev/null
+            started=$(printf '%s|' "$@" | sed 's/\\/\\\\/g; s/"/\\"/g')
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"init","response":{"models":[{"value":"default"},{"value":"%s"},{"value":"%s"},{"value":"|%s"}]}}}\n' "$PWD" "$(stat -c %a .)" "$started""#,
+            "claude",
+        ]);
+        let listed = listed_by(claude, &state);
+        fs::remove_dir_all(&state).unwrap();
+        let listed = listed.unwrap();
+        assert_eq!(listed[..2], [state.join("models").to_str().unwrap(), "700"]);
+        let started = &listed[2];
         assert!(
-            started.contains("\n--settings\n{\"disableAllHooks\":true}\n"),
+            started.contains("|--settings|{\"disableAllHooks\":true}|--setting-sources|user|--strict-mcp-config|"),
             "{started}"
         );
-        assert!(started.contains("\n--setting-sources\nuser\n"), "{started}");
     }
 
     /// The answer to `initialize` of a real run (Claude Code 2.1.328, 2026-11-23), shortened.

@@ -585,10 +585,15 @@ pub fn ordered_fact<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>
     toned(set(in_order(text), SMALL, SMALL_LINE, TEXT), tone.into())
 }
 
+/// How the words on a button that answers a question are broken into lines: between words, and
+/// inside a word (a long path) that is wider than the pane.
+const ANSWER_WRAPPING: Wrapping = Wrapping::WordOrGlyph;
+
 /// The words on a button that answer a question with something to run or a path: drawn in the
-/// order it runs (`in_order`), as `label` draws other words.
+/// order it runs (`in_order`), as `label` draws other words. An answer says all it allows, which
+/// can take a long line: it wraps (`ANSWER_WRAPPING`), so that all of it is read in a narrow pane.
 pub fn ordered_label<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
-    set(in_order(text), SMALL, SMALL_LINE, HEAD)
+    set(in_order(text), SMALL, SMALL_LINE, HEAD).wrapping(ANSWER_WRAPPING)
 }
 
 /// The fact read first on a card: what the thing is and what it is doing.
@@ -1608,6 +1613,71 @@ pub(crate) mod tests {
             })
             .collect();
         lines.join("\n")
+    }
+
+    /// The lines `text` is laid out in as an answer's button sets it (`ordered_label`), broken as
+    /// `wrapping` says, `width` wide: what each draws, and where its last glyph ends.
+    fn answer_lines(text: &str, wrapping: Wrapping, width: f32) -> Vec<(String, f32)> {
+        use iced::advanced::{
+            graphics::text::Paragraph,
+            text::{Alignment, Paragraph as _, Shaping},
+        };
+        let paragraph = Paragraph::with_text(iced::advanced::Text {
+            content: text,
+            bounds: Size::new(width, f32::INFINITY),
+            size: SMALL.into(),
+            line_height: LineHeight::Absolute(SMALL_LINE.into()),
+            font: HEAD,
+            align_x: Alignment::Default,
+            align_y: iced::alignment::Vertical::Top,
+            shaping: Shaping::default(),
+            wrapping,
+        });
+        paragraph
+            .buffer()
+            .layout_runs()
+            .map(|run| {
+                let drawn = run
+                    .glyphs
+                    .iter()
+                    .map(|glyph| &run.text[glyph.start..glyph.end])
+                    .collect();
+                let end = run.glyphs.iter().map(|glyph| glyph.x + glyph.w).fold(0.0, f32::max);
+                (drawn, end)
+            })
+            .collect()
+    }
+
+    /// The answer to Claude Code that also lets it use a folder and its mode for edits says all
+    /// they allow, here 228 characters, far wider than a pane on one line. On its button, in a
+    /// pane 360 pixels wide, it is drawn whole, on lines that fit; a short answer is drawn as
+    /// ever, on one line.
+    #[test]
+    fn a_long_answer_is_drawn_whole_on_lines_that_fit_a_narrow_pane() {
+        {
+            let mut fonts = iced::advanced::graphics::text::font_system()
+                .write()
+                .expect("the font system");
+            fonts.load_font(include_bytes!("../assets/fonts/Nunito-SemiBold.ttf").as_slice().into());
+            fonts.load_font(include_bytes!("../assets/fonts/Nunito-ExtraBold.ttf").as_slice().into());
+        }
+        let answer = "Yes, and let it use the folder /home/u/projects/notes-for-the-parser-rewrite for the rest of this \
+                      session, and allow every edit and the commands mkdir, touch, rm, rmdir, mv, cp and sed in its \
+                      folders for the rest of this session";
+        assert_eq!(answer.chars().count(), 228);
+        let lines = answer_lines(&in_order(answer), ANSWER_WRAPPING, 360.0);
+        for (drawn, end) in &lines {
+            assert!(*end <= 360.0, "{drawn:?} ends at {end} px");
+        }
+        let drawn: String = lines.iter().map(|(drawn, _)| drawn.as_str()).collect();
+        assert_eq!(drawn.replace(' ', ""), answer.replace(' ', ""));
+        for short in ["Yes", "Yes, this once", "No"] {
+            assert_eq!(
+                answer_lines(short, ANSWER_WRAPPING, 360.0),
+                answer_lines(short, Wrapping::None, 360.0),
+                "{short}"
+            );
+        }
     }
 
     /// A paragraph separator between Latin and Hebrew or Arabic letters panicked Iced's plain
