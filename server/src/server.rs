@@ -86,9 +86,10 @@ struct SpawnEnv {
     /// A template name from list_templates.
     template: String,
     /// "none" (the default) gives the sandbox no network at all. "sites" lets it reach only the
-    /// web sites named in `sites`, by name over http and https, through Heron's site filter:
-    /// prefer it. "internet" lets it reach the whole public internet, but not the local network
-    /// or other sandboxes; the user is asked first.
+    /// web sites named in `sites`, by name over http and https (a list marked "http:// only" in
+    /// list_templates over http only), through Heron's site filter: prefer it. "internet" lets
+    /// it reach the whole public internet, but not the local network or other sandboxes; the
+    /// user is asked first.
     #[serde(default)]
     network: Network,
     /// With network "sites" only: list names from list_templates, such as "python" or
@@ -1653,8 +1654,8 @@ mod tests {
         assert!(server.check_sites(Vec::new()).is_err());
         let templates = server.describe_templates().unwrap();
         assert!(templates.contains(
-            "network: \"none\"; \"sites\" (web only, to named sites; lists: debian (every sandbox), python, rust, \
-             node, github); \"internet\" (the whole internet; the user is asked)"
+            "network: \"none\"; \"sites\" (web only, to named sites; lists: debian (every sandbox, http:// only), \
+             python, rust, node, github); \"internet\" (the whole internet; the user is asked)"
         ));
         assert!(templates.ends_with("must allow longer than that."));
         let instance = |config: Value| -> incus::Instance {

@@ -28,6 +28,15 @@ every_sandbox = ["debian"]                          # reachable by every "sites"
 allowed       = ["python", "rust", "node", "github"] # an agent may name these without asking
 never         = []                                   # never reachable, whatever else says
 quiet         = ["windows-background"]               # blocked without a question (still listed)
+http_only     = ["debian"]                           # pass on http:// only, never inside https://
+
+# Why http_only: inside https:// Heron sees the name a connection opens with and nothing after
+# it, and a server that many sites share (a content network such as Fastly or Cloudflare) answers
+# for whichever of them the request inside names. So a sandbox that may use https:// with one
+# such site can reach the others on that network. A site named in http_only gets no https:// at
+# all: over http:// every request names its site and Heron checks each. apt needs no https://,
+# it checks signatures itself. The lists below that do need it (python, rust, node) stay open to
+# this: take them out of `allowed` to be asked before a sandbox gets one.
 
 [lists]              # a list name stands for all of its sites
 debian = ["deb.debian.org", "security.debian.org"]

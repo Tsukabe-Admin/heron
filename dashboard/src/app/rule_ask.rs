@@ -132,6 +132,7 @@ pub(super) fn site_words(host: &str, port: u16, allowed: bool, why: Option<&str>
         Some("no-name") => "no name: only web addresses by name pass",
         Some("private-address") => "it points at this PC or the local network",
         Some("quiet") => "not on its list, asked about quietly",
+        Some("http-only") => "it passes over http:// only",
         _ => "blocked",
     };
     match host {
@@ -290,6 +291,10 @@ mod tests {
         assert_eq!(
             site_words("(no name)", 443, false, Some("no-name")),
             "blocked a connection (https): no name: only web addresses by name pass"
+        );
+        assert_eq!(
+            site_words("deb.debian.org", 443, false, Some("http-only")),
+            "blocked deb.debian.org (https): it passes over http:// only"
         );
     }
 }

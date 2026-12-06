@@ -378,7 +378,7 @@ pub enum Event {
         /// `allowed` or `blocked`.
         verdict: String,
         /// Why it was blocked: `not-listed`, `rule`, `refused-by-user`, `no-name`,
-        /// `private-address`, `quiet`.
+        /// `private-address`, `quiet`, `http-only`.
         why: Option<String>,
     },
 }

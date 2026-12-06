@@ -17,14 +17,18 @@
 //! blocked without one, and the newest question counts it. Only one of its questions at a time
 //! shows a desktop notice. A connection that passes nothing either way for `IDLE_TIME` is closed.
 //!
-//! Limits it accepts: it decides by the first name a connection gives. A TLS client that hides
-//! its real server name (Encrypted Client Hello) shows only the outer one, and an HTTP/2 client
-//! may reuse a connection it was let through for one site for another name the same server's
-//! certificate covers: every name points at the bridge, so such a client's same-address test
-//! always passes. Either reaches only a site that shares a server and a certificate with an
-//! allowed one, on a CDN say. Questions are answered from the window, which `asks::is_window`
-//! tells by its program; an agent with a shell as the same user can get past that, and can edit
-//! the rules file too.
+//! Limits it accepts: it decides by the first name a connection gives, and inside TLS it sees
+//! nothing after that name. A server that many sites share (a content network: Fastly,
+//! Cloudflare) answers for whichever of them the request inside names, whatever name the
+//! connection opened with: on 2026-12-05 `curl https://deb.debian.org -H 'Host: www.python.org'`
+//! got python.org's page. So a sandbox that may open TLS to one such site reaches the others
+//! on that network; Encrypted Client Hello, and an HTTP/2 connection used again for another
+//! name, come to the same. Hence `[sites].http_only`: a site named there gets no TLS tunnel at
+//! all (plain HTTP names its site in every request, and each request is checked), and the
+//! defaults keep Debian's mirrors, which every sandbox gets, to it. A site that needs TLS stays
+//! open to this: only reading the TLS itself would close it. Questions are answered from the
+//! window, which `asks::is_window` tells by its program; an agent with a shell as the same user
+//! can get past that, and can edit the rules file too.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -141,6 +145,7 @@ pub enum Why {
     NoName,
     PrivateAddress,
     Quiet,
+    HttpOnly,
 }
 
 impl Why {
@@ -152,6 +157,7 @@ impl Why {
             Self::NoName => "no-name",
             Self::PrivateAddress => "private-address",
             Self::Quiet => "quiet",
+            Self::HttpOnly => "http-only",
         }
     }
 
@@ -173,6 +179,9 @@ impl Why {
             (Self::PrivateAddress, _) => {
                 format!("Heron blocked {host}: it points at this PC or the local network.\n")
             }
+            (Self::HttpOnly, _) => {
+                format!("Heron blocked {host} over https://: this site passes over http:// only.\n")
+            }
         }
     }
 
@@ -187,6 +196,7 @@ impl Why {
             (Self::RefusedByUser, _) => "the user said no",
             (Self::NoName, _) => "no name: only web addresses by name pass",
             (Self::PrivateAddress, _) => "it points at a private address",
+            (Self::HttpOnly, _) => "it passes over http:// only: use http://, not https://",
         }
     }
 }
@@ -490,11 +500,17 @@ impl<W: World> Filter<W> {
         };
         let key = (guest.name.clone(), host.to_owned());
         let reach = rules.reach(&guest.sites, host);
-        if reach == Reach::Allowed {
-            return Ok(());
-        }
         if reach == Reach::Never {
             return Err((Why::Rule, false));
+        }
+        // Inside TLS the filter cannot see which site a request is for, so a site kept to plain
+        // HTTP gets no tunnel, whoever gave it to the sandbox. Nobody is asked: a yes could not
+        // open it.
+        if port == Web::Tls.port() && rules.http_only(host) {
+            return Err((Why::HttpOnly, false));
+        }
+        if reach == Reach::Allowed {
+            return Ok(());
         }
         if lock(&self.state).refused.contains(&key) {
             return Err((Why::RefusedByUser, false));
@@ -2302,15 +2318,18 @@ fe800000000000000211223344556677 02 40 20 80     eth0
             b"GET / HTTP/1.1\r\nHost: allowed.test\r\nAccept: */*\r\nConnection: close\r\n\r\n",
             "HTTP head is rewritten with Connection: close"
         );
-        let hello = client_hello(Some("deb.debian.org"), 1600, 1000);
+        let hello = client_hello(Some("allowed.test"), 1600, 1000);
         exchange(filter.tls, &hello).await;
-        assert_eq!(lock(&filter.heard)[2], hello, "every sandbox gets the debian list");
-        let sites: Vec<(String, String)> = log(&filter.place.log)
+        assert_eq!(lock(&filter.heard)[2], hello, "inside TLS it is passed on as it came");
+        let back = exchange(filter.http, &get("deb.debian.org")).await;
+        assert!(back.ends_with(b"\r\n\r\nok"), "every sandbox gets the debian list");
+        let sites: Vec<(String, u64, String)> = log(&filter.place.log)
             .iter()
             .filter(|event| event["event"] == "site")
             .map(|event| {
                 (
                     event["host"].as_str().unwrap().to_owned(),
+                    event["port"].as_u64().unwrap(),
                     event["verdict"].as_str().unwrap().to_owned(),
                 )
             })
@@ -2318,10 +2337,51 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         assert_eq!(
             sites,
             [
-                ("allowed.test".into(), "allowed".into()),
-                ("deb.debian.org".into(), "allowed".into())
+                ("allowed.test".into(), 80, "allowed".into()),
+                ("allowed.test".into(), 443, "allowed".into()),
+                ("deb.debian.org".into(), 80, "allowed".into())
             ]
         );
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    /// Inside TLS the filter sees the name a connection opens with and nothing after it, and a
+    /// server that many sites share serves any of them (`curl https://deb.debian.org -H 'Host:
+    /// www.python.org'` got python.org): a site kept to plain HTTP gets no tunnel.
+    #[tokio::test]
+    async fn a_site_kept_to_plain_http_gets_no_tls_tunnel() {
+        let filter = running(&quick(0)).await;
+        let tls = exchange(filter.tls, &client_hello(Some("deb.debian.org"), 10, 16 * 1024)).await;
+        assert_eq!(tls, TLS_ACCESS_DENIED);
+        assert!(lock(&filter.heard).is_empty(), "nothing reached the site");
+        assert!(
+            asks::open_questions(&filter.place.dir).is_empty(),
+            "nobody is asked: a yes could not open it"
+        );
+        let back = exchange(filter.http, &get("deb.debian.org")).await;
+        assert!(back.ends_with(b"\r\n\r\nok"), "over plain HTTP it passes");
+        let blocked: Vec<(String, u64, String)> = log(&filter.place.log)
+            .iter()
+            .filter(|event| event["verdict"] == "blocked")
+            .map(|event| {
+                (
+                    event["host"].as_str().unwrap().to_owned(),
+                    event["port"].as_u64().unwrap(),
+                    event["why"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(blocked, [("deb.debian.org".into(), 443, "http-only".into())]);
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+        // A site the sandbox was given by name is kept to it just the same.
+        let rules = quick(0).replace(
+            "http_only     = [\"debian\"]",
+            "http_only     = [\"debian\", \"allowed.test\"]",
+        );
+        let filter = running(&rules).await;
+        let tls = exchange(filter.tls, &client_hello(Some("allowed.test"), 10, 16 * 1024)).await;
+        assert_eq!(tls, TLS_ACCESS_DENIED);
+        assert!(lock(&filter.heard).is_empty());
         std::fs::remove_dir_all(&filter.dir).unwrap();
     }
 

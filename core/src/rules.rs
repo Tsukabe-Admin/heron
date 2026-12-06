@@ -115,6 +115,10 @@ pub struct Sites {
     /// Blocked without a question.
     #[serde(default)]
     pub quiet: Vec<String>,
+    /// Let through on plain HTTP only, never inside TLS: there the filter cannot see which site
+    /// a request is for, and a server that many sites share answers for any of them.
+    #[serde(default)]
+    pub http_only: Vec<String>,
 }
 
 /// One site, as a rules file names it: a host, or every host under a domain.
@@ -242,14 +246,18 @@ impl Rules {
     }
 
     /// The list names an agent may give a "sites" sandbox without asking, with those every
-    /// sandbox gets first: "debian (every sandbox), python, rust".
+    /// sandbox gets first, and which of them pass on plain HTTP only: "debian (every sandbox,
+    /// http:// only), python, rust".
     pub fn lists_offered(&self) -> String {
-        let every = self
-            .sites
-            .every_sandbox
-            .iter()
-            .map(|entry| format!("{entry} (every sandbox)"));
-        let allowed = self.sites.allowed.iter().cloned();
+        let plain = |entry: &String| self.sites.http_only.contains(entry);
+        let every = self.sites.every_sandbox.iter().map(|entry| match plain(entry) {
+            true => format!("{entry} (every sandbox, http:// only)"),
+            false => format!("{entry} (every sandbox)"),
+        });
+        let allowed = self.sites.allowed.iter().map(|entry| match plain(entry) {
+            true => format!("{entry} (http:// only)"),
+            false => entry.clone(),
+        });
         every.chain(allowed).collect::<Vec<_>>().join(", ")
     }
 
@@ -329,6 +337,12 @@ impl Rules {
         Reach::Unlisted(self.network.blocked)
     }
 
+    /// Whether `host` passes on plain HTTP only: `[sites].http_only` names it.
+    pub fn http_only(&self, host: &str) -> bool {
+        let named = self.sites.http_only.iter().filter_map(|entry| self.sites_of(entry));
+        named.flatten().any(|site| site.matches(host))
+    }
+
     /// What the file says that serde cannot check, with the line it says it on.
     fn check(&self, text: &str, file: &str) -> Result<(), Mistake> {
         let mistake = |needle: &str, what: String| Mistake {
@@ -377,6 +391,7 @@ impl Rules {
             ("allowed", &sites.allowed),
             ("never", &sites.never),
             ("quiet", &sites.quiet),
+            ("http_only", &sites.http_only),
         ] {
             if let Some(bad) = entries.iter().find(|entry| self.sites_of(entry).is_none()) {
                 return Err(mistake(
@@ -750,6 +765,27 @@ mod tests {
     }
 
     #[test]
+    fn a_site_can_be_kept_to_plain_http() {
+        let rules = Rules::defaults();
+        assert!(
+            rules.http_only("deb.debian.org"),
+            "the defaults keep Debian's mirrors to it"
+        );
+        assert!(rules.http_only("security.debian.org"));
+        assert!(!rules.http_only("pypi.org"));
+        let wider = with(|rules| rules.sites.http_only.push("*.example.org".into()));
+        assert!(wider.http_only("cdn.example.org") && !wider.http_only("example.org"));
+        // A file from before the key was known keeps no site to plain HTTP.
+        let older = parse(&DEFAULTS.replace("http_only", "# http_only"), "a file").unwrap();
+        assert!(!older.http_only("deb.debian.org"));
+        let wrong = parse(
+            &DEFAULTS.replace("http_only     = [\"debian\"]", "http_only = [\"nolist\"]"),
+            "a file",
+        );
+        assert!(wrong.unwrap_err().what.contains("\"nolist\" in [sites] http_only"));
+    }
+
+    #[test]
     fn a_file_with_a_mistake_says_which_line() {
         let file = "~/.config/heron/rules.toml";
         let bad_rule = DEFAULTS.replace("exec           = \"allow\"", "exec           = \"maybe\"");
@@ -760,7 +796,7 @@ mod tests {
         ));
         let bad_site = DEFAULTS.replace("\"registry.npmjs.org\"", "\"1.2.3.4\"");
         let mistake = parse(&bad_site, file).unwrap_err();
-        assert_eq!(mistake.line, Some(36));
+        assert_eq!(mistake.line, Some(45));
         assert_eq!(
             mistake.what,
             "\"1.2.3.4\" in list node is not a host name like pypi.org or *.github.com"
