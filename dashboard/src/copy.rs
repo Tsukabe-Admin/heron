@@ -22,8 +22,8 @@ use crate::{changes, git};
 
 /// Build folders tried for instant reflink copying into a new copy.
 const BUILD_DIRS: [&str; 2] = ["target", "node_modules"];
-/// Default ignored-file patterns when the repo has no `.worktreeinclude`.
-const DEFAULT_INCLUDE: &str = ".env*\n";
+/// Default ignored-file pattern when the repo has no `.worktreeinclude`.
+const DEFAULT_INCLUDE: &str = ".env*";
 /// A copy made this many seconds ago or less is never taken for one no agent works in: its
 /// record is written before the copy is made, and its agent's report only after.
 const MAKING: u64 = 5 * 60;
@@ -313,28 +313,18 @@ pub fn make_in(id: &str, folder: &Path, task: &str, rec_dir: &Path, wt_dir: &Pat
 
 /// Lists gitignored files matching `.worktreeinclude` (or `.env*`) plus top-level build dirs.
 fn list_copy_candidates(repo: &Path) -> Vec<String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let mut found = Vec::new();
     let include_file = repo.join(".worktreeinclude");
-    let temp_pattern = (!include_file.is_file()).then(|| {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("heron-wtinc-{}-{n}.txt", std::process::id()));
-        let _ = fs::write(&p, DEFAULT_INCLUDE);
-        p
-    });
-    let pattern_path = temp_pattern.as_deref().unwrap_or(&include_file);
-    if let Some(pat) = pattern_path.to_str()
+    // The default pattern goes to git as it is: no file is written for it.
+    let patterns = if include_file.is_file() {
+        include_file.to_str().map(|file| format!("--exclude-from={file}"))
+    } else {
+        Some(format!("--exclude={DEFAULT_INCLUDE}"))
+    };
+    if let Some(patterns) = patterns
         && let Ok(others) = git::run(
             repo,
-            &[
-                "ls-files",
-                "-z",
-                "--others",
-                "--ignored",
-                &format!("--exclude-from={pat}"),
-                "--directory",
-            ],
+            &["ls-files", "-z", "--others", "--ignored", &patterns, "--directory"],
         )
         && !others.is_empty()
         // `check-ignore` refuses literal pathspecs; the names it is given are exact anyway.
@@ -351,9 +341,6 @@ fn list_copy_candidates(repo: &Path) -> Vec<String> {
                 found.push(rel);
             }
         }
-    }
-    if let Some(temp) = temp_pattern {
-        let _ = fs::remove_file(temp);
     }
     for dir in BUILD_DIRS {
         let full = repo.join(dir);
@@ -695,6 +682,29 @@ mod tests {
         assert_eq!(slug("Fix the socket timeout!!"), "fix-the-socket-timeout");
         assert_eq!(slug("   "), "task");
         assert_eq!(branch_name("Add diff view", "a1b2c3d4"), "heron/add-diff-view-a1b2");
+    }
+
+    /// The default patterns of files to copy are handed to git as they are: no file is written
+    /// for them in the shared temporary folder, where a link planted at its name would have
+    /// Heron overwrite what it points to.
+    #[test]
+    fn listing_files_to_copy_writes_nothing_through_a_planted_link() {
+        let (base, repo, _) = temp_dirs("planted-link");
+        let victim = base.join("victim.txt");
+        fs::write(&victim, "the user's file\n").unwrap();
+        let planted: Vec<PathBuf> = (0..256)
+            .map(|n| std::env::temp_dir().join(format!("heron-wtinc-{}-{n}.txt", std::process::id())))
+            .collect();
+        for name in &planted {
+            let _ = std::os::unix::fs::symlink(&victim, name);
+        }
+        let found = list_copy_candidates(&repo);
+        for name in &planted {
+            let _ = fs::remove_file(name);
+        }
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "the user's file\n");
+        assert_eq!(found, [".env"]);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

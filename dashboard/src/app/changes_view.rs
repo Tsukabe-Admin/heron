@@ -548,14 +548,14 @@ impl App {
         let subtitle = match (changed, commit_state) {
             (Some(_), Some((sha, Some(Ok(cs))))) => {
                 let (add, rem) = cs.totals();
-                let short = &sha[..sha.len().min(7)];
+                let short = sha.get(..7).unwrap_or(sha);
                 format!("Commit {short}. {} files, +{add} −{rem}.", cs.files.len())
             }
             (Some(_), Some((sha, Some(Err(_))))) => {
-                format!("Commit {}.", &sha[..sha.len().min(7)])
+                format!("Commit {}.", sha.get(..7).unwrap_or(sha))
             }
             (Some(_), Some((sha, None))) => {
-                format!("Commit {}. Reading…", &sha[..sha.len().min(7)])
+                format!("Commit {}. Reading…", sha.get(..7).unwrap_or(sha))
             }
             (Some(changed), None) => {
                 let (add, rem) = changed.summary.totals();
@@ -569,7 +569,7 @@ impl App {
                     (Some(copy), ..) => format!("Since it started, in its own copy of {}.", copy.project_name()),
                     (None, Since::Start { .. }, _) => "Since it started.".to_owned(),
                     (None, Since::LastCommit { .. }, _) => "Since the last commit in this folder.".to_owned(),
-                    (None, Since::Commit { sha, .. }, _) => format!("Commit {}.", &sha[..sha.len().min(7)]),
+                    (None, Since::Commit { sha, .. }, _) => format!("Commit {}.", sha.get(..7).unwrap_or(sha)),
                 };
                 format!("{origin} {} files, +{add} −{rem}.", changed.summary.files.len())
             }
@@ -725,7 +725,7 @@ impl App {
                 list = list.push(link("All changes together", Message::Changes(Act::PickCommit(None))));
             }
             for commit in commits {
-                let short = &commit.sha[..commit.sha.len().min(7)];
+                let short = commit.sha.get(..7).unwrap_or(&commit.sha);
                 let label = format!("{short}  {} file(s)", commit.files);
                 list = list.push(link(label, Message::Changes(Act::PickCommit(Some(commit.sha.clone())))));
             }
@@ -1271,6 +1271,59 @@ mod tests {
 
         let _ = app.update(Message::Changes(Act::PickCommit(None)));
         assert!(shows(&app, "dirty.rs new"));
+    }
+
+    /// A commit id that is not one (cut inside a letter, or short) is shown whole: cutting it in
+    /// the middle of a letter would end the window each time the page is drawn.
+    #[test]
+    fn odd_commit_ids_are_drawn_without_ending_the_window() {
+        let agent = worker_item("c3", Path::new("/tmp/work"));
+        let mut app = App::new(Some(Open::Changes(agent.id.clone())), Mode::LightGrey);
+        app.changes_page.enter(&agent.id);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent],
+            ..Sight::default()
+        })));
+        let odd = ["aaaaaaé", "abc"];
+        let want = Want::Changed {
+            worker_id: Some("c3".to_owned()),
+            folder: "/tmp/work".to_owned(),
+            session_file: None,
+        };
+        let _ = app.update(Message::View((
+            want,
+            Seen::Changed(Box::new(Changed {
+                since: Since::LastCommit {
+                    folder: "/tmp/work".into(),
+                },
+                copy: None,
+                summary: Summary {
+                    commits: odd
+                        .iter()
+                        .map(|sha| AgentCommit {
+                            sha: (*sha).to_owned(),
+                            files: 1,
+                        })
+                        .collect(),
+                    ..Summary::default()
+                },
+                problem: None,
+            })),
+        )));
+        for sha in odd {
+            assert!(shows(&app, &format!("{sha}  1 file(s)")), "{sha}");
+        }
+        // The page's title names the open commit the same way, read or not.
+        app.changes_page.open_commit = Some(odd[0].to_owned());
+        assert!(shows(&app, "Commit aaaaaaé. Reading…"));
+        let read = [Err("unreadable".to_owned()), Ok(Summary::default())];
+        for (result, title) in read
+            .into_iter()
+            .zip(["Commit aaaaaaé.", "Commit aaaaaaé. 0 files, +0 −0."])
+        {
+            app.changes_page.commit_summaries.insert(odd[0].to_owned(), result);
+            assert!(shows(&app, title), "{title}");
+        }
     }
 
     #[test]

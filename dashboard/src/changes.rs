@@ -5,9 +5,14 @@
 
 use std::{
     collections::HashSet,
+    ffi::{CString, OsStr},
     fs, io,
     ops::Range,
-    path::{Path, PathBuf},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::ffi::OsStrExt,
+    },
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
@@ -17,7 +22,7 @@ use crate::{git, sources::omp};
 
 /// Default line cap per open file diff before "Show the other N lines".
 pub const DEFAULT_CAP: usize = 400;
-/// Maximum diff bytes read from git for one file.
+/// Most bytes of one file's diff read from git: git is stopped past them.
 const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
 
 /// Since when changes are counted, and in which folder.
@@ -351,6 +356,7 @@ pub fn summary(since: &Since, session_file: Option<&str>, main_repo: Option<&Pat
                     "--no-ext-diff",
                     "--no-textconv",
                     "-M",
+                    "--end-of-options",
                     sha,
                 ],
             )?;
@@ -366,6 +372,7 @@ pub fn summary(since: &Since, session_file: Option<&str>, main_repo: Option<&Pat
                     "--no-ext-diff",
                     "--no-textconv",
                     "-M",
+                    "--end-of-options",
                     sha,
                 ],
             )?;
@@ -409,7 +416,7 @@ pub fn diff(since: &Since, path: &str, old_path: Option<&str>, max_lines: usize)
                 commit.as_str(),
             ];
             args.extend(paths);
-            git::run_env(&repo_top, &args, &env, None)?
+            git::run_capped(&repo_top, &args, &env, MAX_DIFF_BYTES)?
         }
         Since::LastCommit { .. } => {
             let idx = git::TempIndex::of(&repo_top)?;
@@ -427,7 +434,7 @@ pub fn diff(since: &Since, path: &str, old_path: Option<&str>, max_lines: usize)
                 "HEAD",
             ];
             args.extend(paths);
-            git::run_env(&repo_top, &args, &env, None)?
+            git::run_capped(&repo_top, &args, &env, MAX_DIFF_BYTES)?
         }
         Since::Commit { sha, .. } => {
             let mut args = vec![
@@ -442,22 +449,73 @@ pub fn diff(since: &Since, path: &str, old_path: Option<&str>, max_lines: usize)
                 "--dst-prefix=b/",
                 "-M",
                 "-U3",
+                "--end-of-options",
                 sha.as_str(),
             ];
             args.extend(paths);
-            git::run(&repo_top, &args)?
+            git::run_capped(&repo_top, &args, &[], MAX_DIFF_BYTES)?
         }
     };
-    let slice = &raw[..raw.len().min(MAX_DIFF_BYTES)];
-    Ok(parse_unified(&String::from_utf8_lossy(slice), path, max_lines))
+    Ok(parse_unified(&String::from_utf8_lossy(&raw), path, max_lines))
 }
 
-fn remove_if_present(path: &Path, label: &str) -> Result<()> {
-    if fs::symlink_metadata(path).is_ok()
-        && let Err(err) = fs::remove_file(path)
-        && err.kind() != io::ErrorKind::NotFound
-    {
-        return Err(err).with_context(|| format!("could not delete {label}"));
+/// The folder that holds `path` in the project at `top`, and the name in it; no folder when it
+/// is not there. Opened without following a link on the way: an agent can swap a folder of its
+/// project for a link to one of the user's after the page was read.
+fn beneath<'a>(top: &Path, path: &'a str) -> Result<(Option<OwnedFd>, &'a OsStr)> {
+    let rel = Path::new(path);
+    // Git lists plain names; one with `..` in it or a `/` first would lead out of the project.
+    let plain = rel.components().all(|part| matches!(part, Component::Normal(_)));
+    let Some(name) = rel.file_name().filter(|_| plain) else {
+        bail!("{path} is not a name inside the project, so Heron will not undo it.");
+    };
+    let top = OwnedFd::from(fs::File::open(top).with_context(|| format!("could not open {}", top.display()))?);
+    let Some(parent) = rel.parent().filter(|parent| !parent.as_os_str().is_empty()) else {
+        return Ok((Some(top), name));
+    };
+    let parent = CString::new(parent.as_os_str().as_bytes())?;
+    // SAFETY: an all-zero `open_how` is a valid value of a plain C struct.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: the folder, the name and `how` live for the whole call, and `how`'s size is given.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            top.as_raw_fd(),
+            parent.as_ptr(),
+            &how,
+            size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTDIR) => Ok((None, name)),
+            Some(libc::ELOOP) => {
+                bail!(
+                    "A folder on the way to {path} is a link, so Heron will not undo it: it could lead out of the project."
+                )
+            }
+            _ => Err(error).with_context(|| format!("could not open the folder of {path}")),
+        };
+    }
+    // SAFETY: openat2 has just returned this descriptor, and nothing else owns it.
+    Ok((Some(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }), name))
+}
+
+/// Deletes `path` in the project at `top` when it is there, through no link on the way.
+fn remove_beneath(top: &Path, path: &str) -> Result<()> {
+    let (Some(folder), name) = beneath(top, path)? else {
+        return Ok(());
+    };
+    let name = CString::new(name.as_bytes())?;
+    // SAFETY: the folder and the name live for the whole call.
+    if unsafe { libc::unlinkat(folder.as_raw_fd(), name.as_ptr(), 0) } == -1 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error).with_context(|| format!("could not delete {path}"));
+        }
     }
     Ok(())
 }
@@ -470,9 +528,17 @@ pub fn undo(since: &Since, file: &FileSum) -> Result<String> {
         Since::Commit { .. } => bail!("cannot undo a file inside a past commit"),
     };
     let repo_top = PathBuf::from(git::text(folder, &["rev-parse", "--show-toplevel"])?);
+    // Every name Undo writes or deletes is checked before any is touched, so a refused one
+    // leaves the others as they were.
+    for path in [Some(file.path.as_str()), file.old_path.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        beneath(&repo_top, path)?;
+    }
     match file.status {
         Status::Added => {
-            remove_if_present(&repo_top.join(&file.path), &file.path)?;
+            remove_beneath(&repo_top, &file.path)?;
             let _ = git::run(
                 &repo_top,
                 &["rm", "-q", "--cached", "--ignore-unmatch", "--", &file.path],
@@ -493,7 +559,7 @@ pub fn undo(since: &Since, file: &FileSum) -> Result<String> {
             )
             .with_context(|| format!("could not put back {old}"))?;
             if file.path != old {
-                remove_if_present(&repo_top.join(&file.path), &file.path)?;
+                remove_beneath(&repo_top, &file.path)?;
             }
             let _ = git::run(
                 &repo_top,
@@ -922,7 +988,12 @@ fn read_session_changes(session_file: &str, repo_top: Option<&Path>, main_repo: 
                 record_session_path(raw, repo_top, main_repo, &mut escaped_set, &mut result);
             }
             Some("commit") => {
-                if let Some(sha) = value.get("sha").and_then(serde_json::Value::as_str) {
+                // The log is the agent's to write: only a commit id is taken, never an option for git.
+                if let Some(sha) = value
+                    .get("sha")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|sha| is_commit_id(sha))
+                {
                     let files = value
                         .get("paths")
                         .and_then(serde_json::Value::as_array)
@@ -947,6 +1018,11 @@ fn strip_omp_wt(path: &str) -> &str {
         }
     }
     path
+}
+
+/// A commit id as git writes it: 40 hexadecimal digits, or 64 in a SHA-256 project.
+fn is_commit_id(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
@@ -1197,5 +1273,117 @@ mod tests {
         assert_eq!(added, ["feature line"]);
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// A commit an agent's change log names is kept only when its id is one: `--output=<file>`
+    /// given to git as the revision has it write that file, and an id cut inside a letter ends
+    /// the window. Git refuses such a revision too, should one reach it.
+    #[test]
+    fn a_change_log_commit_whose_id_is_not_one_is_dropped_and_writes_nothing() {
+        let repo = init_repo("odd-commit-ids");
+        let side = PathBuf::from(format!("{}-side", repo.display()));
+        let _ = fs::remove_dir_all(&side);
+        fs::create_dir_all(side.join("session")).unwrap();
+        let head = git::text(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let sha256 = "ab".repeat(32);
+        let victim = side.join("victim.txt");
+        let ids = [
+            format!("--output={}", victim.display()),
+            "abc1234".to_owned(),
+            "g".repeat(40),
+            format!("aaaaaaé{}", "a".repeat(32)),
+            head.clone(),
+            sha256.clone(),
+        ];
+        let log: String = ids
+            .iter()
+            .map(|sha| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({"type": "commit", "sha": sha, "paths": ["a.txt"]})
+                )
+            })
+            .collect();
+        fs::write(side.join("session/changes.jsonl"), log).unwrap();
+        let session = side.join("session.jsonl");
+
+        let since = Since::LastCommit { folder: repo.clone() };
+        let sum = summary(&since, session.to_str(), None).unwrap();
+        let kept: Vec<&str> = sum.commits.iter().map(|commit| commit.sha.as_str()).collect();
+        assert_eq!(kept, [head.as_str(), sha256.as_str()]);
+
+        let odd = Since::Commit {
+            folder: repo.clone(),
+            sha: ids[0].clone(),
+        };
+        assert!(summary(&odd, None, None).is_err());
+        assert!(diff(&odd, "a.txt", None, DEFAULT_CAP).is_err());
+        assert!(!victim.exists(), "git wrote the file the change log named");
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&side);
+    }
+
+    /// Undo writes and deletes only inside the project: not through a folder the agent swapped
+    /// for a link after the page was read, and not for a listed name that leads out of it.
+    #[test]
+    fn undo_through_a_folder_swapped_for_a_link_touches_nothing_outside_and_says_why() {
+        use std::os::unix::fs::symlink;
+
+        let repo = init_repo("undo-link");
+        let outside = PathBuf::from(format!("{}-outside", repo.display()));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).unwrap();
+        for (name, text) in [("notes.md", "the user's notes\n"), ("conf.txt", "the user's config\n")] {
+            fs::write(outside.join(name), text).unwrap();
+        }
+        fs::create_dir_all(repo.join("cfg")).unwrap();
+        fs::write(repo.join("cfg/conf.txt"), "conf\n").unwrap();
+        git::run(&repo, &["add", "-A"]).unwrap();
+        git::run(&repo, &["commit", "-q", "-m", "cfg"]).unwrap();
+        fs::write(repo.join("cfg/notes.md"), "agent's notes\n").unwrap();
+        fs::write(repo.join("cfg/conf.txt"), "agent's conf\n").unwrap();
+        fs::write(repo.join("a.txt"), "agent's a\n").unwrap();
+
+        let since = Since::LastCommit { folder: repo.clone() };
+        let sum = summary(&since, None, None).unwrap();
+        let file = |path: &str| sum.files.iter().find(|f| f.path == path).unwrap().clone();
+        let (notes, conf) = (file("cfg/notes.md"), file("cfg/conf.txt"));
+        assert_eq!(notes.status, Status::Added);
+        // After the page was read, the agent puts a link to the user's folder where `cfg` was.
+        fs::rename(repo.join("cfg"), repo.join("cfg.real")).unwrap();
+        symlink(&outside, repo.join("cfg")).unwrap();
+        let renamed = FileSum {
+            path: "cfg/notes.md".to_owned(),
+            old_path: Some("a.txt".to_owned()),
+            status: Status::Renamed,
+            ..notes.clone()
+        };
+        for listed in [&notes, &conf, &renamed] {
+            let error = format!("{:#}", undo(&since, listed).unwrap_err());
+            assert!(error.contains("is a link"), "{error}");
+        }
+        assert_eq!(
+            fs::read_to_string(outside.join("notes.md")).unwrap(),
+            "the user's notes\n"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("conf.txt")).unwrap(),
+            "the user's config\n"
+        );
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "agent's a\n");
+
+        let away = format!("../{}/notes.md", outside.file_name().unwrap().to_str().unwrap());
+        let absolute = outside.join("notes.md").display().to_string();
+        for path in [away.as_str(), absolute.as_str(), "./notes.md"] {
+            let named = FileSum {
+                path: path.to_owned(),
+                ..notes.clone()
+            };
+            let error = format!("{:#}", undo(&since, &named).unwrap_err());
+            assert!(error.contains("not a name inside the project"), "{error}");
+        }
+        assert!(outside.join("notes.md").exists());
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&outside);
     }
 }
