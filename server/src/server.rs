@@ -8,6 +8,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::{Duration, Instant},
 };
@@ -198,6 +199,13 @@ fn check_order(what: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// A spawn's turn, held from its budget check until its sandbox is in Incus: see `turn`.
+struct Turn<'a> {
+    _in_process: tokio::sync::MutexGuard<'a, ()>,
+    /// Locked for as long as it is open.
+    _file: std::fs::File,
+}
+
 pub struct Sandbox {
     config: Config,
     tool_router: ToolRouter<Self>,
@@ -205,8 +213,13 @@ pub struct Sandbox {
     session: String,
     /// Which agent this server works for; written on every sandbox it makes.
     origin: incus::Origin,
-    /// Spawns run one at a time, so two of them cannot both pass the budget check.
+    /// This server's spawns take their turns here first, then with every other server's.
     spawning: tokio::sync::Mutex<()>,
+    /// The file every server's spawns take turns through: beside the action log, in Heron's
+    /// state folder.
+    turns: PathBuf,
+    /// Snapshots are taken one at a time: calls at once would each find room for one more.
+    snapshotting: tokio::sync::Mutex<()>,
     /// Per-sandbox wake locks, so two parallel calls on the same paused or idle sandbox serialize
     /// without blocking calls on other sandboxes.
     waking: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
@@ -317,7 +330,7 @@ impl ServerHandler for Sandbox {
         let client = context
             .peer
             .peer_info()
-            .map(|info| format!("{} {}", info.client_info.name, info.client_info.version));
+            .map(|info| client_name(&info.client_info.name, &info.client_info.version));
         let env_id_argument = request
             .arguments
             .as_ref()
@@ -412,6 +425,21 @@ fn progress_sender(context: &RequestContext<RoleServer>) -> impl FnMut(Duration)
     }
 }
 
+/// What a client is called in the action log and in questions: the name and version it gave.
+/// Heron's own parts write theirs as `heron …` (the window, the reap timer). A client that calls
+/// itself so is an agent's all the same, and is called one.
+fn client_name(name: &str, version: &str) -> String {
+    let client = format!("{name} {version}");
+    let heron = client
+        .trim_start()
+        .get(..5)
+        .is_some_and(|start| start.eq_ignore_ascii_case("heron"));
+    match heron {
+        true => format!("agent calling itself {client}"),
+        false => client,
+    }
+}
+
 fn report<T>(result: Result<T>) -> Result<T, String> {
     result.map_err(|error| format!("{error:#}"))
 }
@@ -447,8 +475,9 @@ fn network_of(instance: &incus::Instance) -> String {
     }
 }
 
-/// Refuse with a clear message before Incus has to. Incus enforces the same numbers, which
-/// covers two servers spawning at the same moment.
+/// Refuse with a clear message before Incus has to. Incus checks the same numbers, but before it
+/// records a new sandbox, in a step of its own: two spawns at once would both pass there. So
+/// spawns take turns, those of every server on this PC (see `turn`).
 async fn check_budget(budget: &Budget, template: &Template) -> Result<()> {
     let used = incus::usage().await?;
     let rows = [
@@ -537,6 +566,19 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
+/// Refuses one more snapshot of `env_id`, which has `taken` already, when one sandbox may have
+/// no more than `most`; and when how many it has could not be read, which is not none.
+fn check_snapshot_room(env_id: &str, taken: Result<usize>, most: u32) -> Result<()> {
+    let taken = taken.with_context(|| format!("could not count the snapshots of {env_id}, so no new one was made"))?;
+    ensure!(
+        u32::try_from(taken).is_ok_and(|taken| taken < most),
+        "{env_id} has {taken} snapshots, and one sandbox may have {most}: each holds on to the disk as it \
+         was, in the space all sandboxes share. Restore one you need, ask the user to delete one in \
+         Heron's window, or spawn a new sandbox."
+    );
+    Ok(())
+}
+
 /// Recursively truncates a JSON value for a question: strings to `MAX_SHOWN_CHARS`, arrays and
 /// objects to `MAX_SHOWN_ITEMS`, and nesting depth to `MAX_SHOWN_DEPTH`.
 fn shown_value(value: &Value, depth: usize) -> Value {
@@ -604,6 +646,8 @@ impl Sandbox {
             session: heron_core::random_hex(8)?,
             origin: incus::Origin::of_this_process(),
             spawning: tokio::sync::Mutex::new(()),
+            turns: place.log.with_file_name("spawn.lock"),
+            snapshotting: tokio::sync::Mutex::new(()),
             waking: Mutex::new(HashMap::new()),
             rules: Mutex::new(rules),
             grants: Mutex::new(HashSet::new()),
@@ -722,7 +766,8 @@ impl Sandbox {
             (_, "spawn_env") => ("Make a new sandbox?".to_owned(), self.making(arguments, verdict)),
             (_, "exec") => (
                 format!("Run a command in {env}?"),
-                cut(text("command").unwrap_or(""), MAX_SHOWN_CHARS),
+                // Its start, and how much more there is: the rest is no less what runs.
+                audit::shorten(text("command").unwrap_or(""), MAX_SHOWN_CHARS),
             ),
             (_, "read_file") => (
                 format!("Read a file in {env}?"),
@@ -1095,10 +1140,10 @@ impl Sandbox {
         launch_and_wait_with_cancel(
             cancel,
             || async {
-                let one_at_a_time = self.spawning.lock().await;
+                let turn = self.turn().await?;
                 incus::ensure_project(&self.config.budget).await?;
                 check_budget(&self.config.budget, template).await?;
-                Ok(one_at_a_time)
+                Ok(turn)
             },
             |one_at_a_time| {
                 let launching = incus::launch(&id, &making);
@@ -1173,7 +1218,10 @@ impl Sandbox {
 
     async fn save(&self, env_id: &str, name: &str) -> Result<String> {
         incus::check_snapshot_name(name)?;
+        let _one_at_a_time = self.snapshotting.lock().await;
         let instance = incus::instance(env_id).await?;
+        let taken = incus::snapshots_of(&instance).await.map(|taken| taken.len());
+        check_snapshot_room(env_id, taken, self.config.snapshots.max_per_sandbox)?;
         let template = self.template_of(&instance)?;
         incus::snapshot_save(&instance, template, name).await?;
         Ok(format!("created snapshot {name} of {env_id}"))
@@ -1203,6 +1251,27 @@ impl Sandbox {
         })
     }
 
+    /// This spawn's turn: until it is dropped, no other spawn of this server or of any other on
+    /// this PC checks the budget or launches. Each agent has a server of its own.
+    async fn turn(&self) -> Result<Turn<'_>> {
+        let in_process = self.spawning.lock().await;
+        let path = self.turns.clone();
+        // A spawn cancelled while it waits leaves the wait to this thread, which lets the lock
+        // go as soon as it has it.
+        let file = tokio::task::spawn_blocking(move || {
+            let file = asks::open_lock(&path)?;
+            file.lock()?;
+            std::io::Result::Ok(file)
+        })
+        .await
+        .context("could not wait for the turn to make a sandbox")?
+        .with_context(|| format!("could not lock {}", self.turns.display()))?;
+        Ok(Turn {
+            _in_process: in_process,
+            _file: file,
+        })
+    }
+
     fn wake_lock(&self, env_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = lock(&self.waking);
         map.retain(|_, weak| weak.strong_count() > 0);
@@ -1221,6 +1290,10 @@ impl Sandbox {
     async fn wake(&self, env_id: &str) -> Result<Option<String>> {
         let wake_lock = self.wake_lock(env_id);
         let _waking = wake_lock.lock().await;
+        // Any agent of this user may act on any sandbox, another agent's too: who made one is kept
+        // on it (`started_by`) but not checked. A server sees only the programs above it, and they
+        // do not tell one agent's session from another's (one `omp daemon` starts the servers of
+        // all omp sessions); that needs an id for each session, from the harness.
         let instance = incus::instance(env_id).await?;
         if instance.is_paused() {
             incus::resume(env_id).await?;
@@ -1653,6 +1726,66 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// An agent names its own client: one that takes the name of a part of Heron, such as the
+    /// window, is not shown as that part.
+    #[test]
+    fn a_client_that_calls_itself_heron_is_called_an_agent() {
+        assert_eq!(client_name("omp", "19.1.1"), "omp 19.1.1");
+        assert_eq!(client_name("heron", "window"), "agent calling itself heron window");
+        assert_eq!(
+            client_name(" Heron", "reap timer"),
+            "agent calling itself  Heron reap timer"
+        );
+    }
+
+    /// The question about a command shows its start only: it says how much more there is.
+    #[test]
+    fn a_question_about_a_long_command_says_how_much_of_it_is_not_shown() {
+        let dir = folder();
+        let server = sandbox(&dir, rules::DEFAULTS);
+        let command = format!("echo {}", "x".repeat(995));
+        let args = arguments(json!({"env_id": "debian-13-aaaaaa", "command": command}));
+        let verdict = Verdict {
+            rule: Rule::Ask,
+            by: "tools.exec".to_owned(),
+            new_sites: Vec::new(),
+        };
+        let question = server
+            .question(
+                "exec",
+                Some(&args),
+                "c1",
+                Some("omp 19.1.1"),
+                &verdict,
+                Duration::from_secs(600),
+            )
+            .unwrap();
+        assert_eq!(
+            question.detail,
+            format!("{}…[+700 more characters] Asked by omp 19.1.1.", &command[..300])
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sandbox_with_as_many_snapshots_as_it_may_have_takes_no_more() {
+        assert!(check_snapshot_room("debian-13-aaaaaa", Ok(4), 5).is_ok());
+        let refused = format!("{:#}", check_snapshot_room("debian-13-aaaaaa", Ok(5), 5).unwrap_err());
+        assert!(refused.starts_with("debian-13-aaaaaa has 5 snapshots"), "{refused}");
+    }
+
+    /// A count that could not be read is not none: a slow or failing Incus would let any number
+    /// of snapshots through.
+    #[test]
+    fn a_sandbox_whose_snapshots_cannot_be_counted_takes_no_more() {
+        let unread = Err(anyhow::anyhow!("it did not answer in time"));
+        let refused = format!("{:#}", check_snapshot_room("debian-13-aaaaaa", unread, 5).unwrap_err());
+        assert!(
+            refused.starts_with("could not count the snapshots of debian-13-aaaaaa"),
+            "{refused}"
+        );
+    }
+
     #[test]
     fn sites_are_lists_or_host_names_and_list_templates_offers_them() {
         let dir = folder();
@@ -1963,6 +2096,21 @@ mod tests {
         let _lock_c = server.wake_lock("env-c");
         assert_eq!(lock(&server.waking).len(), 1);
         assert!(lock(&server.waking).contains_key("env-c"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Each agent has a server of its own, and Incus checks the budget before it records a new
+    /// sandbox: two servers spawning at once would both pass. They take turns.
+    #[tokio::test]
+    async fn spawns_of_two_servers_take_turns() {
+        let dir = folder();
+        let (one, two) = (sandbox(&dir, rules::DEFAULTS), sandbox(&dir, rules::DEFAULTS));
+        let first = one.turn().await.unwrap();
+        let meanwhile = tokio::time::timeout(Duration::from_millis(300), two.turn()).await;
+        assert!(meanwhile.is_err(), "the second waits while the first has its turn");
+        drop(first);
+        let then = tokio::time::timeout(Duration::from_secs(5), two.turn()).await;
+        assert!(matches!(then, Ok(Ok(_))), "and has its own once that is over");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -700,7 +700,8 @@ pub fn window_lock() -> Result<PathBuf> {
     Ok(crate::state_dir()?.join("window.lock"))
 }
 
-fn open_lock(path: &Path) -> std::io::Result<File> {
+/// Opens the lock file at `path`, for its owner only, making its folder when it is missing.
+pub fn open_lock(path: &Path) -> std::io::Result<File> {
     if let Some(dir) = path.parent() {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }

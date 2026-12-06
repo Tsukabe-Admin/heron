@@ -35,7 +35,33 @@ cargo install --path dashboard --locked
 mkdir -p "$units" "$data/applications" "$data/icons/hicolor/scalable/apps"
 cp systemd/heron-sample.service systemd/heron-sample.timer "$units/"
 cp assets/logo/heron-icon.svg "$data/icons/hicolor/scalable/apps/heron.svg"
-sed "s|@BIN@|$bin/heron|" dashboard/assets/heron.desktop > "$data/applications/heron.desktop"
+
+# The path of `heron` as the launcher entry takes it (the Desktop Entry Specification). In Exec:
+# in double quotes when it holds a character the specification reserves, a space among them,
+# with `"`, `` ` ``, `$` and `\` escaped inside them; then `\` escaped once more, as in any value,
+# and `%` written `%%`. TryExec takes it unquoted, with only `\` escaped. Put in place without
+# sed, which would read `&`, `|` and `\` in the path as its own.
+program=$bin/heron
+slash="\\"
+exec_path=$program
+case $program in
+  *[[:space:]\"\'\\\<\>~\|\&\;\$\*\?\#\(\)\`]*)
+    for special in "$slash" '"' '`' '$'; do
+      exec_path=${exec_path//"$special"/"$slash$special"}
+    done
+    exec_path="\"$exec_path\""
+    ;;
+esac
+exec_path=${exec_path//"$slash"/"$slash$slash"}
+exec_path=${exec_path//"%"/"%%"}
+try_exec=${program//"$slash"/"$slash$slash"}
+while IFS= read -r line; do
+  case $line in
+    Exec=@BIN@*) line="Exec=$exec_path${line#Exec=@BIN@}" ;;
+    TryExec=@BIN@*) line="TryExec=$try_exec${line#TryExec=@BIN@}" ;;
+  esac
+  printf '%s\n' "$line"
+done < dashboard/assets/heron.desktop > "$data/applications/heron.desktop"
 
 if $sandboxes; then
   cargo install --path server --locked
@@ -59,4 +85,14 @@ if $sandboxes; then
   echo "Heron's site filter runs as heron-proxy. Incus must be prepared once: sudo bash ./setup-incus.sh"
 else
   echo "For sandboxes for AI agents: ./install.sh --sandboxes (needs Incus; see setup-incus.sh)."
+fi
+# Without lingering, systemd stops a user's services when they log out and starts them at the
+# next login, also after a restart: the timer that deletes sandboxes past their time and the site
+# filter stop with them. A sandbox runs on meanwhile; a sites-only one reaches no site.
+if $sandboxes && [[ $(loginctl show-user "$(id -un)" --property=Linger --value 2>/dev/null) != yes ]]; then
+  echo
+  echo "While you are logged out, sandboxes outlive their time limit until you log in again, and"
+  echo "sites-only sandboxes reach no site: systemd stops your services then, Heron's among them."
+  echo "To keep them running while you are away (no sudo needed for yourself):"
+  echo "  loginctl enable-linger $(id -un)"
 fi

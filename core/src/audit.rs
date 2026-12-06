@@ -25,6 +25,15 @@ use serde_json::{Map, Value};
 
 /// Longest string kept per argument; a `write_file` body can be a megabyte.
 const MAX_ARGUMENT_CHARS: usize = 4096;
+/// Most a call's arguments take in the log, written out, besides a note of what was left out.
+/// What a tool takes fits in it once its strings are cut: at most two long ones (a command and
+/// its folder, a path and a file's content), even when every character is written as `\u0001`.
+/// Only a call refused for what it holds comes near it: keys, items and numbers no tool takes,
+/// as many as the agent's client sends, which was 3 MB in one call.
+const MAX_ARGUMENTS_BYTES: usize = 64 * 1024;
+/// Longest tool, client or sandbox name kept: in a call that is refused, each is what the agent
+/// made it.
+const MAX_NAME_CHARS: usize = 200;
 const MAX_SUMMARY_CHARS: usize = 500;
 
 pub fn path() -> Result<PathBuf> {
@@ -198,59 +207,147 @@ fn rotate(log: &Path, now: &str) -> io::Result<()> {
 }
 
 /// `text` cut to `max` characters, with a note saying how much is missing.
-fn shorten(text: &str, max: usize) -> String {
+pub fn shorten(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         None => text.to_owned(),
         Some((cut, _)) => format!("{}…[+{} more characters]", &text[..cut], text[cut..].chars().count()),
     }
 }
 
-/// A copy of the tool arguments with long strings cut short, at any depth.
-fn shorten_strings(value: &Value) -> Value {
-    match value {
-        Value::String(text) => shorten(text, MAX_ARGUMENT_CHARS).into(),
-        Value::Array(items) => items.iter().map(shorten_strings).collect(),
-        Value::Object(map) => shorten_strings_in(map),
-        other => other.clone(),
+/// How many bytes `value` takes written out as JSON. Nothing of it is kept.
+fn written(value: &impl Serialize) -> usize {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
+    let mut count = Count(0);
+    // Into a count, writing cannot fail.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
 }
 
-fn shorten_strings_in(map: &Map<String, Value>) -> Value {
-    map.iter()
-        .map(|(key, value)| (key.clone(), shorten_strings(value)))
-        .collect::<Map<_, _>>()
-        .into()
+/// A copy of `value` with long strings cut short, keys among them, if it takes no more than
+/// `room` bytes written out; what it takes is taken off `room`. `None` when it takes more: then
+/// no more of it was copied than fits.
+fn shortened_within(value: &Value, room: &mut usize) -> Option<Value> {
+    fn take(room: &mut usize, bytes: usize) -> Option<()> {
+        *room = room.checked_sub(bytes)?;
+        Some(())
+    }
+    let shortened = match value {
+        Value::String(text) => Value::String(shorten(text, MAX_ARGUMENT_CHARS)),
+        Value::Array(items) => {
+            take(room, 2)?;
+            let mut kept = Vec::new();
+            for item in items {
+                take(room, 1)?;
+                kept.push(shortened_within(item, room)?);
+            }
+            return Some(Value::Array(kept));
+        }
+        Value::Object(map) => {
+            take(room, 2)?;
+            let mut kept = Map::new();
+            for (key, value) in map {
+                let key = shorten(key, MAX_ARGUMENT_CHARS);
+                take(room, written(&key) + 2)?;
+                kept.insert(key, shortened_within(value, room)?);
+            }
+            return Some(Value::Object(kept));
+        }
+        other => other.clone(),
+    };
+    take(room, written(&shortened))?;
+    Some(shortened)
+}
+
+/// What the log keeps of a call's arguments: each string cut short, keys too, and of them all
+/// no more than `MAX_ARGUMENTS_BYTES`. They are kept in their order while they fit; one that
+/// does not fit in what is left is left out, and a last entry `…` says how many were and how
+/// long they were whole.
+fn logged_arguments(arguments: &Map<String, Value>) -> Value {
+    let mut room = MAX_ARGUMENTS_BYTES;
+    let mut kept = Map::new();
+    let (mut left_out, mut left_out_bytes) = (0_usize, 0_usize);
+    for (key, value) in arguments {
+        let short_key = shorten(key, MAX_ARGUMENT_CHARS);
+        let mut left = room;
+        let fits = left.checked_sub(written(&short_key) + 2).and_then(|after_key| {
+            left = after_key;
+            shortened_within(value, &mut left)
+        });
+        match fits {
+            Some(value) => {
+                room = left;
+                kept.insert(short_key, value);
+            }
+            None => {
+                left_out += 1;
+                left_out_bytes += written(key) + written(value) + 2;
+            }
+        }
+    }
+    if left_out > 0 {
+        let note = format!("[+{left_out} more arguments, {left_out_bytes} bytes, left out]");
+        kept.insert("…".to_owned(), Value::String(note));
+    }
+    Value::Object(kept)
 }
 
 /// Record that a tool call is about to run. Returns the id that links it to its result.
 pub fn call(session: &str, client: Option<&str>, tool: &str, arguments: Option<&Map<String, Value>>) -> Result<String> {
+    call_at(&path()?, session, client, tool, arguments)
+}
+
+fn call_at(
+    log: &Path,
+    session: &str,
+    client: Option<&str>,
+    tool: &str,
+    arguments: Option<&Map<String, Value>>,
+) -> Result<String> {
     let call_id = crate::random_hex(12)?;
-    let arguments = arguments.map_or(Value::Null, shorten_strings_in);
-    append(
-        "call",
-        Call {
-            call_id: &call_id,
-            session,
-            client,
-            tool,
-            arguments,
-        },
-    )?;
+    let client = client.map(|client| shorten(client, MAX_NAME_CHARS));
+    let fields = Call {
+        call_id: &call_id,
+        session,
+        client: client.as_deref(),
+        tool: &shorten(tool, MAX_NAME_CHARS),
+        arguments: arguments.map_or(Value::Null, logged_arguments),
+    };
+    append_to(log, SystemTime::now(), "call", fields)?;
     Ok(call_id)
 }
 
 pub fn result(call_id: &str, tool: &str, env_id: Option<&str>, ok: bool, millis: u64, summary: &str) -> Result<()> {
-    append(
-        "result",
-        Outcome {
-            call_id,
-            tool,
-            env_id,
-            ok,
-            ms: millis,
-            summary: shorten(summary, MAX_SUMMARY_CHARS),
-        },
-    )
+    result_at(&path()?, call_id, tool, env_id, ok, millis, summary)
+}
+
+fn result_at(
+    log: &Path,
+    call_id: &str,
+    tool: &str,
+    env_id: Option<&str>,
+    ok: bool,
+    millis: u64,
+    summary: &str,
+) -> Result<()> {
+    let env_id = env_id.map(|env_id| shorten(env_id, MAX_NAME_CHARS));
+    let fields = Outcome {
+        call_id,
+        tool: &shorten(tool, MAX_NAME_CHARS),
+        env_id: env_id.as_deref(),
+        ok,
+        ms: millis,
+        summary: shorten(summary, MAX_SUMMARY_CHARS),
+    };
+    append_to(log, SystemTime::now(), "result", fields)
 }
 
 pub fn reaped(env_id: &str, overdue_secs: u64) -> Result<()> {
@@ -569,12 +666,71 @@ mod tests {
     fn long_strings_are_cut_at_any_depth_and_other_values_survive() {
         let long = "x".repeat(MAX_ARGUMENT_CHARS + 10);
         let arguments = json!({ "env_id": "debian-13-abc123", "timeout_secs": 5, "nested": [{ "content": long }] });
-        let logged = shorten_strings(&arguments);
+        let logged = logged_arguments(arguments.as_object().unwrap());
         assert_eq!(logged["env_id"], "debian-13-abc123");
         assert_eq!(logged["timeout_secs"], 5);
         let content = logged["nested"][0]["content"].as_str().unwrap();
         assert!(content.ends_with("…[+10 more characters]"));
         assert_eq!(content.chars().filter(|&c| c == 'x').count(), MAX_ARGUMENT_CHARS);
+    }
+
+    /// One refused call wrote 3 MB into the log: the keys of its arguments, their items and
+    /// numbers were kept whole, and so were its tool, client and env_id.
+    #[test]
+    fn a_call_of_megabytes_adds_kilobytes_to_the_log_and_says_what_it_left_out() {
+        let dir = folder();
+        let log = dir.join("actions.jsonl");
+        let big = "x".repeat(1_000_000);
+        let mut arguments = Map::new();
+        arguments.insert("command".into(), "ls".into());
+        arguments.insert("env_id".into(), big.clone().into());
+        arguments.insert("junk".into(), json!(vec![1; 300_000]));
+        for i in 0..20_000 {
+            arguments.insert(format!("key-{i:05}"), json!(i));
+        }
+        arguments.insert(big.clone(), json!(1));
+        let call_id = call_at(&log, "s1", Some(&big), &big, Some(&arguments)).unwrap();
+        result_at(&log, &call_id, &big, Some(&big), false, 1, &big).unwrap();
+        let text = fs::read_to_string(&log).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            text.len() < 80 * 1024,
+            "the call and its result took {} bytes",
+            text.len()
+        );
+        let lines: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let logged = &lines[0]["arguments"];
+        assert_eq!(logged["command"], "ls", "what fits is kept");
+        assert!(
+            logged["env_id"]
+                .as_str()
+                .unwrap()
+                .ends_with("…[+995904 more characters]")
+        );
+        assert!(
+            logged.get("junk").is_none(),
+            "an argument too long for what is left is left out"
+        );
+        let note = logged["…"].as_str().unwrap();
+        assert!(note.starts_with("[+"), "{note}");
+        assert!(note.ends_with(" bytes, left out]"), "{note}");
+    }
+
+    /// The longest arguments a tool takes, once their strings are cut: a command and the folder
+    /// it runs in, each of characters written as `\u0001`.
+    #[test]
+    fn the_longest_arguments_a_tool_takes_are_cut_no_further() {
+        let dir = folder();
+        let log = dir.join("actions.jsonl");
+        let odd = "\u{1}".repeat(MAX_ARGUMENT_CHARS + 1);
+        let arguments = json!({"env_id": "debian-13-abc123", "command": odd, "cwd": odd, "timeout_secs": 3600});
+        call_at(&log, "s1", Some("omp 1.0"), "exec", arguments.as_object()).unwrap();
+        let line: Value = serde_json::from_str(&fs::read_to_string(&log).unwrap()).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let cut = shorten(&odd, MAX_ARGUMENT_CHARS);
+        assert!(cut.ends_with("…[+1 more characters]"));
+        let expected = json!({"env_id": "debian-13-abc123", "command": cut, "cwd": cut, "timeout_secs": 3600});
+        assert_eq!(line["arguments"], expected);
     }
 
     #[test]

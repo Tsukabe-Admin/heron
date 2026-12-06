@@ -173,8 +173,8 @@ impl Why {
             }
             (Self::Rule, _) => format!("Heron blocked {host}: the user's rules never allow it.\n"),
             (Self::RefusedByUser, _) => format!("Heron blocked {host}: the user said no to it for this sandbox.\n"),
-            (Self::NoName, _) => "Heron blocked this request: only web addresses by name pass, not bare IP \
-                                  addresses.\n"
+            (Self::NoName, _) => "Heron blocked this request: only web addresses by their full name pass, like \
+                                  example.org: not bare IP addresses or one-word names.\n"
                 .to_owned(),
             (Self::PrivateAddress, _) => {
                 format!("Heron blocked {host}: it points at this PC or the local network.\n")
@@ -194,7 +194,7 @@ impl Why {
             (Self::NotListed | Self::Quiet, _) => "not on this sandbox's list",
             (Self::Rule, _) => "the user's rules never allow it",
             (Self::RefusedByUser, _) => "the user said no",
-            (Self::NoName, _) => "no name: only web addresses by name pass",
+            (Self::NoName, _) => "no name: only web addresses by their full name pass, like example.org",
             (Self::PrivateAddress, _) => "it points at a private address",
             (Self::HttpOnly, _) => "it passes over http:// only: use http://, not https://",
         }
@@ -452,7 +452,9 @@ impl<W: World> Filter<W> {
             Initial::Http(Some((http, _))) => Some(http.host.as_str()),
             Initial::Http(None) => None,
         };
-        let Some(host) = raw_name.and_then(rules::host_name) else {
+        // Only a site's name: one of a single label is what a list is called, and what the user
+        // allows for this sandbox is added to its sites as it is.
+        let Some(host) = raw_name.and_then(rules::site_name) else {
             self.blocked(&guest, "(no name)", port, Why::NoName, false).await;
             refuse(&mut stream, web, "this site", Why::NoName, false).await;
             return;
@@ -2511,6 +2513,22 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         let back = String::from_utf8(exchange(filter.http, b"GET / HTTP/1.1\r\nHost: 1.2.3.4\r\n\r\n").await).unwrap();
         assert!(back.contains("X-Heron-Blocked: no-name"), "{back}");
         assert!(lock(&filter.heard).is_empty());
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    /// "Allow for this sandbox" on a host named like a list, `python`, gave the sandbox the whole
+    /// list: its sites are list names and sites alike. A name of one label is no site, so it is
+    /// blocked as no name, and nobody is asked about it.
+    #[tokio::test]
+    async fn a_host_named_like_a_list_is_no_site_and_never_asked_about() {
+        let filter = running(&quick(0)).await;
+        let back = String::from_utf8(exchange(filter.http, &get("python")).await).unwrap();
+        assert!(back.contains("X-Heron-Blocked: no-name"), "{back}");
+        let tls = exchange(filter.tls, &client_hello(Some("windows-background"), 10, 16 * 1024)).await;
+        assert_eq!(tls, TLS_ACCESS_DENIED);
+        assert!(asks::open_questions(&filter.place.dir).is_empty(), "nobody is asked");
+        assert!(lock(&filter.heard).is_empty());
+        assert!(lock(&filter.stand_in.granted).is_empty());
         std::fs::remove_dir_all(&filter.dir).unwrap();
     }
 

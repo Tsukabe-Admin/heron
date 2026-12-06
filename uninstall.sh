@@ -39,7 +39,8 @@ for unit in "${timers[@]}" "${services[@]}"; do
   systemctl --user stop "$unit" 2>/dev/null || true
   rm -f "$units/$unit"
 done
-systemctl --user daemon-reload
+# Without a user bus (su, cron, some ssh logins) it fails: the rest is taken away all the same.
+systemctl --user daemon-reload || true
 systemctl --user reset-failed "${timers[@]}" "${services[@]}" 2>/dev/null || true
 
 had_server=false
@@ -84,4 +85,8 @@ fi
 if $had_server; then
   echo "An agent harness that was told of the sandbox server (OMP's ~/.omp/agent/mcp.json, for"
   echo "one) still names heron-server: take that entry out there."
+fi
+if $had_server && [[ $(loginctl show-user "$(id -un)" --property=Linger --value 2>/dev/null) == yes ]]; then
+  echo "Your services run while you are logged out (lingering, which ./install.sh --sandboxes"
+  echo "suggests). If that was only for Heron: loginctl disable-linger $(id -un)"
 fi

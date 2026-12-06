@@ -131,14 +131,13 @@ pub enum Site {
 }
 
 impl Site {
-    /// `pypi.org` or `*.githubusercontent.com`. A site has at least two labels, which tells it
-    /// from a list's name; an IP address is not one.
+    /// `pypi.org` or `*.githubusercontent.com`. A site's name is a [`site_name`].
     pub fn parse(entry: &str) -> Option<Self> {
         let (wild, name) = match entry.strip_prefix("*.") {
             Some(domain) => (true, domain),
             None => (false, entry),
         };
-        let name = host_name(name).filter(|name| name.contains('.'))?;
+        let name = site_name(name)?;
         Some(if wild { Self::Under(name) } else { Self::Host(name) })
     }
 
@@ -160,6 +159,13 @@ impl fmt::Display for Site {
             Self::Under(domain) => write!(f, "*.{domain}"),
         }
     }
+}
+
+/// `text` as the name of a site: a [`host_name`] of at least two labels, which tells it from a
+/// list's name. A sandbox's sites hold both: a name of one label given to it would give it the
+/// list of that name.
+pub fn site_name(text: &str) -> Option<String> {
+    host_name(text).filter(|name| name.contains('.'))
 }
 
 /// `text` as a host name: lowercase ASCII without a trailing dot, in labels of letters, digits

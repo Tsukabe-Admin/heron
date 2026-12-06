@@ -29,6 +29,21 @@ pub struct Idle {
     pub stop_after_minutes: u32,
 }
 
+/// How many snapshots one sandbox may have. Incus counts them toward no limit, and each keeps
+/// the blocks its sandbox changes after it, in the storage pool all sandboxes share: an agent
+/// that rewrote its disk between snapshots would fill the pool.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshots {
+    pub max_per_sandbox: u32,
+}
+
+impl Default for Snapshots {
+    fn default() -> Self {
+        Self { max_per_sandbox: 5 }
+    }
+}
+
 /// A container shares the host's kernel and starts in a second or two. A virtual machine runs
 /// its own kernel behind the hypervisor and takes its whole memory when it starts.
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
@@ -115,6 +130,9 @@ pub fn powershell_encoded(script: &str) -> String {
 pub struct Config {
     pub budget: Budget,
     pub idle: Idle,
+    /// `[snapshots]`, or the default when config.toml has none.
+    #[serde(default)]
+    pub snapshots: Snapshots,
     templates: BTreeMap<String, Template>,
 }
 
