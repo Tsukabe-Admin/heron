@@ -10,7 +10,8 @@
 //! user's own settings count, and takes what it needs of the project's git folder (which commit
 //! `HEAD` names, its branches) from `Project`, which runs only commands that read or write refs
 //! and objects, with every hook switched off. No git run fetches anything, and none runs for
-//! ever.
+//! ever. What in a project can make git run a program is read the same way (`Hooks`), so that
+//! Heron can tell whether it changed while an agent worked in a copy of the project.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -32,6 +33,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
 
 /// A real index larger than this is not copied: the temporary index then starts from the last
 /// commit, which costs git only reading the files again. A project of 100,000 files has an index
@@ -572,6 +574,11 @@ impl Project {
     /// `worktree remove`), or one index entry (`rm --cached -f`): its settings are read, but no
     /// hook runs, nothing is fetched, and no file of its work tree is read.
     pub fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
+        self.run_with(args, None)
+    }
+
+    /// `run`, with `stdin` bytes.
+    fn run_with(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>> {
         let mut all = vec![flag("--git-dir=", &self.git_dir), flag("--work-tree=", &self.top)];
         for setting in [
             "core.fsmonitor=false",
@@ -585,7 +592,23 @@ impl Project {
             all.extend(["-c".into(), format!("hook.{event}.enabled=false").into()]);
         }
         all.extend(args.iter().map(OsString::from));
-        unless_held(&self.common, || output(command(&self.top, &all), None, LOOK_LIMIT))
+        let command = self.pinned(command(&self.top, &all));
+        unless_held(&self.common, || output(command, stdin, LOOK_LIMIT))
+    }
+
+    /// `command` held to the shared git folder found for the project (`GIT_COMMON_DIR`): git then
+    /// reads no `commondir` file, so one written since, naming a git folder of someone else's
+    /// with settings and hooks of its own, sends it nowhere else.
+    fn pinned(&self, mut command: Command) -> Command {
+        command.env("GIT_COMMON_DIR", &self.common);
+        command
+    }
+
+    /// The id git gives `bytes` as the contents of a file (`git hash-object`), read as they are,
+    /// with no filter.
+    fn hash(&self, bytes: &[u8]) -> Result<String> {
+        let id = self.run_with(&["hash-object", "--no-filters", "--stdin"], Some(bytes))?;
+        Ok(String::from_utf8_lossy(&id).trim().to_owned())
     }
 
     /// `run`, as trimmed UTF-8.
@@ -595,12 +618,17 @@ impl Project {
 
     /// Runs `git` in the project's work tree with `args`, extra `env` pairs and optional `stdin`
     /// bytes, with the project's own settings and hooks: for what Heron writes on a click in a
-    /// project it has checked is the user's own. Its git folder is named, so git does not look
-    /// for it again behind a `.git` file changed meanwhile.
+    /// project it has checked is the user's own. Its git folders are named, so git does not look
+    /// for them again behind a `.git` or `commondir` file changed meanwhile. No upkeep starts
+    /// after a commit or a merge (`gc --auto`): it would run `pre-auto-gc` and
+    /// `gc.recentObjectsHook`, for nothing the click needs.
     pub fn run_own(&self, args: &[&str], env: &[(&str, &str)], stdin: Option<&[u8]>) -> Result<Vec<u8>> {
         let mut all = vec![flag("--git-dir=", &self.git_dir), flag("--work-tree=", &self.top)];
+        for setting in ["maintenance.auto=false", "gc.auto=0"] {
+            all.extend(["-c".into(), setting.into()]);
+        }
         all.extend(args.iter().map(OsString::from));
-        let mut command = command(&self.top, &all);
+        let mut command = self.pinned(command(&self.top, &all));
         command.envs(env.iter().copied());
         output(command, stdin, WRITE_LIMIT)
     }
@@ -1013,6 +1041,789 @@ fn shared_index(index: &[u8], hash: usize) -> Option<Option<String>> {
         at += 8 + size;
     }
     Some(None)
+}
+
+/// How many files Heron reads whole, all told, in the folders git takes hooks from (`Hooks`):
+/// git knows 24 hooks, and the folders husky or lefthook make hold a few dozen files.
+const MAX_HOOK_FILES: usize = 256;
+
+/// How many bytes of those files it reads, all told: a real hook is a few KiB.
+const MAX_HOOK_BYTES: u64 = 4 * 1024 * 1024;
+
+/// How deep it reads into the folders of a hooks folder (husky keeps its own in `_`).
+const HOOK_DEPTH: usize = 3;
+
+/// How many names it lists in hooks folders, all told. A file past `MAX_HOOK_FILES` or
+/// `MAX_HOOK_BYTES` is told by its mode, size and times (`Reading::noted`); past this a folder
+/// only by its own times, which a file in it written over does not change.
+const MAX_HOOK_NAMES: usize = 65_536;
+
+/// Where a sample hook (`*.sample`) comes in what is said and shown (`rank`): last, and only
+/// counted, as git never runs one.
+const SAMPLE: u8 = 2;
+
+/// Whose a hooks folder or a setting is: your project's, or its copy's (a work tree git made for
+/// it, which shares its git folder).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+enum Side {
+    Yours,
+    Its,
+}
+
+/// What in your project, and in a copy of it (a work tree git made for it), can make git run a
+/// program as Heron finishes the copy, read without running any of it: where each finds its
+/// shared git folder (a `commondir` file), the files of the folders git takes hooks from (found
+/// as git finds them through `core.hooksPath`, also inside a work tree, as husky's `.husky`), the
+/// settings of the project's own config and `config.worktree`, with the files they include, that
+/// name a program or choose one (`names_a_program`), and its `info/attributes`. A file of the
+/// copy's hooks that is byte for byte yours at the same place is left out: git runs the same
+/// program in your folder. Past the caps (`MAX_HOOK_FILES`, `MAX_HOOK_BYTES`, `HOOK_DEPTH`,
+/// `MAX_HOOK_NAMES`) a file is told as `Reading::noted` tells it, and the hooks are not
+/// compared whole: then they are asked about though none changed.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Hooks {
+    /// The id git gives (`git hash-object`) all that was read, byte for byte: it alone says
+    /// whether anything changed, and the rest says what. None when git could not give it.
+    id: Option<String>,
+    folders: Vec<HookFolder>,
+    settings: Vec<Setting>,
+    /// `info/attributes`, by the name it is shown by; none when there is none.
+    attributes: Option<HookFile>,
+    /// What could not be read or compared, in words.
+    unread: Vec<String>,
+}
+
+/// A folder git takes hooks from, as it is shown (`.git/hooks`, `.husky`), and its files.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+struct HookFolder {
+    side: Side,
+    at: String,
+    files: Vec<HookFile>,
+}
+
+/// A file, by its path in its folder: its mode, its size, a short sum of its bytes (or, when it
+/// was not read `whole`, of its times), which tells which file changed (whether one did,
+/// `Hooks::id` tells).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+struct HookFile {
+    name: String,
+    mode: u32,
+    size: u64,
+    sum: u64,
+    whole: bool,
+}
+
+/// A setting that names or chooses a program: its key as git lists it, and its value (none for a
+/// key written with no `=`, which is true).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+struct Setting {
+    side: Side,
+    key: String,
+    value: Option<String>,
+}
+
+/// How a project's hooks (`Hooks`) differ from when they were noted: whether any changed (else
+/// they could not all be compared), in a few words each (git's own hooks first, every one of
+/// them named), each new or changed file Heron read and what it holds now (git's own hooks
+/// first, then those they may run; no sample), and the id of the hooks as they are now, which
+/// the user may choose to go on with (none when git could not give it).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HooksChanged {
+    pub changed: bool,
+    pub said: Vec<String>,
+    pub look: Vec<(String, String)>,
+    pub id: Option<String>,
+}
+
+impl std::fmt::Display for HooksChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let said = self.said.join("; ");
+        match self.changed {
+            true => write!(f, "Your project's git hooks changed: {said}."),
+            false => write!(f, "Heron could not compare all of your project's git hooks: {said}."),
+        }
+    }
+}
+
+impl std::error::Error for HooksChanged {}
+
+impl Hooks {
+    /// Reads them in your project `yours` and its copy `its`.
+    pub fn of(yours: &Project, its: &Project) -> Self {
+        Reading::of(yours, its).0
+    }
+
+    /// The folder its copy takes hooks from, as it is shown, when that is a folder of its own
+    /// (`core.hooksPath` names one inside the work tree): the hooks git runs there are its copy's.
+    pub fn in_work_tree(&self) -> Option<&str> {
+        let its = self.folders.iter().find(|folder| folder.side == Side::Its);
+        its.map(|folder| folder.at.as_str())
+    }
+
+    /// Reads them again: none when they are as these say (all of them compared), or are the
+    /// ones the user chose to go on with (`allowed`, a `HooksChanged::id`); else what changed.
+    pub fn changed(&self, yours: &Project, its: &Project, allowed: Option<&str>) -> Option<HooksChanged> {
+        let (now, heads) = Reading::of(yours, its);
+        let same = now.id.is_some() && now.id == self.id;
+        let whole = self.unread.is_empty() && now.unread.is_empty();
+        if (same && whole) || (now.id.is_some() && now.id.as_deref() == allowed) {
+            return None;
+        }
+        let mut moved = moved_files(self, &now);
+        moved.sort_by_key(|(.., rank)| *rank);
+        let mut said = Vec::new();
+        said_files(&moved, &mut said);
+        said_settings(self, &now, &mut said);
+        said.extend(now.unread.iter().cloned());
+        if said.is_empty() {
+            said.push("they changed in a way Heron cannot name".to_owned());
+        }
+        let look = moved
+            .iter()
+            .filter(|(_, _, how, rank)| *how != Change::Gone && *rank < SAMPLE)
+            .filter_map(|(side, name, ..)| {
+                let (.., head) = heads.iter().find(|(of, named, _)| of == side && named == name)?;
+                let holds = head.clone().unwrap_or_else(not_read);
+                Some((said_of(*side, format!("`{name}`")), holds))
+            })
+            .collect();
+        Some(HooksChanged {
+            changed: !same,
+            said,
+            look,
+            id: now.id,
+        })
+    }
+}
+
+/// Reading a project's hooks: every byte read, each piece after a letter saying what it is and
+/// its length, so that no two readings give the same bytes (for `Hooks::id`); what could not be
+/// compared; how many files and bytes may still be read whole, and names listed; the files of
+/// your hooks folder, to leave out those of its copy's that are the same; and what each file
+/// holds, to look at (none for one not read whole).
+struct Reading {
+    bytes: Vec<u8>,
+    unread: Vec<String>,
+    files_left: usize,
+    bytes_left: u64,
+    names_left: usize,
+    yours: Vec<(Vec<u8>, u32, Vec<u8>)>,
+    heads: Vec<(Side, String, Option<String>)>,
+}
+
+impl Reading {
+    /// The hooks of `yours` and of `its`, with what each of their files holds, by side and name
+    /// as `moved_files` names them.
+    fn of(yours: &Project, its: &Project) -> (Hooks, Vec<(Side, String, Option<String>)>) {
+        let mut reading = Reading {
+            bytes: Vec::new(),
+            unread: Vec::new(),
+            files_left: MAX_HOOK_FILES,
+            bytes_left: MAX_HOOK_BYTES,
+            names_left: MAX_HOOK_NAMES,
+            yours: Vec::new(),
+            heads: Vec::new(),
+        };
+        let mut settings = Vec::new();
+        for (side, project) in [(Side::Yours, yours), (Side::Its, its)] {
+            // It names the shared git folder git takes settings and hooks from. Heron's own git
+            // runs are held to the one it found (`Project::pinned`), your own git is not.
+            let path = project.git_dir.join("commondir");
+            let name = shown(&path, &yours.top);
+            match (read_small(&path), fs::symlink_metadata(&path)) {
+                (Some(named), _) => {
+                    reading.put(b'c', &named);
+                    let value = String::from_utf8_lossy(line(&named)).into_owned();
+                    settings.push(Setting {
+                        side,
+                        key: name,
+                        value: Some(value),
+                    });
+                }
+                (None, Err(_)) => reading.put(b'n', b"commondir"),
+                (None, Ok(about)) => {
+                    reading.put(b'o', &times(&about));
+                    reading.unread.push(format!("`{name}` could not be read"));
+                }
+            }
+        }
+        let your_dir = reading.settings(Side::Yours, yours, &mut settings);
+        let its_dir = reading.settings(Side::Its, its, &mut settings);
+        let real = |dir: &Path| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+        // Only a hooks folder inside the work tree (`core.hooksPath` relative) is its copy's own.
+        let apart = real(&its_dir) != real(&your_dir);
+        let mut folders = vec![reading.folder(Side::Yours, yours, &your_dir, apart)];
+        if apart {
+            folders.push(reading.folder(Side::Its, its, &its_dir, false));
+        }
+        let path = yours.common.join("info/attributes");
+        let name = shown(&path, &yours.top);
+        let attributes = match (fs::symlink_metadata(&path), read_small(&path)) {
+            (Err(_), _) => {
+                reading.put(b'n', b"attributes");
+                None
+            }
+            (Ok(_), Some(bytes)) => {
+                reading.put(b'a', &bytes);
+                reading.heads.push((Side::Yours, name.clone(), Some(look_text(&bytes))));
+                let (size, sum) = (bytes.len() as u64, sum(&bytes));
+                Some(HookFile {
+                    name,
+                    mode: 0,
+                    size,
+                    sum,
+                    whole: true,
+                })
+            }
+            // Not a plain file of a sane size: told by its mode, size and times.
+            (Ok(about), None) => {
+                let facts = times(&about);
+                reading.put(b'o', &facts);
+                reading.unread.push(format!("`{name}` could not be read whole"));
+                reading.heads.push((Side::Yours, name.clone(), None));
+                Some(HookFile {
+                    name,
+                    mode: about.mode(),
+                    size: about.size(),
+                    sum: sum(&facts),
+                    whole: false,
+                })
+            }
+        };
+        let id = match yours.hash(&reading.bytes) {
+            Ok(id) => Some(id),
+            Err(error) => {
+                reading.unread.push(format!("they could not be read ({error:#})"));
+                None
+            }
+        };
+        let hooks = Hooks {
+            id,
+            folders,
+            settings,
+            attributes,
+            unread: reading.unread,
+        };
+        (hooks, reading.heads)
+    }
+
+    /// Adds `piece` to what was read, after a letter saying what it is and its length.
+    fn put(&mut self, kind: u8, piece: &[u8]) {
+        self.bytes.push(kind);
+        self.bytes.extend_from_slice(&(piece.len() as u64).to_be_bytes());
+        self.bytes.extend_from_slice(piece);
+    }
+
+    /// Reads the settings of `project` that name a program into `settings`, and says which
+    /// folder git takes its hooks from. Read with git's `config`, which runs nothing.
+    fn settings(&mut self, side: Side, project: &Project, settings: &mut Vec<Setting>) -> PathBuf {
+        self.put(b's', whose(side).as_bytes());
+        let listed = project.run(&["config", "-z", "--list", "--show-scope", "--includes"]);
+        let listed = listed.unwrap_or_else(|error| {
+            let words = format!("{} settings could not be read ({error:#})", whose(side));
+            self.unread.push(words);
+            Vec::new()
+        });
+        let mut hooks_path = None;
+        // Each entry is its scope, then its key, and its value after a line end when it has one.
+        let mut parts = listed.split(|&byte| byte == 0);
+        while let (Some(scope), Some(entry)) = (parts.next(), parts.next()) {
+            let (key, value) = match entry.iter().position(|&byte| byte == b'\n') {
+                Some(end) => (&entry[..end], Some(&entry[end + 1..])),
+                None => (entry, None),
+            };
+            // What Heron sets for its own reads (`run`) is not the project's.
+            if scope == b"command" {
+                continue;
+            }
+            if key == b"core.hookspath" {
+                hooks_path = value;
+            }
+            if matches!(scope, b"local" | b"worktree") && names_a_program(key) {
+                self.put(b'k', scope);
+                self.put(b'k', key);
+                match value {
+                    Some(value) => self.put(b'v', value),
+                    None => self.put(b'n', b""),
+                }
+                settings.push(Setting {
+                    side,
+                    key: String::from_utf8_lossy(key).into_owned(),
+                    value: value.map(|value| String::from_utf8_lossy(value).into_owned()),
+                });
+            }
+        }
+        hooks_folder(project, hooks_path)
+    }
+
+    /// Reads the hooks folder `dir` of `project`; with `keep`, keeps the bytes of its files to
+    /// tell which of its copy's are the same.
+    fn folder(&mut self, side: Side, project: &Project, dir: &Path, keep: bool) -> HookFolder {
+        let at = shown(dir, &project.top);
+        self.put(b'F', dir.as_os_str().as_bytes());
+        let mut folder = HookFolder {
+            side,
+            at,
+            files: Vec::new(),
+        };
+        self.files(&mut folder, dir, b"", 0, keep);
+        folder
+    }
+
+    /// Says once that `folder` is not compared whole, and `why`.
+    fn past(&mut self, folder: &HookFolder, why: &str) {
+        let words = said_of(folder.side, format!("`{}` {why}", folder.at));
+        if !self.unread.contains(&words) {
+            self.unread.push(words);
+        }
+    }
+
+    /// Reads the files of `dir`, at `inside` (`""`, or `_/`) in the hooks `folder`, and those of
+    /// its own folders down to `HOOK_DEPTH`, into it: the hooks git runs by their names first, so
+    /// that they are read whole within the caps; past the caps, each as `noted` tells it.
+    fn files(&mut self, folder: &mut HookFolder, dir: &Path, inside: &[u8], depth: usize, keep: bool) {
+        use std::io::ErrorKind;
+        let listed = match fs::read_dir(dir) {
+            Ok(listed) => listed,
+            // No folder there holds no hook.
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return,
+            // One that cannot be listed may still hold some, which git can run.
+            Err(_) => return self.folder_noted(folder, dir, inside, "could not be read whole"),
+        };
+        let mut names = Vec::new();
+        for entry in listed {
+            if self.names_left == 0 {
+                self.folder_noted(folder, dir, inside, "holds more files than Heron lists");
+                break;
+            }
+            self.names_left -= 1;
+            match entry {
+                Ok(entry) => names.push(entry.file_name()),
+                Err(_) => self.folder_noted(folder, dir, inside, "could not be read whole"),
+            }
+        }
+        let runs = |name: &OsString| depth == 0 && name.to_str().is_some_and(|name| rank(name) == 0);
+        names.sort_by_cached_key(|name| (!runs(name), name.clone()));
+        for name in names {
+            let path = dir.join(&name);
+            let mut rel = inside.to_vec();
+            rel.extend_from_slice(name.as_bytes());
+            // Gone since it was listed: nothing there for git to run.
+            let Ok(about) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            // A folder holds no hook of itself: its files are named with it (`_/h`).
+            if about.is_dir() {
+                if depth == HOOK_DEPTH {
+                    self.folder_noted(folder, &path, &rel, "holds folders too deep to compare");
+                    continue;
+                }
+                rel.push(b'/');
+                self.files(folder, &path, &rel, depth + 1, keep);
+                continue;
+            }
+            let read = match self.files_left {
+                0 => Err("holds more files than Heron reads whole"),
+                _ => self.file(&path, &about),
+            };
+            let (mode, bytes, head) = match read {
+                Ok(read) => read,
+                Err(why) => {
+                    self.past(folder, why);
+                    self.noted(folder, rel, &path, &about);
+                    continue;
+                }
+            };
+            self.files_left -= 1;
+            let yours = |(name, its_mode, its_bytes): &(Vec<u8>, u32, Vec<u8>)| {
+                *name == rel && *its_mode == mode && *its_bytes == bytes
+            };
+            if folder.side == Side::Its && self.yours.iter().any(yours) {
+                continue;
+            }
+            self.put(b'f', &rel);
+            self.put(b'm', &mode.to_be_bytes());
+            self.put(b'b', &bytes);
+            let name = String::from_utf8_lossy(&rel).into_owned();
+            self.heads
+                .push((folder.side, format!("{}/{name}", folder.at), Some(head)));
+            let (size, sum) = (bytes.len() as u64, sum(&bytes));
+            folder.files.push(HookFile {
+                name,
+                mode,
+                size,
+                sum,
+                whole: true,
+            });
+            if keep {
+                self.yours.push((rel, mode, bytes));
+            }
+        }
+    }
+
+    /// Notes a file of `folder` not read whole (`rel` in it, at `path`; `about`, not followed) by
+    /// its mode, size and times, and a link also by where it points and the same of what it
+    /// points to: written over, a file gets a new change time, which no one can set back.
+    fn noted(&mut self, folder: &mut HookFolder, rel: Vec<u8>, path: &Path, about: &fs::Metadata) {
+        let mut facts = times(about);
+        self.put(b'f', &rel);
+        self.put(b'o', &facts);
+        if about.is_symlink() {
+            if let Ok(to) = fs::read_link(path) {
+                self.put(b'l', to.as_os_str().as_bytes());
+                facts.extend_from_slice(to.as_os_str().as_bytes());
+            }
+            if let Ok(target) = fs::metadata(path) {
+                self.put(b'o', &times(&target));
+                facts.extend(times(&target));
+            }
+        }
+        let name = String::from_utf8_lossy(&rel).into_owned();
+        self.heads.push((folder.side, format!("{}/{name}", folder.at), None));
+        folder.files.push(HookFile {
+            name,
+            mode: about.mode(),
+            size: about.size(),
+            sum: sum(&facts),
+            whole: false,
+        });
+    }
+
+    /// Notes `dir` (at `inside` in `folder`), of which not all was listed, by its own times, and
+    /// says `why`: a file put in it or taken from it changes them; one written over does not.
+    fn folder_noted(&mut self, folder: &HookFolder, dir: &Path, inside: &[u8], why: &str) {
+        self.put(b'D', inside);
+        if let Ok(about) = fs::metadata(dir) {
+            self.put(b'o', &times(&about));
+        }
+        self.past(folder, why);
+    }
+
+    /// The mode, bytes and what to show of the file at `path` (`about`, not followed), as git
+    /// would run it: of a link, where it points, and the mode and bytes of what it points to.
+    fn file(&mut self, path: &Path, about: &fs::Metadata) -> Result<(u32, Vec<u8>, String), &'static str> {
+        let open = |flags| {
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | flags)
+                .open(path)
+        };
+        if about.is_symlink() {
+            let to = fs::read_link(path).map_err(|_| "could not be read whole")?;
+            let (mode, content) = match open(0) {
+                Ok(file) => self.content(file)?,
+                Err(_) => (0, Vec::new()),
+            };
+            let head = format!("A link to {}\n{}", one_line(&to.to_string_lossy()), look_text(&content));
+            let mut bytes = to.as_os_str().as_bytes().to_vec();
+            bytes.push(0);
+            bytes.extend_from_slice(&mode.to_be_bytes());
+            bytes.extend(content);
+            return Ok((about.mode(), bytes, head));
+        }
+        if !about.is_file() {
+            // A pipe, a socket or a device: git cannot run it.
+            return Ok((about.mode(), Vec::new(), String::new()));
+        }
+        let file = open(libc::O_NOFOLLOW).map_err(|_| "could not be read whole")?;
+        let (mode, bytes) = self.content(file)?;
+        let head = look_text(&bytes);
+        Ok((mode, bytes, head))
+    }
+
+    /// The mode and bytes of `file`, opened without waiting on a pipe: of a plain file within
+    /// what may still be read, all of them; of anything else, its mode alone.
+    fn content(&mut self, file: fs::File) -> Result<(u32, Vec<u8>), &'static str> {
+        let larger = "holds files larger than Heron reads whole";
+        let about = file.metadata().map_err(|_| "could not be read whole")?;
+        if !about.is_file() {
+            return Ok((about.mode(), Vec::new()));
+        }
+        if about.len() > self.bytes_left {
+            return Err(larger);
+        }
+        let mut bytes = Vec::new();
+        // It may grow while it is read.
+        file.take(self.bytes_left + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "could not be read whole")?;
+        if bytes.len() as u64 > self.bytes_left {
+            return Err(larger);
+        }
+        self.bytes_left -= bytes.len() as u64;
+        Ok((about.mode(), bytes))
+    }
+}
+
+/// Whether the setting `key` (as `git config --list` writes it) names a program git may run as
+/// Heron finishes a copy, or chooses one: hooks, the file-system monitor, filter, merge and diff
+/// drivers, signing, git's upkeep, files of more settings or attributes, submodules git goes
+/// into, and the programs of git-lfs.
+fn names_a_program(key: &[u8]) -> bool {
+    let (Some(first), Some(last)) = (
+        key.iter().position(|&byte| byte == b'.'),
+        key.iter().rposition(|&byte| byte == b'.'),
+    ) else {
+        return false;
+    };
+    let (section, name) = (&key[..first], &key[last + 1..]);
+    let sub = (first < last).then(|| &key[first + 1..last]);
+    match (section, sub, name) {
+        (b"hook" | b"filter" | b"gpg", ..) => true,
+        (b"core", None, b"hookspath" | b"fsmonitor" | b"attributesfile") => true,
+        (b"merge", Some(_), b"driver") | (b"diff", Some(_), b"command" | b"textconv") => true,
+        (b"diff", None, b"external") | (b"commit", None, b"gpgsign") | (b"submodule", None, b"recurse") => true,
+        (b"gc", None, b"recentobjectshook") => true,
+        (b"include", None, b"path") | (b"includeif", Some(_), b"path") => true,
+        (b"lfs", None, b"standalonetransferagent") => true,
+        (b"lfs", Some(sub), _) => sub.starts_with(b"customtransfer.") || sub.starts_with(b"extension."),
+        _ => false,
+    }
+}
+
+/// The folder git takes the hooks of `project` from: `core.hooksPath` (`set`) as git reads it
+/// (`~/` is your home; a relative path is inside the work tree, where git runs hooks), else
+/// `hooks` in its shared git folder.
+fn hooks_folder(project: &Project, set: Option<&[u8]>) -> PathBuf {
+    let Some(set) = set else {
+        return project.common.join("hooks");
+    };
+    let set = Path::new(OsStr::from_bytes(set));
+    match (set.strip_prefix("~"), std::env::var_os("HOME")) {
+        (Ok(inside), Some(home)) => PathBuf::from(home).join(inside),
+        // An absolute path is taken as it is.
+        _ => project.top.join(set),
+    }
+}
+
+/// `path` as it is shown: from `top` when it is inside that folder (`.git/hooks`); else whole,
+/// with `~` for your home.
+fn shown(path: &Path, top: &Path) -> String {
+    match path.strip_prefix(top) {
+        Ok(inside) => inside.to_string_lossy().into_owned(),
+        Err(_) => crate::look::short_path(&path.to_string_lossy()),
+    }
+}
+
+/// Whose a side is, in words.
+fn whose(side: Side) -> &'static str {
+    match side {
+        Side::Yours => "your project's",
+        Side::Its => "its copy's",
+    }
+}
+
+/// `words` said of `side`: of its copy, they say so.
+fn said_of(side: Side, words: String) -> String {
+    match side {
+        Side::Yours => words,
+        Side::Its => format!("in its copy, {words}"),
+    }
+}
+
+/// FNV-1a of `bytes`: a short sum that tells which file changed. Anyone may make two files with
+/// the same one, so whether any changed is told by `Hooks::id`.
+fn sum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum, &byte| {
+        (sum ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The mode, size and times of a file, as bytes: its bytes written over give it a new change
+/// time, which no one can set back.
+fn times(about: &fs::Metadata) -> Vec<u8> {
+    let numbers = [
+        u64::from(about.mode()),
+        about.size(),
+        about.mtime() as u64,
+        about.mtime_nsec() as u64,
+        about.ctime() as u64,
+        about.ctime_nsec() as u64,
+    ];
+    numbers.iter().flat_map(|number| number.to_be_bytes()).collect()
+}
+
+/// Where a file of a hooks folder (`name`, its path in it) comes in what is said and shown: a
+/// hook git runs by its name first (0), then what such a hook may run (1), and a sample last
+/// (`SAMPLE`).
+fn rank(name: &str) -> u8 {
+    match name {
+        name if HOOK_EVENTS.contains(&name) => 0,
+        name if name.ends_with(".sample") => SAMPLE,
+        _ => 1,
+    }
+}
+
+/// What a file Heron did not read whole shows in place of what it holds.
+fn not_read() -> String {
+    format!(
+        "Heron did not read this file: it reads {MAX_HOOK_FILES} files and {} MiB of a project's hooks whole at most. Look at it yourself before you go on.",
+        MAX_HOOK_BYTES >> 20
+    )
+}
+
+/// `bytes` as text to look at: what is not a letter, or would move the cursor, is shown as `�`.
+fn look_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .map(|c| match c.is_control() && c != '\n' && c != '\t' {
+            true => '\u{fffd}',
+            false => c,
+        })
+        .collect()
+}
+
+/// `value` on one line: what would end a line is a space.
+fn one_line(value: &str) -> String {
+    value.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+/// How a file of the hooks differs from before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    New,
+    Changed,
+    Gone,
+}
+
+/// The files of `now` that differ from `before`: by side, name (`at/name`, as `Reading` keeps
+/// what they hold), how, and `rank`. A hooks folder of `before` that git no longer takes hooks
+/// from is left out: the setting that moved it is said.
+fn moved_files(before: &Hooks, now: &Hooks) -> Vec<(Side, String, Change, u8)> {
+    let mut moved = Vec::new();
+    for folder in &now.folders {
+        let was = before
+            .folders
+            .iter()
+            .find(|was| was.side == folder.side && was.at == folder.at);
+        let named = |file: &HookFile| format!("{}/{}", folder.at, file.name);
+        for file in &folder.files {
+            let how = match was.and_then(|was| was.files.iter().find(|old| old.name == file.name)) {
+                None => Change::New,
+                // Read whole once and not the other time, as other files came before it: the
+                // two cannot be compared (the caps are said).
+                Some(old) if old.whole != file.whole => continue,
+                Some(old) if old != file => Change::Changed,
+                Some(_) => continue,
+            };
+            moved.push((folder.side, named(file), how, rank(&file.name)));
+        }
+        for old in was.iter().flat_map(|was| &was.files) {
+            if !folder.files.iter().any(|file| file.name == old.name) {
+                moved.push((folder.side, named(old), Change::Gone, rank(&old.name)));
+            }
+        }
+    }
+    // Attributes hand files to filters: said with git's own hooks.
+    let how = match (&before.attributes, &now.attributes) {
+        (None, Some(now)) => Some((now, Change::New)),
+        (Some(was), None) => Some((was, Change::Gone)),
+        (Some(was), Some(now)) if was != now => Some((now, Change::Changed)),
+        _ => None,
+    };
+    if let Some((file, how)) = how {
+        moved.push((Side::Yours, file.name.clone(), how, 0));
+    }
+    moved
+}
+
+/// Says how the settings of `now` differ from `before`, yours first: a change of the config
+/// your project and its copy share is said once.
+fn said_settings(before: &Hooks, now: &Hooks, said: &mut Vec<String>) {
+    for side in [Side::Yours, Side::Its] {
+        let values = |hooks: &Hooks, key: &str| -> Vec<Option<String>> {
+            let of = |setting: &&Setting| setting.side == side && setting.key == key;
+            hooks
+                .settings
+                .iter()
+                .filter(of)
+                .map(|setting| setting.value.clone())
+                .collect()
+        };
+        let mut keys: Vec<&str> = Vec::new();
+        for setting in now.settings.iter().chain(&before.settings) {
+            if setting.side == side && !keys.contains(&setting.key.as_str()) {
+                keys.push(&setting.key);
+            }
+        }
+        for key in keys {
+            let (was, is) = (values(before, key), values(now, key));
+            if was == is {
+                continue;
+            }
+            let name = match key {
+                "core.hookspath" => "core.hooksPath",
+                "core.attributesfile" => "core.attributesFile",
+                "commit.gpgsign" => "commit.gpgSign",
+                "gc.recentobjectshook" => "gc.recentObjectsHook",
+                _ => key,
+            };
+            let shown = |values: &[Option<String>]| {
+                let shown: Vec<String> = values
+                    .iter()
+                    .map(|value| format!("`{}`", one_line(value.as_deref().unwrap_or("true"))))
+                    .collect();
+                shown.join(", ")
+            };
+            let clause = match (key, is.last()) {
+                ("core.hookspath", Some(Some(path))) => format!("`{name}` now points to `{}`", one_line(path)),
+                ("core.hookspath", _) => format!("`{name}` is no longer set"),
+                (_, None) => format!("`{name}` was taken out"),
+                _ if was.is_empty() => format!("`{name}` is new: {}", shown(&is)),
+                _ => format!("`{name}` is now {}", shown(&is)),
+            };
+            if side == Side::Its && said.contains(&clause) {
+                continue;
+            }
+            said.push(said_of(side, clause));
+        }
+    }
+}
+
+/// Says which files are new, changed or gone (`moved_files`, by `rank`): every hook git runs by
+/// its name, three of the others and how many more, and how many samples changed.
+fn said_files(moved: &[(Side, String, Change, u8)], said: &mut Vec<String>) {
+    for side in [Side::Yours, Side::Its] {
+        for change in [Change::New, Change::Changed, Change::Gone] {
+            let of = |(of, _, how, rank): &&(Side, String, Change, u8)| *of == side && *how == change && *rank < SAMPLE;
+            let named: Vec<String> = moved
+                .iter()
+                .filter(of)
+                .map(|(_, name, ..)| format!("`{}`", one_line(name)))
+                .collect();
+            let runs = moved.iter().filter(of).filter(|(.., rank)| *rank == 0).count();
+            let (shown, more) = named.split_at(named.len().min(runs + 3));
+            let listed = match (shown, more.len()) {
+                ([], _) => continue,
+                ([one], 0) => one.clone(),
+                ([first @ .., last], 0) => format!("{} and {last}", first.join(", ")),
+                (shown, more) => format!("{} and {more} more", shown.join(", ")),
+            };
+            let how = match (change, side, named.len()) {
+                (Change::New, Side::Yours, 1) => "is new",
+                (Change::New, Side::Yours, _) => "are new",
+                // Those of its copy that are byte for byte yours are left out (`Hooks`).
+                (Change::New, Side::Its, 1) => "differs from yours",
+                (Change::New, Side::Its, _) => "differ from yours",
+                (Change::Changed, ..) => "changed",
+                (Change::Gone, _, 1) => "is gone",
+                (Change::Gone, ..) => "are gone",
+            };
+            said.push(said_of(side, format!("{listed} {how}")));
+        }
+        let samples = moved
+            .iter()
+            .filter(|(of, .., rank)| *of == side && *rank == SAMPLE)
+            .count();
+        if samples > 0 {
+            let words = match samples {
+                1 => "a sample hook changed (git runs no `.sample` file)".to_owned(),
+                _ => format!("{samples} sample hooks changed (git runs no `.sample` file)"),
+            };
+            said.push(said_of(side, words));
+        }
+    }
 }
 
 #[cfg(test)]

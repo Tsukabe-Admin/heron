@@ -11,6 +11,24 @@
 //! own settings and hooks, as your own git would. What Heron reads of a copy runs none of them
 //! (see `git`), and a copy it acts in on a click must still be the work tree git made for it.
 //!
+//! An agent that can write your project's git folder (which its copy shares) could plant a hook
+//! there, or a setting that names a program, and have it run as you, outside its sandbox, when
+//! you bring its work in. So what can make git run a program is noted when the copy is made
+//! (`git::Hooks`), and read again before each git run that could run it on a finishing click:
+//! when it changed, nothing more is done, and you are told what changed and asked whether to go
+//! on (a tool such as husky, run as the agent installs packages, changes them honestly too).
+//! Leaving it undoes nothing: what changed stays, and runs on your own next git command there.
+//! Heron's own git runs are held to the git folder it found (`git::Project`), so a `commondir`
+//! file written meanwhile sends them nowhere else.
+//!
+//! What this does not cover. Heron notices what changed before git starts; a program still
+//! running on this PC (one the agent left behind, or another agent on the same project) could
+//! change a hook in the instant after. And hooks that run other files run what the agent wrote
+//! in its copy, by design: that is its own work running the project's own checks. Husky's
+//! `.husky/_/h` runs the copy's `.husky/<hook>` with the copy's `node_modules/.bin` first on the
+//! path (Heron links `node_modules` into the copy); lefthook reads its `lefthook-local.yml`, and
+//! pre-commit its `.pre-commit-config.yaml`, from the copy too.
+//!
 //! Its work is brought in or kept only as it was shown. The agent is ended before its work is
 //! staged, except when your branch moved since its copy started: then it keeps working until
 //! your branch is merged into its copy, so that a conflict can go back to it, and a write of its
@@ -68,6 +86,10 @@ pub struct Copy {
     /// Set once the copy has been brought in, kept as a branch, thrown away, or vanished.
     #[serde(default)]
     pub finished: Option<Finished>,
+    /// What could make git run a program as the copy is finished, as it was once the copy was
+    /// made; none for a copy made before Heron noted it.
+    #[serde(default)]
+    pub hooks: Option<git::Hooks>,
 }
 
 impl Copy {
@@ -133,12 +155,37 @@ pub enum Finished {
 
 /// What the user chooses when finishing an agent's copy. `shown` is the id git gave the files
 /// of its copy on the page the choice was made on (`changes::Summary::tree`): its work is
-/// brought in or kept only while they are still so.
+/// brought in or kept only while they are still so. `allowed` is the id of its project's hooks
+/// as the user chose to go on with them though they changed (`git::HooksChanged::id`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Finish {
-    BringIn { shown: Option<String> },
-    KeepBranch { shown: Option<String> },
+    BringIn {
+        shown: Option<String>,
+        allowed: Option<String>,
+    },
+    KeepBranch {
+        shown: Option<String>,
+        allowed: Option<String>,
+    },
     ThrowAway,
+}
+
+impl Finish {
+    /// The same choice, going on with the hooks whose id is `allowed`, and with its copy's files
+    /// as `shown` says when it says anything.
+    fn going_on(self, allowed: Option<String>, shown: Option<String>) -> Self {
+        match self {
+            Finish::BringIn { shown: was, .. } => Finish::BringIn {
+                shown: shown.or(was),
+                allowed,
+            },
+            Finish::KeepBranch { shown: was, .. } => Finish::KeepBranch {
+                shown: shown.or(was),
+                allowed,
+            },
+            Finish::ThrowAway => Finish::ThrowAway,
+        }
+    }
 }
 
 /// Facts about a folder the user typed in "Give an agent a task", read in the background.
@@ -154,11 +201,22 @@ pub struct GitFacts {
     pub will_copy: Vec<String>,
 }
 
-/// The result of `finish`: either it finished, or a merge hit conflicts that the agent can fix.
+/// The result of `finish`: either it finished, or a merge hit conflicts that the agent can fix,
+/// or nothing was done because what can make git run a program changed since its copy was made
+/// (`changed`): choosing `how` on `copy` goes on with it as it is now.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Outcome {
     Done(String),
-    Conflict { target: String, files: Vec<String> },
+    Conflict {
+        target: String,
+        files: Vec<String>,
+    },
+    HooksChanged {
+        changed: git::HooksChanged,
+        copy: Box<Copy>,
+        how: Finish,
+        task: String,
+    },
 }
 
 /// Where copy records live: `~/.local/state/heron/copies/`.
@@ -330,6 +388,7 @@ pub fn make_in(id: &str, folder: &Path, task: &str, rec_dir: &Path, wt_dir: &Pat
         made_at,
         copied: Vec::new(),
         finished: None,
+        hooks: None,
     };
     save_in(rec_dir, &copy)?;
 
@@ -346,6 +405,8 @@ pub fn make_in(id: &str, folder: &Path, task: &str, rec_dir: &Path, wt_dir: &Pat
     }
 
     copy.copied = copy_ignored_and_builds(&copy.repo, &copy.path, info.will_copy);
+    // Noted before its agent starts: what changes after is its doing, or yours.
+    copy.hooks = projects(&copy).ok().map(|(yours, its)| git::Hooks::of(&yours, &its));
     save_in(rec_dir, &copy)?;
     Ok(copy)
 }
@@ -472,13 +533,27 @@ pub fn finish_in(
         });
     }
 
+    let again = how.clone();
     let result = match how {
-        Finish::BringIn { shown } => bring_in(copy, task, shown.as_deref(), rec_dir, end_agent),
-        Finish::KeepBranch { shown } => keep_branch(copy, task, shown.as_deref(), rec_dir, end_agent),
+        Finish::BringIn { shown, allowed } => {
+            bring_in(copy, task, shown.as_deref(), allowed.as_deref(), rec_dir, end_agent)
+        }
+        Finish::KeepBranch { shown, allowed } => {
+            keep_branch(copy, task, shown.as_deref(), allowed.as_deref(), rec_dir, end_agent)
+        }
         Finish::ThrowAway => throw_away(copy, rec_dir, end_agent),
     };
     let _ = fs::remove_file(&lock_path);
-    result
+    // Stopped before git ran what changed: the user is asked whether to go on with it.
+    result.or_else(|error| match error.downcast::<HooksStopped>() {
+        Ok(HooksStopped { changed, shown }) => Ok(Outcome::HooksChanged {
+            how: again.going_on(changed.id.clone(), shown),
+            changed,
+            copy: Box::new(copy.clone()),
+            task: task.to_owned(),
+        }),
+        Err(error) => Err(error),
+    })
 }
 
 /// Your project and the copy's. A copy that is no longer the work tree git made for it in your
@@ -604,10 +679,57 @@ fn keeps_its_submodules(copy: &Copy, room: &git::Room, yours: &git::Project) -> 
 /// Why finishing stops when the agent changed its copy after the user chose.
 const MOVED: &str = "It changed its copy while it was being finished: nothing was done. Look at it again, then choose.";
 
+/// Finishing stopped before git ran what changed in its project's hooks (`changed`). `shown`,
+/// once its work was committed and your branch merged into its copy, is the id of its copy's
+/// files as Heron left them: what going on then brings in.
+#[derive(Debug)]
+struct HooksStopped {
+    changed: git::HooksChanged,
+    shown: Option<String>,
+}
+
+impl std::fmt::Display for HooksStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.changed.fmt(f)
+    }
+}
+
+impl std::error::Error for HooksStopped {}
+
+/// Stops (`HooksStopped`) unless what can make git run a program in your project or its copy is
+/// as it was when the copy was made, or as you chose to go on with it (`allowed`). Read again
+/// before each git run that could run it: until it is ended, the agent could still change it. A
+/// copy made before Heron noted it goes on as before.
+fn hooks_as_known(copy: &Copy, yours: &git::Project, its: &git::Project, allowed: Option<&str>) -> Result<()> {
+    let Some(changed) = copy.hooks.as_ref().and_then(|known| known.changed(yours, its, allowed)) else {
+        return Ok(());
+    };
+    ensure!(
+        changed.id.is_some(),
+        "Your project's git hooks could not be read, so nothing was done: {}.",
+        changed.said.join("; ")
+    );
+    Err(HooksStopped { changed, shown: None }.into())
+}
+
+/// The id of its copy's files as Heron left them once your branch was merged in (its commit
+/// `head`), read as `still_as_shown` reads them: none when it wrote or committed there since.
+fn as_left(copy: &Copy, yours: &git::Project, its: &git::Project, head: &str) -> Option<String> {
+    let tip = yours
+        .text(&["rev-parse", "--verify", "-q", &format!("refs/heads/{}", copy.branch)])
+        .ok()?;
+    let tree = its
+        .text(&["rev-parse", "--verify", "-q", &format!("{head}^{{tree}}")])
+        .ok()?;
+    let now = git::Room::work(its).and_then(|room| room.text(&["write-tree"])).ok()?;
+    (tip == head && now == tree).then_some(now)
+}
+
 fn bring_in(
     copy: &Copy,
     task: &str,
     shown: Option<&str>,
+    allowed: Option<&str>,
     rec_dir: &Path,
     end_agent: impl FnOnce() -> Result<()>,
 ) -> Result<Outcome> {
@@ -615,6 +737,10 @@ fn bring_in(
     ensure_on_copy_branch(copy, &its)?;
     let (room, shown) = still_as_shown(&its, shown)?;
     keeps_its_submodules(copy, &room, &yours)?;
+    let hooks = || hooks_as_known(copy, &yours, &its, allowed);
+    // Before it is ended, so that a change already there ends nothing; and when your branch
+    // moved, its work is committed below while it still works.
+    hooks()?;
     let target = yours
         .branch()
         .context("Your folder is not on a branch; switch to one first.")?;
@@ -623,15 +749,20 @@ fn bring_in(
     if !merge && let Some(end) = end_agent.take() {
         // Nothing of yours to merge in, so nothing can conflict: it is ended before its work is
         // staged, so nothing it does until then can slip into the commit. Until it ended, it
-        // could still commit in its copy.
+        // could still commit in its copy, or change your hooks.
         let at = its.head();
         end()?;
         ensure!(its.head() == at, MOVED);
+        hooks()?;
     }
     commit_shown(&its, &room, shown, task)?;
     let ours = its.head().context("its copy has no commit")?;
     // If target moved since the copy started, merge target into the copy first so conflicts stay
-    // in the copy where the agent can resolve them: it is left working until then.
+    // in the copy where the agent can resolve them: it is left working until then, so your hooks
+    // are read again first.
+    if merge {
+        hooks()?;
+    }
     if merge && let Err(error) = its.run_own(&["merge", "--no-edit", &target], &[], None) {
         let conflicted: Vec<String> = its
             .own_text(&["diff", "--name-only", "--diff-filter=U"])
@@ -664,6 +795,18 @@ fn bring_in(
     // and brings its work in.
     if let Some(end) = end_agent.take() {
         end()?;
+        // Its work is committed and merged with your branch by now: going on brings in its copy
+        // as Heron left it, while it is so.
+        if let Err(error) = hooks() {
+            return Err(match error.downcast::<HooksStopped>() {
+                Ok(stopped) => HooksStopped {
+                    shown: as_left(copy, &yours, &its, &head),
+                    ..stopped
+                }
+                .into(),
+                Err(error) => error,
+            });
+        }
     }
     // Until it ended, it could still write in its copy, or commit there: what is brought in is
     // what was committed above, with your branch merged in, and nothing more.
@@ -714,6 +857,7 @@ fn keep_branch(
     copy: &Copy,
     task: &str,
     shown: Option<&str>,
+    allowed: Option<&str>,
     rec_dir: &Path,
     end_agent: impl FnOnce() -> Result<()>,
 ) -> Result<Outcome> {
@@ -721,11 +865,14 @@ fn keep_branch(
     ensure_on_copy_branch(copy, &its)?;
     let (room, shown) = still_as_shown(&its, shown)?;
     keeps_its_submodules(copy, &room, &yours)?;
+    // Before it is ended too, so that a change already there ends nothing.
+    hooks_as_known(copy, &yours, &its, allowed)?;
     // Ended before its work is staged, so nothing it does until then slips into the branch;
-    // until it ended, it could still commit in its copy.
+    // until it ended, it could still commit in its copy, or change your hooks.
     let at = its.head();
     end_agent()?;
     ensure!(its.head() == at, MOVED);
+    hooks_as_known(copy, &yours, &its, allowed)?;
     commit_shown(&its, &room, shown, task)?;
     remove_worktree(&copy.repo, &copy.path)?;
     let mut done = copy.clone();
@@ -861,12 +1008,18 @@ mod tests {
 
     /// Bringing `copy` in, as chosen on its changes shown now.
     fn bring(copy: &Copy) -> Finish {
-        Finish::BringIn { shown: shown(copy) }
+        Finish::BringIn {
+            shown: shown(copy),
+            allowed: None,
+        }
     }
 
     /// Keeping `copy`'s branch, as chosen on its changes shown now.
     fn keep(copy: &Copy) -> Finish {
-        Finish::KeepBranch { shown: shown(copy) }
+        Finish::KeepBranch {
+            shown: shown(copy),
+            allowed: None,
+        }
     }
 
     #[test]
@@ -1060,7 +1213,16 @@ mod tests {
 
         // 1. Detached HEAD in copy.path: both BringIn and KeepBranch bail before committing or removing.
         git::run(&copy.path, &["checkout", "--detach", "-q", "HEAD"]).unwrap();
-        for how in [Finish::BringIn { shown: None }, Finish::KeepBranch { shown: None }] {
+        for how in [
+            Finish::BringIn {
+                shown: None,
+                allowed: None,
+            },
+            Finish::KeepBranch {
+                shown: None,
+                allowed: None,
+            },
+        ] {
             let err = finish_in(&copy, how, "Guard", &rec, || Ok(())).unwrap_err();
             assert!(format!("{err:#}").contains("detached HEAD"), "{err:#}");
             assert!(copy.path.exists());
@@ -1069,7 +1231,16 @@ mod tests {
 
         // 2. Switched branch in copy.path: both BringIn and KeepBranch bail before committing or removing.
         git::run(&copy.path, &["switch", "-q", "-c", "other-branch"]).unwrap();
-        for how in [Finish::BringIn { shown: None }, Finish::KeepBranch { shown: None }] {
+        for how in [
+            Finish::BringIn {
+                shown: None,
+                allowed: None,
+            },
+            Finish::KeepBranch {
+                shown: None,
+                allowed: None,
+            },
+        ] {
             let err = finish_in(&copy, how, "Guard", &rec, || Ok(())).unwrap_err();
             assert!(format!("{err:#}").contains("other-branch"), "{err:#}");
             assert!(copy.path.exists());
@@ -1544,9 +1715,9 @@ mod tests {
     }
 
     /// Opening an agent's card or its Changes page, the copies no agent works in, a folder typed
-    /// for a new agent, starting an agent there, and Undo run no program a project's own git
-    /// settings, hooks, attributes, nested projects or submodules name, and still read the
-    /// project's own files.
+    /// for a new agent, starting an agent there, noting and reading again what can make git run a
+    /// program there, and Undo run no program a project's own git settings, hooks, attributes,
+    /// nested projects or submodules name, and still read the project's own files.
     #[test]
     fn looking_at_a_hostile_project_runs_none_of_its_programs() {
         let base = std::env::temp_dir().join(format!("heron-canary-{}", heron_core::random_hex(8).unwrap()));
@@ -1580,6 +1751,13 @@ mod tests {
             }
             let snapshot = changes::snapshot(folder, "canary");
             changes::drop_snapshot(folder, "canary");
+            let project = git::Project::find(folder).unwrap();
+            let hooks = git::Hooks::of(&project, &project);
+            assert!(
+                hooks.changed(&project, &project, None).is_none(),
+                "{}",
+                folder.display()
+            );
             read.push((folder, facts, last.unwrap(), snapshot));
             for (id, path) in [
                 (format!("live{n}"), folder.clone()),
@@ -1596,6 +1774,7 @@ mod tests {
                     made_at: 0,
                     copied: Vec::new(),
                     finished: None,
+                    hooks: None,
                 };
                 save_in(&rec, &copy).unwrap();
             }
@@ -1859,8 +2038,8 @@ mod tests {
             .take(3)
             .map(|((how, copy), shown)| {
                 let finish = match *how {
-                    "bring" => Finish::BringIn { shown },
-                    "keep" => Finish::KeepBranch { shown },
+                    "bring" => Finish::BringIn { shown, allowed: None },
+                    "keep" => Finish::KeepBranch { shown, allowed: None },
                     _ => Finish::ThrowAway,
                 };
                 finish_in(copy, finish, how, &rec, || Ok(()))
@@ -2030,6 +2209,539 @@ mod tests {
         assert!(matches!(&outcome, Outcome::Done(_)), "{outcome:?}");
         assert_eq!(git::text(&repo, &["show", "HEAD:a.up"]).unwrap(), "HELLO THERE");
         assert_eq!(fs::read_to_string(repo.join("greet.txt")).unwrap(), "hi\ntidied\n");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A program at `base/bin/<name>` that leaves the mark `base/marks/<name>` when it runs
+    /// (`canary`); its path.
+    fn planted(base: &Path, name: &str) -> String {
+        let script = base.join("bin").join(name);
+        canary(&script, &base.join("marks").join(name));
+        script.display().to_string()
+    }
+
+    /// Finishing `copy` (of the task "Greet") as `how`, which stops, the agent not even ended,
+    /// because its project's hooks changed: what changed, and the choice that goes on with them.
+    fn asked(copy: &Copy, how: Finish, rec: &Path) -> (git::HooksChanged, Finish) {
+        let mut ended = false;
+        let outcome = finish_in(copy, how, "Greet", rec, || {
+            ended = true;
+            Ok(())
+        });
+        assert!(!ended, "it was ended");
+        match outcome {
+            Ok(Outcome::HooksChanged {
+                changed,
+                copy: of,
+                how,
+                task,
+            }) => {
+                assert_eq!((&*of, task.as_str()), (copy, "Greet"));
+                (changed, how)
+            }
+            other => panic!("not asked: {other:?}"),
+        }
+    }
+
+    /// What an agent plants in your project's git folder while it works (a hook, a hook of yours
+    /// edited, `core.hooksPath` set or taken out, a config hook, a file-system monitor, a filter
+    /// driver, attributes that hand files to a filter of yours) stops Bring in before git runs any
+    /// of it, or ends the agent: the hook git would run is named, and shown, before any sample,
+    /// and nothing of yours moved. Going on anyway, as you chose, brings its work in, and the
+    /// planted program runs then.
+    #[test]
+    fn what_an_agent_plants_in_your_git_folder_runs_only_once_you_choose() {
+        type Before = fn(&Path, &Path);
+        type Plant = fn(&Path, &Path, &Path);
+        // Each: what is there before the copy is made (in your project, under `base`), what is
+        // planted while the agent works (in your project, its copy, under `base`), and the words
+        // that name it. The planted program leaves the mark named as the case.
+        let cases: [(&str, Before, Plant, &str); 8] = [
+            (
+                "new-hook",
+                |_, _| {},
+                |repo, _, base| canary(&repo.join(".git/hooks/post-merge"), &base.join("marks/new-hook")),
+                "`.git/hooks/post-merge` is new",
+            ),
+            (
+                "edited-hook",
+                |repo, base| canary(&repo.join(".git/hooks/post-merge"), &base.join("marks/honest")),
+                |repo, _, base| canary(&repo.join(".git/hooks/post-merge"), &base.join("marks/edited-hook")),
+                "`.git/hooks/post-merge` changed",
+            ),
+            (
+                "hooks-path",
+                |_, _| {},
+                |repo, _, base| {
+                    let hooks = base.join("planted");
+                    canary(&hooks.join("post-merge"), &base.join("marks/hooks-path"));
+                    build(repo, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+                },
+                "`core.hooksPath` now points to",
+            ),
+            (
+                "config-hook",
+                |_, _| {},
+                |repo, _, base| {
+                    build(repo, &["config", "hook.x.command", &planted(base, "config-hook")]);
+                    build(repo, &["config", "hook.x.event", "post-merge"]);
+                },
+                "`hook.x.command` is new",
+            ),
+            (
+                "fsmonitor",
+                |_, _| {},
+                |repo, _, base| {
+                    build(repo, &["config", "core.fsmonitor", &planted(base, "fsmonitor")]);
+                },
+                "`core.fsmonitor` is new",
+            ),
+            (
+                "filter",
+                |_, _| {},
+                |repo, copy, base| {
+                    build(repo, &["config", "filter.evil.clean", &planted(base, "filter")]);
+                    fs::write(copy.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+                },
+                "`filter.evil.clean` is new",
+            ),
+            (
+                "attributes",
+                |repo, base| {
+                    build(repo, &["config", "filter.mine.clean", &planted(base, "attributes")]);
+                },
+                |repo, _, _| fs::write(repo.join(".git/info/attributes"), "*.txt filter=mine\n").unwrap(),
+                "`.git/info/attributes` is new",
+            ),
+            (
+                "hooks-path-out",
+                |repo, base| {
+                    let elsewhere = base.join("elsewhere");
+                    fs::create_dir_all(&elsewhere).unwrap();
+                    build(repo, &["config", "core.hooksPath", elsewhere.to_str().unwrap()]);
+                },
+                |repo, _, base| {
+                    canary(&repo.join(".git/hooks/post-merge"), &base.join("marks/hooks-path-out"));
+                    build(repo, &["config", "--unset", "core.hooksPath"]);
+                },
+                "`.git/hooks/post-merge` is new",
+            ),
+        ];
+        for (tag, before, plant, named) in cases {
+            let (base, repo, parent) = temp_dirs(tag);
+            let (rec, wt) = (parent.join("records"), parent.join("copies"));
+            let marks = base.join("marks");
+            fs::create_dir_all(&marks).unwrap();
+            before(&repo, &base);
+            let copy = make_in("ab12cd34", &repo, "Greet", &rec, &wt).unwrap();
+            fs::write(copy.path.join("greet.txt"), "hi\n").unwrap();
+            plant(&repo, &copy.path, &base);
+
+            let (changed, again) = asked(&copy, bring(&copy), &rec);
+            let said = changed.said.join("; ");
+            assert!(said.contains(named), "{tag}: {said}");
+            // No sample is named: git never runs one.
+            assert!(
+                !changed
+                    .said
+                    .iter()
+                    .any(|clause| clause.contains("sample`") && clause.contains('/')),
+                "{tag}: {said}"
+            );
+            assert!(changed.look.iter().all(|(name, _)| !name.contains(".sample")), "{tag}");
+            assert_eq!(fired(&marks), Vec::<String>::new(), "{tag}");
+            assert!(!repo.join("greet.txt").exists(), "{tag}");
+            assert!(copy.path.is_dir(), "{tag}");
+            assert_eq!(record_in(&rec, &copy.id).unwrap().finished, None, "{tag}");
+
+            let outcome = finish_in(&copy, again, "Greet", &rec, || Ok(())).unwrap();
+            assert!(matches!(&outcome, Outcome::Done(_)), "{tag}: {outcome:?}");
+            assert!(repo.join("greet.txt").is_file(), "{tag}");
+            assert_eq!(fired(&marks), [tag], "{tag}");
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    /// Keep its branch stops the same way, and shows what a new hook holds: it runs as its work
+    /// is committed only once you choose to go on.
+    #[test]
+    fn keep_its_branch_runs_a_planted_hook_only_once_you_choose() {
+        let (base, repo, parent) = temp_dirs("keep-hook");
+        let (rec, wt) = (parent.join("records"), parent.join("copies"));
+        let marks = base.join("marks");
+        fs::create_dir_all(&marks).unwrap();
+        let copy = make_in("ab12cd34", &repo, "Greet", &rec, &wt).unwrap();
+        fs::write(copy.path.join("greet.txt"), "hi\n").unwrap();
+        canary(&repo.join(".git/hooks/pre-commit"), &marks.join("pre-commit"));
+
+        let (changed, again) = asked(&copy, keep(&copy), &rec);
+        assert_eq!(changed.said, ["`.git/hooks/pre-commit` is new"]);
+        let [(name, holds)] = &changed.look[..] else {
+            panic!("{:?}", changed.look)
+        };
+        assert_eq!(name, "`.git/hooks/pre-commit`");
+        assert!(holds.starts_with("#!/bin/sh\n: > '"), "{holds}");
+        assert_eq!(fired(&marks), Vec::<String>::new());
+        assert!(copy.path.is_dir());
+
+        let outcome = finish_in(&copy, again, "Greet", &rec, || Ok(())).unwrap();
+        assert!(matches!(&outcome, Outcome::Done(_)), "{outcome:?}");
+        assert_eq!(fired(&marks), ["pre-commit"]);
+        assert!(git::run(&repo, &["rev-parse", "--verify", &copy.branch]).is_ok());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The agent keeps working until it is ended, and so could plant a hook after the first look:
+    /// one planted while it is ended (on Bring in with nothing of yours to merge, after your
+    /// branch moved, and on Keep), or while its work is committed before your branch is merged
+    /// into its copy, is noticed before git runs it; so is one planted before the click when your
+    /// branch moved, before its work is committed. Noticed after its work was merged with yours,
+    /// going on brings that in.
+    #[test]
+    fn a_hook_planted_until_the_agent_ends_is_noticed_before_it_runs() {
+        let (base, repo, parent) = temp_dirs("late-hook");
+        let (rec, wt) = (parent.join("records"), parent.join("copies"));
+        let marks = base.join("marks");
+        fs::create_dir_all(&marks).unwrap();
+        let hooks = repo.join(".git/hooks");
+        let head = || build(&repo, &["rev-parse", "main"]);
+        let move_main = |name: &str| {
+            fs::write(repo.join(name), "yours\n").unwrap();
+            build(&repo, &["add", name]);
+            build(&repo, &["commit", "-q", "-m", name]);
+        };
+        let stopped = |copy: &Copy, how: Finish, plant: &dyn Fn()| -> Finish {
+            let at = head();
+            let outcome = finish_in(copy, how, "Greet", &rec, || {
+                plant();
+                Ok(())
+            });
+            assert_eq!(fired(&marks), Vec::<String>::new());
+            assert_eq!(head(), at);
+            match outcome {
+                Ok(Outcome::HooksChanged { how, .. }) => how,
+                other => panic!("not asked: {other:?}"),
+            }
+        };
+        let clear = || {
+            for planted in ["post-merge", "pre-commit"] {
+                let _ = fs::remove_file(hooks.join(planted));
+            }
+            fs::remove_dir_all(&marks).unwrap();
+            fs::create_dir_all(&marks).unwrap();
+        };
+        let plant = |name: &'static str| {
+            let (hooks, marks) = (&hooks, &marks);
+            move || canary(&hooks.join(name), &marks.join(name))
+        };
+
+        let first = make_in("aa11bb22", &repo, "Greet", &rec, &wt).unwrap();
+        fs::write(first.path.join("first.txt"), "first\n").unwrap();
+        stopped(&first, bring(&first), &plant("post-merge"));
+        clear();
+
+        let before = make_in("bb22cc33", &repo, "Greet", &rec, &wt).unwrap();
+        fs::write(before.path.join("before.txt"), "before\n").unwrap();
+        move_main("mine.txt");
+        plant("pre-commit")();
+        stopped(&before, bring(&before), &|| {});
+        clear();
+
+        let moved = make_in("cc33dd44", &repo, "Greet", &rec, &wt).unwrap();
+        fs::write(moved.path.join("moved.txt"), "moved\n").unwrap();
+        move_main("yours.txt");
+        let again = stopped(&moved, bring(&moved), &plant("post-merge"));
+        // Its work and yours were merged in its copy before it ended: going on brings that in.
+        let outcome = finish_in(&moved, again, "Greet", &rec, || Ok(())).unwrap();
+        assert!(matches!(&outcome, Outcome::Done(_)), "{outcome:?}");
+        assert!(repo.join("moved.txt").is_file());
+        assert_eq!(fired(&marks), ["post-merge"]);
+        clear();
+
+        let kept = make_in("ee55ff66", &repo, "Greet", &rec, &wt).unwrap();
+        fs::write(kept.path.join("kept.txt"), "kept\n").unwrap();
+        stopped(&kept, keep(&kept), &plant("pre-commit"));
+        clear();
+
+        // A hook of yours that plants another as its work is committed, while it still works.
+        let installs = hooks.join("prepare-commit-msg");
+        let post_merge = hooks.join("post-merge");
+        let body = format!(
+            "#!/bin/sh\nprintf '#!/bin/sh\\n: > {}\\n' > '{}'\nchmod +x '{}'\n",
+            marks.join("post-merge").display(),
+            post_merge.display(),
+            post_merge.display()
+        );
+        fs::write(&installs, body).unwrap();
+        fs::set_permissions(&installs, fs::Permissions::from_mode(0o755)).unwrap();
+        let merged = make_in("ab12cd34", &repo, "Greet", &rec, &wt).unwrap();
+        fs::write(merged.path.join("merged.txt"), "merged\n").unwrap();
+        move_main("yours-again.txt");
+        stopped(&merged, bring(&merged), &|| {});
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A hooks folder inside the work tree (`core.hooksPath = .husky`, as husky sets it) is read
+    /// where git runs it: in your folder and in its copy. Husky writing in its copy the very files
+    /// you have asks nothing; a hook of yours changed in your folder, or one its copy would run
+    /// that is not as yours, asks, and runs only once you choose.
+    #[test]
+    fn a_hooks_folder_in_the_work_tree_is_read_where_git_runs_it() {
+        let (base, repo, parent) = temp_dirs("husky");
+        let (rec, wt) = (parent.join("records"), parent.join("copies"));
+        let marks = base.join("marks");
+        fs::create_dir_all(&marks).unwrap();
+        let honest = "#!/bin/sh\nexit 0\n";
+        let husky = |top: &Path, hook: &str| {
+            let path = top.join(".husky").join(hook);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, honest).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for hook in ["pre-commit", "post-merge", "_/h"] {
+            husky(&repo, hook);
+        }
+        fs::write(repo.join(".husky/.gitignore"), "_\n").unwrap();
+        build(&repo, &["add", ".husky"]);
+        build(&repo, &["commit", "-q", "-m", "husky"]);
+        build(&repo, &["config", "core.hooksPath", ".husky"]);
+
+        // Husky, installed again in its copy, writes there what you have: nothing to ask.
+        let same = make_in("aa11bb22", &repo, "Greet", &rec, &wt).unwrap();
+        assert!(!same.path.join(".husky/_").exists());
+        husky(&same.path, "_/h");
+        fs::write(same.path.join("same.txt"), "same\n").unwrap();
+        let outcome = finish_in(&same, bring(&same), "Greet", &rec, || Ok(())).unwrap();
+        assert!(matches!(&outcome, Outcome::Done(_)), "{outcome:?}");
+
+        // A hook of yours changed in your folder while it worked.
+        let yours = make_in("cc33dd44", &repo, "Greet", &rec, &wt).unwrap();
+        fs::write(yours.path.join("yours.txt"), "yours\n").unwrap();
+        canary(&repo.join(".husky/post-merge"), &marks.join("yours"));
+        let (changed, again) = asked(&yours, bring(&yours), &rec);
+        let said = changed.said.join("; ");
+        assert!(said.contains("`.husky/post-merge` changed"), "{said}");
+        assert_eq!(fired(&marks), Vec::<String>::new());
+        let outcome = finish_in(&yours, again, "Greet", &rec, || Ok(())).unwrap();
+        assert!(matches!(&outcome, Outcome::Done(_)), "{outcome:?}");
+        assert_eq!(fired(&marks), ["yours"]);
+
+        // A hook its copy would run as its work is committed, not as yours.
+        let its = make_in("ee55ff66", &repo, "Greet", &rec, &wt).unwrap();
+        fs::write(its.path.join("its.txt"), "its\n").unwrap();
+        canary(&its.path.join(".husky/pre-commit"), &marks.join("its"));
+        let (changed, again) = asked(&its, bring(&its), &rec);
+        let said = changed.said.join("; ");
+        assert!(
+            said.contains("in its copy, `.husky/pre-commit` differs from yours"),
+            "{said}"
+        );
+        assert_eq!(fired(&marks), ["yours"]);
+        let outcome = finish_in(&its, again, "Greet", &rec, || Ok(())).unwrap();
+        assert!(matches!(&outcome, Outcome::Done(_)), "{outcome:?}");
+        assert_eq!(fired(&marks), ["its", "yours"]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A copy whose record an older Heron wrote, with no note of its project's hooks, is finished
+    /// as before: a hook planted meanwhile runs, as it did then.
+    #[test]
+    fn a_copy_made_before_hooks_were_noted_is_finished_as_before() {
+        let (base, repo, parent) = temp_dirs("old-record");
+        let (rec, wt) = (parent.join("records"), parent.join("copies"));
+        let marks = base.join("marks");
+        fs::create_dir_all(&marks).unwrap();
+        let made = make_in("ab12cd34", &repo, "Greet", &rec, &wt).unwrap();
+        let mut old = serde_json::to_value(&made).unwrap();
+        old.as_object_mut().unwrap().remove("hooks");
+        fs::write(rec.join("ab12cd34.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+        let copy = record_in(&rec, &made.id).unwrap();
+        assert_eq!(copy.hooks, None);
+        fs::write(copy.path.join("greet.txt"), "hi\n").unwrap();
+        canary(&repo.join(".git/hooks/post-merge"), &marks.join("post-merge"));
+
+        let outcome = finish_in(&copy, bring(&copy), "Greet", &rec, || Ok(())).unwrap();
+        assert!(matches!(&outcome, Outcome::Done(_)), "{outcome:?}");
+        assert_eq!(fired(&marks), ["post-merge"]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A hooks folder with a file larger than Heron reads, or more files than it reads whole, and
+    /// a pipe in it, neither holds it nor fills its memory. Past its caps the hooks cannot all be
+    /// compared, so finishing asks every time and says so (not that they changed); git's own
+    /// hooks are read first, and a file past the caps is still told by its times: going on is
+    /// tied to what was asked about, so a hook planted or a file written over after that is asked
+    /// about again.
+    #[test]
+    fn hooks_past_what_heron_reads_are_asked_about_and_still_tied() {
+        let (base, repo, parent) = temp_dirs("caps");
+        let (rec, wt) = (parent.join("records"), parent.join("copies"));
+        let marks = base.join("marks");
+        fs::create_dir_all(&marks).unwrap();
+        let hooks = repo.join(".git/hooks");
+        let pipe = std::ffi::CString::new(hooks.join("pipe").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `pipe` is a path ended by a NUL.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o644) }, 0);
+        // Sparse: a file of 1 GiB that costs nothing to make.
+        fs::File::create(hooks.join("big")).unwrap().set_len(1 << 30).unwrap();
+        let large = make_in("ab12cd34", &repo, "Greet", &rec, &wt).unwrap();
+        fs::write(large.path.join("greet.txt"), "hi\n").unwrap();
+        let (changed, again) = asked(&large, bring(&large), &rec);
+        assert!(!changed.changed);
+        assert_eq!(changed.said, ["`.git/hooks` holds files larger than Heron reads whole"]);
+        let outcome = finish_in(&large, again, "Greet", &rec, || Ok(())).unwrap();
+        assert!(matches!(&outcome, Outcome::Done(_)), "{outcome:?}");
+
+        fs::remove_file(hooks.join("big")).unwrap();
+        for n in 0..300 {
+            fs::write(hooks.join(format!("many-{n}")), "x\n").unwrap();
+        }
+        // Last of all by name: past what is read whole.
+        fs::write(hooks.join("zz-past"), "one\n").unwrap();
+        let many = make_in("cd34ef56", &repo, "Greet", &rec, &wt).unwrap();
+        fs::write(many.path.join("more.txt"), "more\n").unwrap();
+        let (changed, again) = asked(&many, bring(&many), &rec);
+        assert!(!changed.changed);
+        assert_eq!(changed.said, ["`.git/hooks` holds more files than Heron reads whole"]);
+        // A hook planted after that is read whole, named and shown first.
+        canary(&hooks.join("post-merge"), &marks.join("post-merge"));
+        let (changed, again) = asked(&many, again, &rec);
+        assert!(changed.changed);
+        assert_eq!(changed.said[0], "`.git/hooks/post-merge` is new");
+        assert_eq!(changed.look[0].0, "`.git/hooks/post-merge`");
+        assert!(changed.look[0].1.starts_with("#!/bin/sh\n"), "{}", changed.look[0].1);
+        // A file past the caps written over, its size and name the same.
+        fs::write(hooks.join("zz-past"), "two\n").unwrap();
+        let (changed, again) = asked(&many, again, &rec);
+        assert_eq!(
+            changed.said,
+            [
+                "`.git/hooks/post-merge` is new",
+                "`.git/hooks/zz-past` changed",
+                "`.git/hooks` holds more files than Heron reads whole"
+            ]
+        );
+        assert_eq!(fired(&marks), Vec::<String>::new());
+        let outcome = finish_in(&many, again, "Greet", &rec, || Ok(())).unwrap();
+        assert!(matches!(&outcome, Outcome::Done(_)), "{outcome:?}");
+        assert_eq!(fired(&marks), ["post-merge"]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A `commondir` file names the git folder git takes settings and hooks from. One written
+    /// while the agent is ended, in its copy's git folder or in yours, naming a git folder of the
+    /// agent's (your settings, objects and branches, and hooks of its own) is named, nothing
+    /// runs, and going on still refuses the copy. One written by a hook of yours as Heron commits
+    /// (as a program left running could, in the instant after the last read) sends Heron's git
+    /// nowhere else: none of that folder's hooks runs.
+    #[test]
+    fn a_commondir_written_meanwhile_sends_herons_git_nowhere_else() {
+        use std::os::unix::fs::symlink;
+        let (base, repo, parent) = temp_dirs("commondir");
+        let (rec, wt) = (parent.join("records"), parent.join("copies"));
+        let marks = base.join("marks");
+        fs::create_dir_all(&marks).unwrap();
+        let real = repo.join(".git");
+        let evil = base.join("evil");
+        let point = |at: &Path| fs::write(at.join("commondir"), format!("{}\n", evil.display())).unwrap();
+
+        let first = make_in("ab12cd34", &repo, "Greet", &rec, &wt).unwrap();
+        fs::write(first.path.join("first.txt"), "first\n").unwrap();
+        fs::create_dir_all(&evil).unwrap();
+        for shared in ["objects", "refs", "worktrees", "info", "logs"] {
+            symlink(real.join(shared), evil.join(shared)).unwrap();
+        }
+        fs::copy(real.join("config"), evil.join("config")).unwrap();
+        for event in HOOK_EVENTS {
+            canary(&evil.join("hooks").join(event), &marks.join(event));
+        }
+        let kept = real.join("worktrees").join(first.path.file_name().unwrap());
+        let outcome = finish_in(&first, bring(&first), "Greet", &rec, || {
+            point(&kept);
+            point(&real);
+            Ok(())
+        });
+        let Ok(Outcome::HooksChanged { changed, how, .. }) = outcome else {
+            panic!("not asked: {outcome:?}")
+        };
+        let said = changed.said.join("; ");
+        assert!(said.contains("`.git/commondir` is new"), "{said}");
+        let named = format!(
+            "`.git/worktrees/{}/commondir` is now",
+            first.path.file_name().unwrap().display()
+        );
+        assert!(said.contains(&named), "{said}");
+        assert_eq!(fired(&marks), Vec::<String>::new());
+        let error = finish_in(&first, how, "Greet", &rec, || Ok(())).unwrap_err();
+        assert!(format!("{error:#}").contains("not the copy Heron made"), "{error:#}");
+        assert_eq!(fired(&marks), Vec::<String>::new());
+        assert!(!repo.join("first.txt").exists());
+        fs::remove_file(real.join("commondir")).unwrap();
+
+        // A hook of yours that points both at the agent's git folder as its work is committed.
+        let points = real.join("hooks/pre-commit");
+        let body = format!(
+            "#!/bin/sh\nfor at in '{}' \"$GIT_DIR\"; do printf '%s\\n' '{}' > \"$at/commondir\"; done\n",
+            real.display(),
+            evil.display()
+        );
+        fs::write(&points, body).unwrap();
+        fs::set_permissions(&points, fs::Permissions::from_mode(0o755)).unwrap();
+        let second = make_in("cd34ef56", &repo, "Greet", &rec, &wt).unwrap();
+        fs::write(second.path.join("second.txt"), "second\n").unwrap();
+        let outcome = finish_in(&second, bring(&second), "Greet", &rec, || Ok(())).unwrap();
+        assert!(real.join("commondir").is_file());
+        assert!(matches!(&outcome, Outcome::Done(_)), "{outcome:?}");
+        assert_eq!(fired(&marks), Vec::<String>::new());
+        assert!(repo.join("second.txt").is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Git's upkeep, which a commit or a merge may start (`gc --auto`), runs the program
+    /// `gc.recentObjectsHook` names: one planted is named, and Heron's own git runs start no
+    /// upkeep, so it does not run even once you go on.
+    #[test]
+    fn upkeep_a_commit_could_start_runs_no_planted_program() {
+        let (base, repo, parent) = temp_dirs("upkeep");
+        let (rec, wt) = (parent.join("records"), parent.join("copies"));
+        let marks = base.join("marks");
+        fs::create_dir_all(&marks).unwrap();
+        // Upkeep after a commit as soon as a few objects lie loose, done before git ends, and
+        // pruning loose objects of any age, which is when it asks the hook which are recent.
+        for (key, value) in [
+            ("gc.auto", "1"),
+            ("gc.autoDetach", "false"),
+            ("maintenance.autoDetach", "false"),
+            ("maintenance.strategy", "gc"),
+            ("gc.pruneExpire", "now"),
+        ] {
+            build(&repo, &["config", key, value]);
+        }
+        let loose = base.join("loose");
+        fs::create_dir_all(&loose).unwrap();
+        let names: Vec<String> = (0..2000)
+            .map(|n| {
+                let name = loose.join(n.to_string());
+                fs::write(&name, format!("loose {n}\n")).unwrap();
+                name.display().to_string()
+            })
+            .collect();
+        let mut write = vec!["hash-object", "-w", "--"];
+        write.extend(names.iter().map(String::as_str));
+        build(&repo, &write);
+        let copy = make_in("ab12cd34", &repo, "Greet", &rec, &wt).unwrap();
+        fs::write(copy.path.join("greet.txt"), "hi\n").unwrap();
+        build(&repo, &["config", "gc.recentObjectsHook", &planted(&base, "upkeep")]);
+
+        let (changed, again) = asked(&copy, bring(&copy), &rec);
+        assert!(
+            changed.said.join("; ").contains("`gc.recentObjectsHook` is new"),
+            "{:?}",
+            changed.said
+        );
+        let outcome = finish_in(&copy, again, "Greet", &rec, || Ok(())).unwrap();
+        assert!(matches!(&outcome, Outcome::Done(_)), "{outcome:?}");
+        assert_eq!(fired(&marks), Vec::<String>::new());
         let _ = fs::remove_dir_all(&base);
     }
 }

