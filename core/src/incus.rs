@@ -10,6 +10,7 @@ use std::{
     ffi::OsStr,
     fmt::Write as _,
     io::Write,
+    net::{IpAddr, Ipv4Addr},
     path::Path,
     process::Stdio,
     task::Poll,
@@ -17,6 +18,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -29,10 +31,12 @@ pub const PROJECT: &str = "ai-sandbox";
 const INTERNET_PROFILE: &str = "internet";
 const SITES_PROFILE: &str = "sites";
 const AGENT_DISC_PROFILE: &str = "agent-disc";
-const OFFLINE_CONTAINER_PROFILE: &str = "offline-container";
+const CONTAINER_FENCE_PROFILE: &str = "container-fence";
 /// The bridge of "sites" sandboxes, whose only way out is Heron's site filter. `setup-incus.sh`
 /// makes it, with sudo; until then a "sites" sandbox cannot be made.
 pub const SITES_BRIDGE: &str = "heronbr1";
+/// The bridge of "internet" sandboxes: Incus's own, which `setup-incus.sh` keeps from the LAN.
+const INTERNET_BRIDGE: &str = "incusbr0";
 
 const KEY_TEMPLATE: &str = "user.heron.template";
 const KEY_EXPIRES_AT: &str = "user.heron.expires_at";
@@ -80,6 +84,77 @@ else
     /bin/cat "$1" >> "$2"
 fi"#;
 const GUEST_PATH: &str = "PATH=/usr/sbin:/usr/bin:/sbin:/bin";
+/// Where a Windows guest keeps Heron's certificate authority in PEM, and a bundle in PEM of all
+/// the authorities its machine trusts, Heron's among them: Windows keeps them in a store, not in
+/// a file, and a tool that carries a list of its own reads a file. In Heron's folder of the image.
+const WINDOWS_AUTHORITY: &str = r"C:\heron\site-filter.pem";
+const WINDOWS_BUNDLE: &str = r"C:\heron\ca-bundle.pem";
+/// Where curl reads its settings (`CURL_HOME`), which the trust script writes.
+const WINDOWS_CURL_HOME: &str = r"C:\heron";
+const WINDOWS_CURLRC: &str = r"C:\heron\.curlrc";
+/// What points the tools of a Windows guest at Heron's authority, as `BUNDLE_VARIABLES` do in
+/// Linux. PowerShell and Windows's own programs read the machine's store; the tools that carry
+/// lists of their own read the bundle, and Node adds Heron's alone to its own.
+/// Windows's TLS (schannel) also asks whether a site's certificate was revoked, which the
+/// certificates the filter makes say nowhere: curl (`.curlrc`: `ssl-revoke-best-effort`) and
+/// cargo are told to go on when nobody can say, and Git for Windows, which refuses with schannel,
+/// takes OpenSSL and the bundle (`GIT_CONFIG_*`, settings given as `git -c` gives them).
+const WINDOWS_VARIABLES: [(&str, &str); 12] = [
+    ("SSL_CERT_FILE", WINDOWS_BUNDLE),
+    ("REQUESTS_CA_BUNDLE", WINDOWS_BUNDLE),
+    ("PIP_CERT", WINDOWS_BUNDLE),
+    ("CURL_CA_BUNDLE", WINDOWS_BUNDLE),
+    ("GIT_SSL_CAINFO", WINDOWS_BUNDLE),
+    ("NODE_EXTRA_CA_CERTS", WINDOWS_AUTHORITY),
+    ("CARGO_HTTP_CAINFO", WINDOWS_BUNDLE),
+    ("CARGO_HTTP_CHECK_REVOKE", "false"),
+    ("CURL_HOME", WINDOWS_CURL_HOME),
+    ("GIT_CONFIG_COUNT", "1"),
+    ("GIT_CONFIG_KEY_0", "http.sslBackend"),
+    ("GIT_CONFIG_VALUE_0", "openssl"),
+];
+/// Run in a Windows guest with Heron's certificate in `HERON_AUTHORITY`, as base64 of its DER:
+/// adds it to the machine's trusted roots and writes the files `WINDOWS_VARIABLES` name. Every
+/// path comes in a variable too: data, never code. A failure is said in plain words: through
+/// PowerShell's own streams it would arrive wrapped in XML. Whether the store and the files then
+/// hold the certificate is checked from this PC.
+const WINDOWS_TRUST: &str = r#"$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
+try {
+  $authority = New-Object Security.Cryptography.X509Certificates.X509Certificate2 (, [Convert]::FromBase64String($env:HERON_AUTHORITY))
+  $store = New-Object Security.Cryptography.X509Certificates.X509Store 'Root', 'LocalMachine'
+  $store.Open('ReadWrite')
+  try {
+    $store.Add($authority)
+    $roots = @($store.Certificates)
+  } finally {
+    $store.Close()
+  }
+  $pem = { param($cert) "-----BEGIN CERTIFICATE-----`n" + ([Convert]::ToBase64String($cert.RawData) -replace '(.{64})', "`$1`n").TrimEnd("`n") + "`n-----END CERTIFICATE-----`n" }
+  foreach ($file in $env:HERON_ALONE, $env:HERON_BUNDLE, $env:HERON_CURLRC) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $file) | Out-Null
+  }
+  [IO.File]::WriteAllText($env:HERON_ALONE, (& $pem $authority))
+  [IO.File]::WriteAllText($env:HERON_BUNDLE, -join ($roots | ForEach-Object { & $pem $_ }))
+  [IO.File]::WriteAllText($env:HERON_CURLRC, "ssl-revoke-best-effort`n")
+} catch {
+  [Console]::Error.Write($_.Exception.Message)
+  exit 1
+}"#;
+/// Prints the machine's trusted roots of a Windows guest, each as base64 of its DER on a line.
+const WINDOWS_ROOTS: &str = r#"$ErrorActionPreference = 'Stop'
+try {
+  $store = New-Object Security.Cryptography.X509Certificates.X509Store 'Root', 'LocalMachine'
+  $store.Open('ReadOnly')
+  try {
+    foreach ($cert in $store.Certificates) { [Console]::Out.Write([Convert]::ToBase64String($cert.RawData) + "`n") }
+  } finally {
+    $store.Close()
+  }
+} catch {
+  [Console]::Error.Write($_.Exception.Message)
+  exit 1
+}"#;
 /// What the action log calls the reap timer's stop of a sandbox nothing used.
 pub const IDLE_STOP: &str = "idle_stop";
 
@@ -87,7 +162,7 @@ pub const IDLE_STOP: &str = "idle_stop";
 /// A sandbox gets `default` only (no network card at all) unless it asked for a network:
 /// `internet` for the whole internet, `sites` for named sites through Heron's site filter.
 /// It gets `agent-disc` when its template says the guest takes the Incus agent from a disc,
-/// and `offline-container` when it is a container with no network.
+/// and `container-fence` when it is a container.
 ///
 /// `default` gives the guest no Incus API (`/dev/incus`): Heron uses nothing from it, and
 /// through it the guest's root could read what Heron notes on the sandbox (who started it, the
@@ -134,24 +209,29 @@ devices:
 /// network takes, the host's own included. With power over its own network (`net_admin`), a
 /// guest that gives itself a hundred thousand addresses holds that lock for minutes: `ip`,
 /// NetworkManager and Incus wait on it, and go on waiting for minutes after the sandbox is
-/// deleted. A container with no network needs no such power, so it has none (`net_raw` with
-/// it), and cannot make a new network of its own either, where a new user namespace would give
-/// that power back: `unshare` and `clone` with `CLONE_NEWNET` (0x40000000) and `setns` into a
-/// network namespace (or into a namespace of any kind, 0) are refused; `clone3`, whose flags
-/// sit where the filter cannot look, says it does not exist, so that the C library falls back
-/// to `clone`. Without the power the guest's systemd cannot bring up its loopback either, so
-/// LXC does, before the power is taken (the `empty` network; 99 stays clear of the numbers
-/// Incus gives network cards). A container with a network keeps its power, which it needs to
-/// take its address by DHCP; only a virtual machine, with a kernel of its own, takes that lock
-/// away from the host.
-const OFFLINE_CONTAINER_PROFILE_YAML: &str = "\
-description: Managed by Heron. A container with no network; no power over networks.
+/// deleted. So no container has that power (`net_raw` goes with it), with a network or without:
+/// what its network card needs is set from outside before it starts (see `Wiring`), and only a
+/// virtual machine, with a kernel of its own, keeps the power, away from the host's lock.
+///
+/// These are the lines of that fence that LXC reads. Without the power the guest's systemd
+/// cannot bring up its loopback either, so LXC does, before the power is taken (the `empty`
+/// network; 99 stays clear of the numbers Incus gives network cards). Incus takes one `raw.lxc`,
+/// an instance's own over its profiles', and a container with a network needs lines of its own
+/// there: so these go into every container's own `raw.lxc`, not into a profile.
+const FENCE_LXC: &str = "\
+lxc.net.99.type = empty
+lxc.net.99.name = lo
+lxc.net.99.flags = up
+lxc.cap.drop = net_admin net_raw
+";
+/// The rest of the fence, in the profile every container gets: it cannot make a new network of
+/// its own either, where a new user namespace would give that power back. `unshare` and `clone`
+/// with `CLONE_NEWNET` (0x40000000) and `setns` into a network namespace (or into a namespace of
+/// any kind, 0) are refused; `clone3`, whose flags sit where the filter cannot look, says it
+/// does not exist, so that the C library falls back to `clone`.
+const CONTAINER_FENCE_PROFILE_YAML: &str = "\
+description: Managed by Heron. Every container; no network of its own. Its own raw.lxc takes its power over networks.
 config:
-  raw.lxc: |
-    lxc.net.99.type = empty
-    lxc.net.99.name = lo
-    lxc.net.99.flags = up
-    lxc.cap.drop = net_admin net_raw
   security.syscalls.deny: |
     unshare errno 1 [0,1073741824,SCMP_CMP_MASKED_EQ,1073741824]
     clone errno 1 [0,1073741824,SCMP_CMP_MASKED_EQ,1073741824]
@@ -163,7 +243,7 @@ const PROFILES: [(&str, &str); 4] = [
     ("default", DEFAULT_PROFILE_YAML),
     (INTERNET_PROFILE, INTERNET_PROFILE_YAML),
     (AGENT_DISC_PROFILE, AGENT_DISC_PROFILE_YAML),
-    (OFFLINE_CONTAINER_PROFILE, OFFLINE_CONTAINER_PROFILE_YAML),
+    (CONTAINER_FENCE_PROFILE, CONTAINER_FENCE_PROFILE_YAML),
 ];
 
 /// The profiles to write: the `sites` one only when its bridge exists, since a profile that
@@ -194,13 +274,24 @@ impl Network {
             Self::Internet => "internet",
         }
     }
+
+    /// The bridge its network card is put on, which its profile names.
+    fn bridge(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Sites => Some(SITES_BRIDGE),
+            Self::Internet => Some(INTERNET_BRIDGE),
+        }
+    }
 }
 
 /// What the site filter does with a "sites" sandbox's HTTPS.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Https {
-    /// Passed through unread, deciding by the name the connection opens with: a sandbox made
-    /// before Heron read HTTPS, one running Windows, or one made while the rules said not to.
+    /// Passed through unread, deciding by the name the connection opens with: one made while
+    /// the rules said not to read HTTPS (marked `passed`, and left so), and one with no mark,
+    /// made before Heron read HTTPS (or restored to a snapshot of one), until the server has it
+    /// trust Heron's authority at an agent's next call on it.
     #[default]
     Passed,
     /// Refused, while Heron's certificate authority is put into the new sandbox: a connection
@@ -503,7 +594,8 @@ pub async fn sites_bridge_address() -> Result<Option<std::net::IpAddr>> {
     Ok(Some(address))
 }
 
-/// A DHCP lease held by the `sites` bridge.
+/// A lease held by a bridge: an address its DHCP server gave out, or one Incus keeps there for
+/// a network card (a container's, which is set up from outside: see `Wiring`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lease {
     pub hostname: String,
@@ -658,6 +750,10 @@ pub struct Instance {
     state: Option<State>,
     /// Only `list_everything` and `list_with_snapshots` read them.
     snapshots: Option<Vec<Named>>,
+    /// When Incus made it, as Incus writes it: RFC 3339, in UTC. Every list has it, the one
+    /// without what guests say of themselves too.
+    #[serde(default)]
+    created_at: String,
 }
 
 #[derive(Deserialize)]
@@ -788,6 +884,12 @@ impl Instance {
             .map_or(Https::Passed, |value| Https::parse(value))
     }
 
+    /// It has no mark of what the filter does with its HTTPS: it was made before Heron read
+    /// HTTPS, or restored to a snapshot of one.
+    pub fn https_unmarked(&self) -> bool {
+        !self.config.contains_key(KEY_HTTPS)
+    }
+
     pub fn snapshots(&self) -> impl Iterator<Item = &str> {
         self.snapshots.iter().flatten().map(|snapshot| snapshot.name.as_str())
     }
@@ -847,6 +949,13 @@ impl Instance {
             let (pid, name) = entry.split_once(':')?;
             Some((pid.parse().ok()?, name))
         })
+    }
+
+    /// When Incus made it, in seconds since 1970: the programs `started_by` names were running
+    /// then.
+    pub fn created_at(&self) -> Option<u64> {
+        let at = humantime::parse_rfc3339(&self.created_at).ok()?;
+        Some(at.duration_since(UNIX_EPOCH).ok()?.as_secs())
     }
 
     /// The Tern pane the server that made this sandbox ran in.
@@ -1424,40 +1533,232 @@ pub struct Making<'a> {
     pub task: Option<&'a str>,
     pub origin: &'a Origin,
     /// For a "sites" sandbox: its HTTPS is to be read. It is made `Https::Pending`, and
-    /// `trust_site_filter` makes it `Https::Read` once it trusts Heron's authority.
+    /// `trust_site_filter` makes it `Https::Read` once it trusts Heron's authority; else it is
+    /// marked `passed`, and stays so.
     pub reads_https: bool,
 }
 
+/// Makes the sandbox `id` and starts it.
 pub async fn launch(id: &str, making: &Making<'_>) -> Result<()> {
-    admin(
-        &launch_args(id, making, now()),
-        None,
-        LAUNCH,
-        "could not start the sandbox",
-    )
-    .await?;
+    let run = async |line: &[String], stdin: Option<&[u8]>, deadline: Duration, what: &str| {
+        admin_in(&[], line, stdin, deadline, what).await
+    };
+    launch_with(id, making, now(), run).await
+}
+
+/// What `launch` does, with `run`, which runs one whole `incus` command line within a deadline,
+/// fed what it is given, and gives back what it printed, or says `what` when Incus refuses it.
+/// A sandbox with a network is given its address on its bridge when it is made. A container is
+/// then given its name server, and only then started: from its first moment it has its
+/// address, its route and a name server, set from outside, and no DHCP client is needed or
+/// could set them. A virtual machine takes its address by DHCP, which gives it no other.
+async fn launch_with(
+    id: &str,
+    making: &Making<'_>,
+    now: u64,
+    mut run: impl AsyncFnMut(&[String], Option<&[u8]>, Duration, &str) -> Result<String>,
+) -> Result<()> {
+    let wiring = match making.network.bridge() {
+        Some(bridge) => Some(wire(bridge, &mut run).await?),
+        None => None,
+    };
+    let create = scoped(create_args(id, making, wiring.as_ref(), now));
+    run(&create, None, LAUNCH, "could not start the sandbox").await?;
+    if let Some(wiring) = wiring.filter(|_| making.template.kind == Kind::Container) {
+        let [delete, push] = resolver_lines(id);
+        let what = "could not give it a name server";
+        run(&delete, None, SHORT, what).await?;
+        run(&push, Some(wiring.resolver().as_bytes()), SHORT, what).await?;
+    }
+    let start = scoped(["start", id].map(String::from));
+    run(&start, None, SHORT, "could not start the sandbox").await?;
     Ok(())
 }
 
-/// The arguments of `incus launch` that make the sandbox `id`, used from `now` on.
-fn launch_args(id: &str, making: &Making<'_>, now: u64) -> Vec<String> {
+/// What a sandbox with a network is given on its bridge when it is made. A container's is set
+/// up from outside before it starts: with no power over its network (see `FENCE_LXC`) its
+/// guest cannot take an address by DHCP, nor change what it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Wiring {
+    /// Its own address, its card's `ipv4.address`. Incus writes it into the bridge's DHCP
+    /// server as the card's own and lists it among the bridge's leases, where the site filter
+    /// finds a "sites" sandbox by its card's MAC; on that bridge `security.ipv4_filtering` lets
+    /// the card send from it alone. Incus 7.6 makes an instance whose card names an address
+    /// another card names, and refuses only a change to one: `wire` never chooses such a one.
+    address: Ipv4Addr,
+    /// The bridge's own address: the way out, and the name server.
+    gateway: Ipv4Addr,
+    /// The length of the bridge's network's prefix.
+    prefix: u8,
+}
+
+impl Wiring {
+    /// A container's own `raw.lxc`: the fence's lines, and those that set up `eth0`. Incus
+    /// writes the one card of a container as LXC's card 0, and these lines join the ones it
+    /// writes there (seen with Incus 7.6), so LXC brings the card up with this address and route
+    /// before the power is taken. Were they ever apart, the card would not come up with this
+    /// address, and the spawn would fail: `wait_ready` waits for an address.
+    fn raw_lxc(&self) -> String {
+        let Self {
+            address,
+            gateway,
+            prefix,
+        } = self;
+        format!("{FENCE_LXC}lxc.net.0.ipv4.address = {address}/{prefix}\nlxc.net.0.ipv4.gateway = {gateway}\n")
+    }
+
+    /// A container's `/etc/resolv.conf`: the bridge answers names, as its DHCP server would say.
+    fn resolver(&self) -> String {
+        format!("nameserver {}\n", self.gateway)
+    }
+}
+
+/// Chooses the address of a new sandbox on `bridge`, with `run` (see `launch_with`): one no
+/// instance of any project has there. What Incus has for the cards on it (see `held_on`), and
+/// the bridge's leases, which Incus lists for one project at a time: the user's own instances
+/// share Incus's bridge. A spawn holds Heron's spawn lock until its sandbox is made, so no other
+/// spawn of Heron's chooses meanwhile.
+async fn wire(
+    bridge: &str,
+    run: &mut impl AsyncFnMut(&[String], Option<&[u8]>, Duration, &str) -> Result<String>,
+) -> Result<Wiring> {
+    let get = ["--project", "default", "network", "get", bridge, "ipv4.address"].map(String::from);
+    let cidr = run(&get, None, SHORT, "could not read the bridge's address").await?;
+    let (gateway, prefix) = parse_cidr(&cidr).with_context(|| format!("the bridge {bridge} has no IPv4 address"))?;
+    let instances = ["list", "--all-projects", "--format", "json", "--columns", "n"].map(String::from);
+    let instances = run(&instances, None, SHORT, "could not list the Incus instances").await?;
+    let mut taken: HashSet<IpAddr> = held_on(&instances, bridge)?.into_iter().collect();
+    let list = ["project", "list", "--format", "json"].map(String::from);
+    let projects = run(&list, None, SHORT, "could not list the Incus projects").await?;
+    let projects: Vec<Named> = serde_json::from_str(&projects).context("unexpected `incus project list` output")?;
+    let what = "could not read the bridge's leases";
+    for project in projects {
+        let leases = [
+            "--project",
+            &project.name,
+            "network",
+            "list-leases",
+            bridge,
+            "--format",
+            "json",
+        ];
+        let json = match run(&leases.map(String::from), None, SHORT, what).await {
+            Ok(json) => json,
+            // A project that may not use the bridge, such as the one `incus-user` makes for each
+            // user, has nothing on it. Heron's own must see it.
+            Err(error) if project.name != PROJECT && format!("{error:#}").ends_with("Network not found") => continue,
+            Err(error) => return Err(error),
+        };
+        taken.extend(parse_leases(&json)?.into_iter().map(|lease| lease.address));
+    }
+    let address =
+        free_address(gateway, prefix, &taken).with_context(|| format!("no address is free on the bridge {bridge}"))?;
+    Ok(Wiring {
+        address,
+        gateway,
+        prefix,
+    })
+}
+
+/// The addresses Incus has for the cards on `bridge` of the instances `json` lists (`incus list
+/// --format json`): each card's own `ipv4.address`, and those it notes of the card
+/// (`volatile.<card>.*`, such as `last_state.ip_addresses`). A card with
+/// `security.ipv4_filtering` and no address of its own also has one, which Incus keeps in the
+/// bridge's DHCP server and shows nowhere: while its instance holds no lease (a virtual machine
+/// starting, or one stopped for over an hour) nothing lists it. Every sandbox Heron makes names
+/// its address; `free_address` chooses from the top down, away from those Incus gives out from
+/// the bottom up to sandboxes made before.
+fn held_on(json: &str, bridge: &str) -> Result<Vec<IpAddr>> {
+    #[derive(Deserialize)]
+    struct Holder {
+        #[serde(default)]
+        expanded_config: BTreeMap<String, String>,
+        #[serde(default)]
+        expanded_devices: BTreeMap<String, BTreeMap<String, String>>,
+    }
+    let instances: Vec<Holder> = serde_json::from_str(json).context("unexpected `incus list` output")?;
+    let mut held = Vec::new();
+    for instance in &instances {
+        for (card, device) in &instance.expanded_devices {
+            let on_bridge = |key| device.get(key).is_some_and(|name| name == bridge);
+            if device.get("type").is_none_or(|kind| kind != "nic") || !(on_bridge("network") || on_bridge("parent")) {
+                continue;
+            }
+            let noted = format!("volatile.{card}.");
+            let noted = instance
+                .expanded_config
+                .iter()
+                .filter(|(key, _)| key.starts_with(&noted))
+                .map(|(_, value)| value);
+            let words = device.get("ipv4.address").into_iter().chain(noted);
+            let words = words.flat_map(|value| value.split([',', ' ']));
+            held.extend(words.filter_map(|word| word.split('/').next()?.trim().parse::<IpAddr>().ok()));
+        }
+    }
+    Ok(held)
+}
+
+/// A bridge's own address and the length of its network's prefix, from its `ipv4.address`
+/// (`10.43.84.1/24`).
+fn parse_cidr(cidr: &str) -> Result<(Ipv4Addr, u8)> {
+    let cidr = cidr.trim();
+    let parsed = cidr
+        .split_once('/')
+        .and_then(|(address, prefix)| Some((address.parse().ok()?, prefix.parse().ok()?)))
+        .filter(|(_, prefix)| *prefix <= 32);
+    parsed.with_context(|| format!("not an address with its prefix: {cidr:?}"))
+}
+
+/// The highest address of the network of the bridge at `gateway`/`prefix` that is neither the
+/// network's own, nor its broadcast, nor the bridge's, nor `taken`. From the top down: the
+/// bridge's DHCP server, and Incus for a card that names none, give out from the bottom up.
+fn free_address(gateway: Ipv4Addr, prefix: u8, taken: &HashSet<IpAddr>) -> Option<Ipv4Addr> {
+    let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+    let network = u32::from(gateway) & mask;
+    let broadcast = network | !mask;
+    (network.checked_add(1)?..broadcast)
+        .rev()
+        .map(Ipv4Addr::from)
+        .find(|address| *address != gateway && !taken.contains(&IpAddr::V4(*address)))
+}
+
+/// Where a Linux guest finds its name server.
+const GUEST_RESOLVER: &str = "/etc/resolv.conf";
+
+/// The whole `incus` command lines that give the container `id`, made and not yet started, the
+/// name server its `Wiring` names, in the order they run: what its image has there goes, and a
+/// plain file takes its place. Debian's is a link to systemd-resolved's file, which would name
+/// no server, as nothing tells systemd-resolved one; a push would write through the link.
+fn resolver_lines(id: &str) -> [Vec<String>; 2] {
+    let target = format!("{id}{GUEST_RESOLVER}");
+    let push = ["file", "push", "--quiet", "--mode", "0644", "-"].map(String::from);
+    [
+        scoped(["file".to_owned(), "delete".to_owned(), target.clone()]),
+        scoped(push.into_iter().chain([target])),
+    ]
+}
+
+/// The arguments of `incus create` that make the sandbox `id`, used from `now` on, `wiring`
+/// given when it has a network.
+fn create_args(id: &str, making: &Making<'_>, wiring: Option<&Wiring>, now: u64) -> Vec<String> {
     let template = making.template;
-    let mut args: Vec<String> = ["launch", &template.image, id, "--quiet", "--profile", "default"]
+    let container = template.kind == Kind::Container;
+    let mut args: Vec<String> = ["create", &template.image, id, "--quiet", "--profile", "default"]
         .map(String::from)
         .to_vec();
-    if template.kind == Kind::Vm {
+    if !container {
         args.push("--vm".into());
     }
     if template.agent_disc {
         args.extend(["--profile".into(), AGENT_DISC_PROFILE.into()]);
     }
     match making.network {
-        Network::None if template.kind == Kind::Container => {
-            args.extend(["--profile".into(), OFFLINE_CONTAINER_PROFILE.into()]);
-        }
         Network::None => {}
         Network::Sites => args.extend(["--profile".into(), SITES_PROFILE.into()]),
         Network::Internet => args.extend(["--profile".into(), INTERNET_PROFILE.into()]),
+    }
+    if container {
+        args.extend(["--profile".into(), CONTAINER_FENCE_PROFILE.into()]);
     }
     let config = [
         ("limits.cpu", template.cpus.to_string()),
@@ -1469,6 +1770,7 @@ fn launch_args(id: &str, making: &Making<'_>, now: u64) -> Vec<String> {
     ];
     let sites = making.sites.join(",");
     let origin = making.origin;
+    let raw_lxc = container.then(|| wiring.map_or_else(|| FENCE_LXC.to_owned(), Wiring::raw_lxc));
     let optional = [
         (
             KEY_STARTED_BY,
@@ -1479,8 +1781,9 @@ fn launch_args(id: &str, making: &Making<'_>, now: u64) -> Vec<String> {
         (KEY_SITES, (making.network == Network::Sites).then_some(sites.as_str())),
         (
             KEY_HTTPS,
-            (making.network == Network::Sites && making.reads_https).then_some("pending"),
+            (making.network == Network::Sites).then_some(if making.reads_https { "pending" } else { "passed" }),
         ),
+        ("raw.lxc", raw_lxc.as_deref()),
     ];
     let config = config.iter().map(|(key, value)| (*key, value.as_str()));
     for (key, value) in config.chain(optional.into_iter().filter_map(|(key, value)| Some((key, value?)))) {
@@ -1489,6 +1792,9 @@ fn launch_args(id: &str, making: &Making<'_>, now: u64) -> Vec<String> {
     args.extend(["--device".into(), format!("root,size={}GiB", template.disk_gib)]);
     if let Some(bus) = &template.root_bus {
         args.extend(["--device".into(), format!("root,io.bus={bus}")]);
+    }
+    if let Some(wiring) = wiring {
+        args.extend(["--device".into(), format!("eth0,ipv4.address={}", wiring.address)]);
     }
     args
 }
@@ -1630,11 +1936,11 @@ fn trust_lines(id: &str) -> [Vec<String>; 4] {
     ]
 }
 
-/// Makes the Linux sandbox `id`, made `Https::Pending`, trust Heron's certificate authority
-/// `certificate` (PEM), and marks it `Https::Read`: from then on the site filter reads its
-/// HTTPS. When that fails it stays pending, its HTTPS refused, and the caller deletes it: one
-/// whose HTTPS is to be read is never left with it passing unread.
-pub async fn trust_site_filter(id: &str, certificate: &str) -> Result<()> {
+/// Makes the sandbox `id`, made `Https::Pending` (or marked so since), trust Heron's certificate
+/// authority `certificate` (PEM), and marks it `Https::Read`: from then on the site filter reads
+/// its HTTPS. `windows`: its guest runs Windows, else Linux. When that fails it stays pending,
+/// its HTTPS refused: one whose HTTPS is to be read is never left with it passing unread.
+pub async fn trust_site_filter(id: &str, certificate: &str, windows: bool) -> Result<()> {
     check_env_id(id)?;
     let run = async |line: &[String], stdin: Option<&[u8]>, what: &str| {
         let out = run_in(&[], line, stdin, SHORT, TRUST).await?;
@@ -1643,7 +1949,17 @@ pub async fn trust_site_filter(id: &str, certificate: &str) -> Result<()> {
         }
         Ok(out.stdout.into_text())
     };
-    trust_with(id, certificate, run).await
+    match windows {
+        true => trust_windows_with(id, certificate, run).await,
+        false => trust_with(id, certificate, run).await,
+    }
+}
+
+/// Marks the "sites" sandbox `id` `Https::Pending`: its HTTPS is refused from now on, until
+/// `trust_site_filter` marks it read.
+pub async fn mark_pending(id: &str) -> Result<()> {
+    check_env_id(id)?;
+    admin_line(&set_line(id, &[(KEY_HTTPS, "pending".to_owned())]), "could not mark it").await
 }
 
 /// What `trust_site_filter` does, with `run`, which runs one whole `incus` command line, fed
@@ -1671,6 +1987,106 @@ async fn trust_with(
         bundle.replace('\r', "").contains(whole),
         "its list of trusted authorities ({GUEST_BUNDLE}) does not hold Heron's certificate"
     );
+    run(&mark, None, "could not mark it").await?;
+    Ok(())
+}
+
+/// The certificate in the PEM `certificate`, as one line of base64 of its DER: as Windows says it.
+fn der_base64(certificate: &str) -> Result<String> {
+    let body = certificate
+        .trim()
+        .strip_prefix("-----BEGIN CERTIFICATE-----")
+        .and_then(|rest| rest.strip_suffix("-----END CERTIFICATE-----"))
+        .context("Heron's certificate is not in PEM")?;
+    let der = BASE64
+        .decode(body.split_whitespace().collect::<String>())
+        .context("Heron's certificate is not in PEM")?;
+    Ok(BASE64.encode(der))
+}
+
+/// Whether the PEM `text` holds the certificate whose DER is `der_base64`, however its lines are
+/// cut and ended.
+fn holds_certificate(text: &str, der_base64: &str) -> bool {
+    let compact: String = text.split_whitespace().collect();
+    compact.contains(&format!(
+        "-----BEGINCERTIFICATE-----{der_base64}-----ENDCERTIFICATE-----"
+    ))
+}
+
+/// The whole `incus` command lines that make the Windows sandbox `id` trust Heron's certificate
+/// authority, whose DER is `der_base64`, in the order they run: the guest adds it to the machine's
+/// trusted roots and writes the files; the roots are read back; so are the bundle and Heron's
+/// own file; and, once all hold the certificate, the guest's commands are pointed at the files
+/// and the sandbox marked `Https::Read`, in one step. Each script goes to PowerShell encoded, the
+/// certificate and the paths in variables.
+fn windows_trust_lines(id: &str, der_base64: &str) -> Result<[Vec<String>; 5]> {
+    let powershell = |variables: &[String], script: &str| {
+        let start = ["exec", id, "--force-noninteractive", "--disable-stdin"].map(String::from);
+        let given = variables
+            .iter()
+            .flat_map(|variable| ["--env".to_owned(), variable.clone()]);
+        let shell = [
+            "--",
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+        ]
+        .map(String::from);
+        let encoded = crate::config::powershell_encoded(script);
+        scoped(start.into_iter().chain(given).chain(shell).chain([encoded]))
+    };
+    let given = [
+        format!("HERON_AUTHORITY={der_base64}"),
+        format!("HERON_ALONE={WINDOWS_AUTHORITY}"),
+        format!("HERON_BUNDLE={WINDOWS_BUNDLE}"),
+        format!("HERON_CURLRC={WINDOWS_CURLRC}"),
+    ];
+    let pull = |path: &str| -> Result<Vec<String>> {
+        let target = file_target(id, path)?;
+        Ok(scoped(["file", "pull", "--quiet", &target, "-"].map(String::from)))
+    };
+    let variables: Vec<(String, String)> = WINDOWS_VARIABLES
+        .iter()
+        .map(|(name, value)| (format!("environment.{name}"), (*value).to_owned()))
+        .collect();
+    let mut settings: Vec<(&str, String)> = variables
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.clone()))
+        .collect();
+    settings.push((KEY_HTTPS, "read".to_owned()));
+    Ok([
+        powershell(&given, WINDOWS_TRUST),
+        powershell(&[], WINDOWS_ROOTS),
+        pull(WINDOWS_BUNDLE)?,
+        pull(WINDOWS_AUTHORITY)?,
+        set_line(id, &settings),
+    ])
+}
+
+/// What `trust_site_filter` does in a Windows guest, with `run` as `trust_with` has it. The
+/// guest's word that it took the certificate counts for nothing: the machine's roots, the bundle
+/// and Heron's own file are each read back here and must hold it.
+async fn trust_windows_with(
+    id: &str,
+    certificate: &str,
+    mut run: impl AsyncFnMut(&[String], Option<&[u8]>, &str) -> Result<String>,
+) -> Result<()> {
+    let authority = der_base64(certificate)?;
+    let [trust, roots, bundle, alone, mark] = windows_trust_lines(id, &authority)?;
+    run(&trust, None, "it did not take Heron's certificate").await?;
+    let listed = run(&roots, None, "could not read back the authorities its machine trusts").await?;
+    ensure!(
+        listed.lines().any(|line| line.trim() == authority),
+        "the authorities its machine trusts do not hold Heron's certificate"
+    );
+    for (line, path) in [(bundle, WINDOWS_BUNDLE), (alone, WINDOWS_AUTHORITY)] {
+        let text = run(&line, None, "could not read back its list of trusted authorities").await?;
+        ensure!(
+            holds_certificate(&text, &authority),
+            "its list of trusted authorities ({path}) does not hold Heron's certificate"
+        );
+    }
     run(&mark, None, "could not mark it").await?;
     Ok(())
 }
@@ -2211,17 +2627,19 @@ mod tests {
     }
 
     /// A profile that names a missing network makes Incus refuse every spawn, so the `sites`
-    /// profile is written only once its bridge exists.
+    /// profile is written only once its bridge exists. A container's address is chosen on the
+    /// bridge its profile puts its card on.
     #[test]
     fn the_sites_profile_is_written_only_when_its_bridge_exists() {
         let names = |bridge| profiles(bridge).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
-        assert_eq!(names(false), ["default", "internet", "agent-disc", "offline-container"]);
+        assert_eq!(names(false), ["default", "internet", "agent-disc", "container-fence"]);
         assert_eq!(
             names(true),
-            ["default", "internet", "agent-disc", "offline-container", "sites"]
+            ["default", "internet", "agent-disc", "container-fence", "sites"]
         );
         assert!(SITES_PROFILE_YAML.contains(&format!("network: {SITES_BRIDGE}")));
         assert!(SITES_PROFILE_YAML.contains("security.ipv4_filtering: \"true\""));
+        assert!(INTERNET_PROFILE_YAML.contains(&format!("network: {INTERNET_BRIDGE}")));
     }
 
     /// The lines of a profile's `config:` under `key`, as Incus reads them: the one line of a
@@ -2241,14 +2659,14 @@ mod tests {
         }
     }
 
-    /// What keeps a guest from Heron's notes, and a container with no network from the host's
-    /// network lock, is only in the profiles' words, and only a real sandbox would show one
-    /// missing: each must stay where Incus reads it.
+    /// What keeps a guest from Heron's notes, and a container from the host's network lock, is
+    /// only in these words, and only a real sandbox would show one missing: each must stay where
+    /// Incus and LXC read it.
     #[test]
     fn the_profiles_keep_every_setting_that_fences_the_guest_in() {
         assert_eq!(setting(DEFAULT_PROFILE_YAML, "security.guestapi"), ["\"false\""]);
         assert_eq!(
-            setting(OFFLINE_CONTAINER_PROFILE_YAML, "raw.lxc"),
+            FENCE_LXC.lines().collect::<Vec<_>>(),
             [
                 "lxc.net.99.type = empty",
                 "lxc.net.99.name = lo",
@@ -2257,7 +2675,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            setting(OFFLINE_CONTAINER_PROFILE_YAML, "security.syscalls.deny"),
+            setting(CONTAINER_FENCE_PROFILE_YAML, "security.syscalls.deny"),
             [
                 "unshare errno 1 [0,1073741824,SCMP_CMP_MASKED_EQ,1073741824]",
                 "clone errno 1 [0,1073741824,SCMP_CMP_MASKED_EQ,1073741824]",
@@ -2266,18 +2684,26 @@ mod tests {
                 "setns errno 1 [1,0,SCMP_CMP_EQ]"
             ]
         );
+        // Incus takes a container's own `raw.lxc` over its profiles': one here would be lost.
+        assert!(setting(CONTAINER_FENCE_PROFILE_YAML, "raw.lxc").is_empty());
     }
 
-    /// Only a container with no network is made without power over networks: one with a network
-    /// needs it for DHCP, and a virtual machine's power stays in its own kernel.
+    /// Every container is made without power over networks, with a network or without, with
+    /// nothing more in its own `raw.lxc` than what sets up its card; a virtual machine's power
+    /// stays in its own kernel, and it takes the address its card names by DHCP.
     #[test]
-    fn only_a_container_with_no_network_is_made_without_power_over_networks() {
+    fn every_container_is_fenced_and_no_virtual_machine_is() {
         let config = crate::config::Config::load().unwrap();
         let origin = Origin {
             ancestors: String::new(),
             tern_pane: None,
         };
-        let profiles = |template_name: &str, network| {
+        let wiring = Wiring {
+            address: Ipv4Addr::new(10, 43, 84, 8),
+            gateway: Ipv4Addr::new(10, 43, 84, 1),
+            prefix: 24,
+        };
+        let made = |template_name: &str, network, wiring: Option<&Wiring>| {
             let making = Making {
                 template_name,
                 template: config.template(template_name).unwrap(),
@@ -2288,14 +2714,290 @@ mod tests {
                 origin: &origin,
                 reads_https: false,
             };
-            let args = launch_args("debian-13-ab12cd", &making, 1_795_399_000);
-            let named = args.windows(2).filter(|pair| pair[0] == "--profile");
-            named.map(|pair| pair[1].clone()).collect::<Vec<_>>()
+            let args = create_args("debian-13-ab12cd", &making, wiring, 1_795_399_000);
+            let given = |flag: &str| {
+                let pairs = args.windows(2).filter(|pair| pair[0] == flag);
+                pairs.map(|pair| pair[1].clone()).collect::<Vec<_>>()
+            };
+            let raw_lxc = given("--config")
+                .iter()
+                .find_map(|setting| setting.strip_prefix("raw.lxc=").map(str::to_owned));
+            (given("--profile").join(" "), raw_lxc, given("--device").join(" "))
         };
-        assert_eq!(profiles("debian-13", Network::None), ["default", "offline-container"]);
-        assert_eq!(profiles("debian-13", Network::Sites), ["default", "sites"]);
-        assert_eq!(profiles("debian-13", Network::Internet), ["default", "internet"]);
-        assert_eq!(profiles("debian-13-vm", Network::None), ["default"]);
+        let fenced = Some(FENCE_LXC.to_owned());
+        let wired = Some(format!(
+            "{FENCE_LXC}lxc.net.0.ipv4.address = 10.43.84.8/24\nlxc.net.0.ipv4.gateway = 10.43.84.1\n"
+        ));
+        let disk = "root,size=10GiB".to_owned();
+        let card = format!("{disk} eth0,ipv4.address=10.43.84.8");
+        assert_eq!(
+            made("debian-13", Network::None, None),
+            ("default container-fence".to_owned(), fenced, disk.clone())
+        );
+        assert_eq!(
+            made("debian-13", Network::Sites, Some(&wiring)),
+            ("default sites container-fence".to_owned(), wired.clone(), card.clone())
+        );
+        assert_eq!(
+            made("debian-13", Network::Internet, Some(&wiring)),
+            ("default internet container-fence".to_owned(), wired, card.clone())
+        );
+        assert_eq!(
+            made("debian-13-vm", Network::None, None),
+            ("default".to_owned(), None, disk)
+        );
+        assert_eq!(
+            made("debian-13-vm", Network::Sites, Some(&wiring)),
+            ("default sites".to_owned(), None, card.clone())
+        );
+        assert_eq!(
+            made("debian-13-vm", Network::Internet, Some(&wiring)),
+            ("default internet".to_owned(), None, card)
+        );
+    }
+
+    /// What ran, each whole line with what it was fed and its deadline.
+    type Ran = Vec<(String, Option<String>, Duration)>;
+
+    /// What Incus has of the cards of four instances, by bridge (`net` is its first three
+    /// numbers): a sandbox virtual machine still starting, its address named and no lease yet
+    /// (.254); one made before Heron named addresses, stopped and its lease run out, with the
+    /// address Incus noted of its card (.253); the user's own container, on another bridge
+    /// (.250 there); and a disk that is no card.
+    fn instances_on(bridge: &str, net: &str) -> String {
+        serde_json::json!([
+            {"name": "debian-13-vm-aa", "project": "ai-sandbox", "expanded_config": {},
+             "expanded_devices": {"eth0": {"type": "nic", "network": bridge, "ipv4.address": format!("{net}.254")}}},
+            {"name": "debian-13-vm-bb", "project": "ai-sandbox",
+             "expanded_config": {"volatile.eth0.hwaddr": "10:66:6a:00:00:02",
+                                 "volatile.eth0.last_state.ip_addresses": format!("{net}.253/24,fd42::2/64")},
+             "expanded_devices": {"eth0": {"type": "nic", "network": bridge}}},
+            {"name": "mine", "project": "default", "expanded_config": {},
+             "expanded_devices": {"eth0": {"type": "nic", "network": "otherbr0", "ipv4.address": format!("{net}.250")}}},
+            {"name": "disk", "project": "default", "expanded_config": {},
+             "expanded_devices": {"data": {"type": "disk", "network": bridge, "ipv4.address": format!("{net}.250")}}}
+        ])
+        .to_string()
+    }
+
+    /// Makes a sandbox from `template` with `network` by `launch_with`, against a stand-in for
+    /// Incus that refuses a line with a word that starts with one of `refused`, and in whose
+    /// projects `unseen` the bridge is not found. Its bridges are 10.43.84.1/24 (heronbr1) and
+    /// 10.43.83.1/24 (incusbr0), with the instances of `instances_on`; on each, one of the user's
+    /// own containers in project `default` holds .252 by DHCP, and a sandbox .251, its own. The
+    /// projects are `default`, `ai-sandbox` and `user-1000`, which `incus-user` made, and which
+    /// may use no bridge of these.
+    fn launched(template: &str, network: Network, refused: &[&str], unseen: &[&str]) -> (Result<(), String>, Ran) {
+        let config = crate::config::Config::load().unwrap();
+        let origin = Origin {
+            ancestors: String::new(),
+            tern_pane: None,
+        };
+        let making = Making {
+            template_name: template,
+            template: config.template(template).unwrap(),
+            network,
+            sites: &[],
+            expires_at: 1_795_400_000,
+            task: None,
+            origin: &origin,
+            reads_https: false,
+        };
+        let lease = |address: &str, kind: &str| {
+            format!(r#"{{"hostname": "x", "hwaddr": "00:16:3e:00:00:01", "address": "{address}", "type": "{kind}"}}"#)
+        };
+        let mut ran = Ran::new();
+        let run = async |line: &[String], stdin: Option<&[u8]>, deadline: Duration, what: &str| {
+            let words = line.join(" ");
+            let fed = stdin.map(|fed| String::from_utf8_lossy(fed).into_owned());
+            ran.push((words.clone(), fed, deadline));
+            if line
+                .iter()
+                .any(|word| refused.iter().any(|start| word.starts_with(start)))
+            {
+                return Err(anyhow::anyhow!("{what}: refused"));
+            }
+            let (bridge, net) = match words.contains("incusbr0") || network == Network::Internet {
+                true => ("incusbr0", "10.43.83"),
+                false => ("heronbr1", "10.43.84"),
+            };
+            let leases_of = |project: &str| words.starts_with(&format!("--project {project} network list-leases"));
+            if unseen.iter().any(|project| leases_of(project)) {
+                return Err(anyhow::anyhow!("{what}: Failed loading network: Network not found"));
+            }
+            Ok(match words.as_str() {
+                get if get.contains(" network get ") => format!("{net}.1/24\n"),
+                "list --all-projects --format json --columns n" => instances_on(bridge, net),
+                "project list --format json" => {
+                    r#"[{"name": "default"}, {"name": "ai-sandbox"}, {"name": "user-1000"}]"#.to_owned()
+                }
+                _ if leases_of("default") => format!(
+                    "[{}, {}]",
+                    lease(&format!("{net}.1"), "gateway"),
+                    lease(&format!("{net}.252"), "dynamic")
+                ),
+                _ if leases_of("ai-sandbox") => format!("[{}]", lease(&format!("{net}.251"), "static")),
+                _ => String::new(),
+            })
+        };
+        let outcome = at_once(launch_with("debian-13-ab12cd", &making, 1_795_399_000, run));
+        (outcome.map_err(|error| format!("{error:#}")), ran)
+    }
+
+    /// A container with a network gets an address no instance of any project has on its bridge,
+    /// its route out and the bridge as its name server, all before it first starts.
+    #[test]
+    fn a_container_with_a_network_is_given_a_free_address_a_route_and_a_name_server_before_it_starts() {
+        for (network, bridge, net) in [
+            (Network::Sites, "heronbr1", "10.43.84"),
+            (Network::Internet, "incusbr0", "10.43.83"),
+        ] {
+            let (outcome, ran) = launched("debian-13", network, &[], &["user-1000"]);
+            assert_eq!(outcome, Ok(()));
+            let lines: Vec<&str> = ran.iter().map(|(line, _, _)| line.as_str()).collect();
+            assert_eq!(
+                lines[..6],
+                [
+                    format!("--project default network get {bridge} ipv4.address"),
+                    "list --all-projects --format json --columns n".to_owned(),
+                    "project list --format json".to_owned(),
+                    format!("--project default network list-leases {bridge} --format json"),
+                    format!("--project ai-sandbox network list-leases {bridge} --format json"),
+                    format!("--project user-1000 network list-leases {bridge} --format json"),
+                ]
+            );
+            // .254 and .253 are kept for instances with no lease, .252 and .251 leased.
+            let create = lines[6];
+            assert!(create.starts_with(&format!(
+                "--project ai-sandbox create images:debian/13 debian-13-ab12cd --quiet --profile default \
+                 --profile {} --profile container-fence ",
+                network.word()
+            )));
+            assert!(create.contains(&format!(
+                " --config raw.lxc={FENCE_LXC}lxc.net.0.ipv4.address = {net}.250/24\n\
+                 lxc.net.0.ipv4.gateway = {net}.1\n --device root,size=10GiB "
+            )));
+            assert!(create.ends_with(&format!(" --device eth0,ipv4.address={net}.250")));
+            assert_eq!(ran[6].2, LAUNCH);
+            assert_eq!(
+                lines[7..],
+                [
+                    "--project ai-sandbox file delete debian-13-ab12cd/etc/resolv.conf",
+                    "--project ai-sandbox file push --quiet --mode 0644 - debian-13-ab12cd/etc/resolv.conf",
+                    "--project ai-sandbox start debian-13-ab12cd",
+                ]
+            );
+            assert_eq!(ran[8].1, Some(format!("nameserver {net}.1\n")));
+        }
+    }
+
+    /// An address Incus keeps for an instance that holds no lease, named by its card or noted of
+    /// it, is never chosen; one on another bridge, or of a device that is no card, keeps nothing.
+    #[test]
+    fn an_address_kept_for_an_instance_with_no_lease_is_never_chosen() {
+        let held = held_on(&instances_on("heronbr1", "10.43.84"), "heronbr1").unwrap();
+        let at = |last: u8| IpAddr::V4(Ipv4Addr::new(10, 43, 84, last));
+        assert_eq!(held, [at(254), at(253), "fd42::2".parse().unwrap()]);
+        let by_parent =
+            r#"[{"expanded_devices": {"eth1": {"type": "nic", "parent": "heronbr1", "ipv4.address": "10.43.84.9"}}}]"#;
+        assert_eq!(held_on(by_parent, "heronbr1").unwrap(), [at(9)]);
+        assert!(held_on("[]", "heronbr1").unwrap().is_empty());
+        assert!(held_on("{}", "heronbr1").is_err());
+    }
+
+    /// A virtual machine with a network is made with its address named, which its DHCP gives
+    /// it, and nothing more: no fence, no name server of Heron's. One with no network, and a
+    /// container with none, reads no bridge and has no card.
+    #[test]
+    fn a_virtual_machine_with_a_network_is_made_with_its_address_and_no_more() {
+        for (network, net) in [(Network::Sites, "10.43.84"), (Network::Internet, "10.43.83")] {
+            let (outcome, ran) = launched("debian-13-vm", network, &[], &["user-1000"]);
+            assert_eq!(outcome, Ok(()));
+            let lines: Vec<&str> = ran.iter().map(|(line, _, _)| line.as_str()).collect();
+            assert_eq!(lines.len(), 8, "{lines:?}");
+            let create = lines[6];
+            assert!(create.starts_with(&format!(
+                "--project ai-sandbox create images:debian/13 debian-13-ab12cd --quiet --profile default --vm \
+                 --profile {} --config",
+                network.word()
+            )));
+            assert!(create.ends_with(&format!(
+                " --device root,size=10GiB --device eth0,ipv4.address={net}.250"
+            )));
+            assert!(!create.contains("raw.lxc") && !create.contains("container-fence"));
+            assert_eq!(lines[7], "--project ai-sandbox start debian-13-ab12cd");
+        }
+        for template in ["debian-13", "debian-13-vm"] {
+            let (outcome, ran) = launched(template, Network::None, &[], &[]);
+            assert_eq!(outcome, Ok(()));
+            let lines: Vec<&str> = ran.iter().map(|(line, _, _)| line.as_str()).collect();
+            assert_eq!(lines.len(), 2, "{template}: {lines:?}");
+            assert!(lines[0].starts_with("--project ai-sandbox create images:debian/13 debian-13-ab12cd "));
+            assert!(!lines[0].contains("eth0") && !lines[0].contains("lxc.net.0"));
+            assert_eq!(lines[1], "--project ai-sandbox start debian-13-ab12cd");
+        }
+    }
+
+    /// A project that may not use the bridge, as `incus-user` makes them, answers that it finds no
+    /// such network: nothing of it is on the bridge. Heron's own project must see it, and any
+    /// other refusal ends the spawn before anything is made.
+    #[test]
+    fn a_project_that_cannot_see_the_bridge_holds_nothing_on_it_and_heron_s_own_must_see_it() {
+        let made = |ran: &Ran| ran.iter().any(|(line, _, _)| line.contains(" create "));
+        let (outcome, ran) = launched("debian-13", Network::Sites, &[], &["user-1000", "default"]);
+        assert_eq!(outcome, Ok(()));
+        assert!(made(&ran));
+        let (outcome, ran) = launched("debian-13-vm", Network::Sites, &[], &["ai-sandbox"]);
+        assert_eq!(
+            outcome,
+            Err("could not read the bridge's leases: Failed loading network: Network not found".to_owned())
+        );
+        assert!(!made(&ran));
+        let (outcome, ran) = launched("debian-13", Network::Internet, &["user-1000"], &[]);
+        assert_eq!(outcome, Err("could not read the bridge's leases: refused".to_owned()));
+        assert!(!made(&ran));
+    }
+
+    /// A container that cannot be given its address or its name server is never started: the
+    /// caller deletes it, and none runs with a network it was not given.
+    #[test]
+    fn a_container_whose_wiring_fails_is_never_started() {
+        let started = |ran: &Ran| ran.iter().any(|(line, _, _)| line.contains(" start "));
+        let (outcome, ran) = launched("debian-13", Network::Sites, &["list-leases"], &[]);
+        assert_eq!(outcome, Err("could not read the bridge's leases: refused".to_owned()));
+        assert!(!ran.iter().any(|(line, _, _)| line.contains(" create ")) && !started(&ran));
+        let (outcome, ran) = launched("debian-13", Network::Internet, &["delete"], &["user-1000"]);
+        assert_eq!(outcome, Err("could not give it a name server: refused".to_owned()));
+        assert!(!started(&ran));
+        let (outcome, ran) = launched("debian-13", Network::Sites, &["push"], &["user-1000"]);
+        assert_eq!(outcome, Err("could not give it a name server: refused".to_owned()));
+        assert!(!started(&ran));
+    }
+
+    /// The address is the highest one nobody has on the bridge's network: never the network's
+    /// own, its broadcast or the bridge's; and none at all when every one is held.
+    #[test]
+    fn a_new_address_is_the_highest_free_on_the_bridge_and_none_is_made_up_when_none_is() {
+        let at = |last: u8| Ipv4Addr::new(10, 43, 84, last);
+        let held = |addresses: &[Ipv4Addr]| addresses.iter().map(|address| IpAddr::V4(*address)).collect();
+        let none = HashSet::new();
+        assert_eq!(free_address(at(1), 24, &none), Some(at(254)));
+        assert_eq!(free_address(at(1), 24, &held(&[at(254)])), Some(at(253)));
+        assert_eq!(free_address(at(254), 24, &none), Some(at(253)));
+        let all_but_one: Vec<_> = (2..=254).filter(|last| *last != 77).map(at).collect();
+        assert_eq!(free_address(at(1), 24, &held(&all_but_one)), Some(at(77)));
+        let all: Vec<_> = (2..=254).map(at).collect();
+        assert_eq!(free_address(at(1), 24, &held(&all)), None);
+        assert_eq!(free_address(at(1), 31, &none), None);
+        assert_eq!(free_address(at(1), 32, &none), None);
+        assert_eq!(free_address(Ipv4Addr::BROADCAST, 32, &none), None);
+        let (first, bridge) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        assert_eq!(free_address(bridge, 30, &none), Some(first));
+        assert_eq!(free_address(bridge, 30, &held(&[first])), None);
+        assert_eq!(parse_cidr("10.43.84.1/24\n").unwrap(), (at(1), 24));
+        for wrong in ["", "none", "10.43.84.1", "10.43.84.1/33", "fd42::1/64"] {
+            assert!(parse_cidr(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]
@@ -2317,10 +3019,10 @@ mod tests {
                 origin: &origin,
                 reads_https: false,
             };
-            launch_args("debian-13-ab12cd", &making, 1_795_399_000).join(" ")
+            create_args("debian-13-ab12cd", &making, None, 1_795_399_000).join(" ")
         };
         let with_sites = args(Network::Sites);
-        assert!(with_sites.contains("--profile default --profile sites --config"));
+        assert!(with_sites.contains("--profile default --profile sites --profile container-fence --config"));
         assert!(with_sites.contains("--config user.heron.network=sites"));
         assert!(with_sites.contains("--config user.heron.sites=python,example.org"));
         let internet = args(Network::Internet);
@@ -2341,7 +3043,8 @@ mod tests {
     }
 
     /// A "sites" sandbox whose HTTPS is to be read is made pending: until it trusts Heron's
-    /// authority the filter refuses its HTTPS rather than pass it unread.
+    /// authority the filter refuses its HTTPS rather than pass it unread. One whose HTTPS is not
+    /// to be read says so, which one from before Heron read HTTPS does not.
     #[test]
     fn a_sites_sandbox_whose_https_is_read_is_made_pending_and_no_other() {
         let config = crate::config::Config::load().unwrap();
@@ -2360,10 +3063,10 @@ mod tests {
                 origin: &origin,
                 reads_https,
             };
-            launch_args("debian-13-ab12cd", &making, 1_795_399_000).join(" ")
+            create_args("debian-13-ab12cd", &making, None, 1_795_399_000).join(" ")
         };
         assert!(args(Network::Sites, true).contains("--config user.heron.tls=pending"));
-        assert!(!args(Network::Sites, false).contains("user.heron.tls"));
+        assert!(args(Network::Sites, false).contains("--config user.heron.tls=passed"));
         assert!(!args(Network::Internet, true).contains("user.heron.tls"));
         assert!(!args(Network::None, true).contains("user.heron.tls"));
         let https = |value: serde_json::Value| sandbox(serde_json::json!({ "user.heron.tls": value })).https();
@@ -2371,7 +3074,10 @@ mod tests {
         assert_eq!(https("pending".into()), Https::Pending);
         assert_eq!(https("".into()), Https::Passed);
         assert_eq!(https("READ".into()), Https::Passed);
+        assert_eq!(https("passed".into()), Https::Passed);
         assert_eq!(sandbox(serde_json::json!({})).https(), Https::Passed);
+        assert!(sandbox(serde_json::json!({})).https_unmarked());
+        assert!(!sandbox(serde_json::json!({ "user.heron.tls": "passed" })).https_unmarked());
     }
 
     /// The certificate goes in, and the guest's bundle is read back here and must hold it,
@@ -2460,6 +3166,129 @@ mod tests {
         );
     }
 
+    /// In a Windows guest the certificate goes into the machine's trusted roots and into two
+    /// files. The roots and both files are read back here and must hold it, whatever the guest
+    /// says of itself, before its commands are pointed at the files and it is marked. Whatever
+    /// fails, nothing marks it.
+    #[test]
+    fn heron_s_authority_goes_into_a_windows_guest_s_roots_and_files_before_the_mark() {
+        let der: Vec<u8> = (0..=200).collect();
+        let one = BASE64.encode(&der);
+        let cut = |text: &str, width: usize, end: &str| {
+            let lines: Vec<&str> = text
+                .as_bytes()
+                .chunks(width)
+                .map(|chunk| std::str::from_utf8(chunk).unwrap())
+                .collect();
+            format!(
+                "-----BEGIN CERTIFICATE-----{end}{}{end}-----END CERTIFICATE-----{end}",
+                lines.join(end)
+            )
+        };
+        let certificate = cut(&one, 64, "\n");
+        let other = BASE64.encode(b"someone else's authority");
+        // Windows cuts lines where it likes and ends them with CR LF.
+        let roots_holding = format!("{other}\r\n{one}\r\n");
+        let bundle_holding = format!("{}{}", cut(&other, 76, "\r\n"), cut(&one, 76, "\r\n"));
+        let made = |refused: &[&str], roots: &str, bundle: &str, alone: &str| {
+            let mut ran: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+            let run = async |line: &[String], stdin: Option<&[u8]>, what: &str| {
+                ran.push((line.join(" "), stdin.map(<[u8]>::to_vec)));
+                if line
+                    .iter()
+                    .any(|word| refused.iter().any(|start| word.starts_with(start)))
+                {
+                    return Err(anyhow::anyhow!("{what}: refused"));
+                }
+                let said = match line.last().map(String::as_str) {
+                    Some("-") if line.iter().any(|word| word.ends_with("ca-bundle.pem")) => bundle,
+                    Some("-") => alone,
+                    Some(last) if *last == crate::config::powershell_encoded(WINDOWS_ROOTS) => roots,
+                    _ => "",
+                };
+                Ok(said.to_owned())
+            };
+            let outcome = at_once(trust_windows_with("windows-11-ab12cd", &certificate, run));
+            let lines: Vec<String> = ran.iter().map(|(line, _)| line.clone()).collect();
+            assert!(ran.iter().all(|(_, stdin)| stdin.is_none()), "nothing is fed to Incus");
+            (outcome.map_err(|error| format!("{error:#}")), lines)
+        };
+        let powershell = "powershell.exe -NoProfile -NonInteractive -EncodedCommand";
+        let trust = format!(
+            r"--project ai-sandbox exec windows-11-ab12cd --force-noninteractive --disable-stdin --env HERON_AUTHORITY={one} --env HERON_ALONE=C:\heron\site-filter.pem --env HERON_BUNDLE=C:\heron\ca-bundle.pem --env HERON_CURLRC=C:\heron\.curlrc -- {powershell} {}",
+            crate::config::powershell_encoded(WINDOWS_TRUST)
+        );
+        let roots = format!(
+            "--project ai-sandbox exec windows-11-ab12cd --force-noninteractive --disable-stdin -- {powershell} {}",
+            crate::config::powershell_encoded(WINDOWS_ROOTS)
+        );
+        let bundle = "--project ai-sandbox file pull --quiet windows-11-ab12cd/heron/ca-bundle.pem -".to_owned();
+        let alone = "--project ai-sandbox file pull --quiet windows-11-ab12cd/heron/site-filter.pem -".to_owned();
+        let file = r"C:\heron\ca-bundle.pem";
+        let mark = format!(
+            r"--project ai-sandbox config set windows-11-ab12cd environment.SSL_CERT_FILE={file} environment.REQUESTS_CA_BUNDLE={file} environment.PIP_CERT={file} environment.CURL_CA_BUNDLE={file} environment.GIT_SSL_CAINFO={file} environment.NODE_EXTRA_CA_CERTS=C:\heron\site-filter.pem environment.CARGO_HTTP_CAINFO={file} environment.CARGO_HTTP_CHECK_REVOKE=false environment.CURL_HOME=C:\heron environment.GIT_CONFIG_COUNT=1 environment.GIT_CONFIG_KEY_0=http.sslBackend environment.GIT_CONFIG_VALUE_0=openssl user.heron.tls=read"
+        );
+        let all = [
+            trust.clone(),
+            roots.clone(),
+            bundle.clone(),
+            alone.clone(),
+            mark.clone(),
+        ];
+
+        assert_eq!(
+            made(&[], &roots_holding, &bundle_holding, &certificate),
+            (Ok(()), all.to_vec())
+        );
+        // The guest says it took it, but its store does not hold it, or holds a longer one that
+        // starts like it: never marked.
+        let not_in_roots = Err("the authorities its machine trusts do not hold Heron's certificate".to_owned());
+        for roots_said in [format!("{other}\r\n"), format!("{one}AAAA\r\n"), String::new()] {
+            assert_eq!(
+                made(&[], &roots_said, &bundle_holding, &certificate),
+                (not_in_roots.clone(), all[..2].to_vec())
+            );
+        }
+        assert_eq!(
+            made(&[], &roots_holding, &cut(&other, 64, "\n"), &certificate),
+            (
+                Err(
+                    r"its list of trusted authorities (C:\heron\ca-bundle.pem) does not hold Heron's certificate"
+                        .to_owned()
+                ),
+                all[..3].to_vec()
+            )
+        );
+        assert_eq!(
+            made(&[], &roots_holding, &bundle_holding, ""),
+            (
+                Err(
+                    r"its list of trusted authorities (C:\heron\site-filter.pem) does not hold Heron's certificate"
+                        .to_owned()
+                ),
+                all[..4].to_vec()
+            )
+        );
+        assert_eq!(
+            made(&["HERON_AUTHORITY="], &roots_holding, &bundle_holding, &certificate),
+            (
+                Err("it did not take Heron's certificate: refused".to_owned()),
+                all[..1].to_vec()
+            )
+        );
+        assert_eq!(
+            made(&["environment."], &roots_holding, &bundle_holding, &certificate),
+            (Err("could not mark it: refused".to_owned()), all.to_vec())
+        );
+        for bad in [
+            "not a certificate",
+            "-----BEGIN CERTIFICATE-----\n#!\n-----END CERTIFICATE-----",
+        ] {
+            let nothing = async |_: &[String], _: Option<&[u8]>, _: &str| -> Result<String> { panic!("it ran") };
+            assert!(at_once(trust_windows_with("windows-11-ab12cd", bad, nothing)).is_err());
+        }
+    }
+
     #[test]
     fn a_snapshot_name_is_what_an_agent_may_type_and_never_an_option() {
         for good in ["before-build", "0", "snap1", &"x".repeat(40)] {
@@ -2523,6 +3352,23 @@ mod tests {
             ..snapshot
         };
         assert_eq!(odd.taken(), None);
+    }
+
+    #[test]
+    fn a_sandbox_is_dated_from_what_incus_says() {
+        let made = |created_at: Option<&str>| -> Instance {
+            let mut instance = serde_json::json!({"name": "debian-13-ab12cd", "status": "Running"});
+            if let Some(at) = created_at {
+                instance["created_at"] = at.into();
+            }
+            serde_json::from_value(instance).unwrap()
+        };
+        assert_eq!(
+            made(Some("2026-11-23T21:45:17.668115171Z")).created_at(),
+            Some(1_795_470_317)
+        );
+        assert_eq!(made(Some("yesterday")).created_at(), None);
+        assert_eq!(made(None).created_at(), None);
     }
 
     /// A stop keeps why on the sandbox before it stops it, resumes a paused one first (Incus

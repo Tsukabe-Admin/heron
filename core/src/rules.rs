@@ -65,6 +65,30 @@ pub struct Rules {
     /// A list name stands for all of its sites.
     #[serde(default)]
     pub lists: BTreeMap<String, Vec<String>>,
+    /// Calls on a sandbox another agent made. The defaults carry it in a comment only: an older
+    /// heron-server still running refuses a file with a table it does not know.
+    #[serde(default)]
+    pub sandboxes: Sandboxes,
+}
+
+#[derive(Deserialize, Clone, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Sandboxes {
+    /// A tool call on a sandbox another agent made: asked about while the file does not say.
+    #[serde(default = "asked")]
+    pub made_by_another: Rule,
+}
+
+impl Default for Sandboxes {
+    fn default() -> Self {
+        Self {
+            made_by_another: asked(),
+        }
+    }
+}
+
+fn asked() -> Rule {
+    Rule::Ask
 }
 
 #[derive(Deserialize, Clone, PartialEq, Debug)]
@@ -819,6 +843,57 @@ mod tests {
             "a file",
         );
         assert!(wrong.is_err());
+    }
+
+    /// A file without `[sandboxes]` asks about a call on another agent's sandbox, and the defaults
+    /// name the table in a comment only: a heron-server from before it was known refuses a key it
+    /// does not know, and may still be running when the window writes the defaults out.
+    #[test]
+    fn another_agents_sandbox_is_asked_about_and_the_defaults_suit_an_older_server() {
+        /// The rules as a server from before `[sandboxes]` reads them.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Older {
+            #[serde(default)]
+            tools: BTreeMap<String, Rule>,
+            network: Network,
+            ask: Waits,
+            sites: Sites,
+            #[serde(default)]
+            lists: BTreeMap<String, Vec<String>>,
+        }
+        let defaults = Rules::defaults();
+        assert_eq!(defaults.sandboxes.made_by_another, Rule::Ask);
+        let Older {
+            tools,
+            network,
+            ask,
+            sites,
+            lists,
+        } = toml::from_str(DEFAULTS).expect("an older server reads the defaults");
+        assert_eq!(
+            (tools, network, ask, sites, lists),
+            (
+                defaults.tools,
+                defaults.network,
+                defaults.ask,
+                defaults.sites,
+                defaults.lists
+            )
+        );
+        let taken_in = DEFAULTS
+            .replace("# [sandboxes]", "[sandboxes]")
+            .replace("# made_by_another = \"ask\"", "made_by_another = \"deny\"");
+        let deny = parse(&taken_in, "a file").unwrap();
+        assert_eq!(
+            deny.sandboxes.made_by_another,
+            Rule::Deny,
+            "the commented lines, taken in"
+        );
+        let empty = parse(&format!("{DEFAULTS}\n[sandboxes]\n"), "a file").unwrap();
+        assert_eq!(empty.sandboxes.made_by_another, Rule::Ask);
+        let misspelled = format!("{DEFAULTS}\n[sandboxes]\nmade_by_other = \"allow\"\n");
+        assert!(parse(&misspelled, "a file").is_err());
     }
 
     #[test]

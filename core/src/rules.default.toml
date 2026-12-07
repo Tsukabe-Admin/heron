@@ -32,13 +32,13 @@ http_only     = ["debian"]                           # pass on http:// only, nev
 # read_tls    = false                                # pass https:// unread in sandboxes made from now on
 
 # A server that many sites share (a content network such as Fastly or Cloudflare) answers for
-# whichever of them the request inside names. Heron reads each https:// request of a Linux
-# sandbox, which trusts a certificate authority of Heron's own (made on this PC, put into no
-# other), and refuses one for another site than its connection was opened for. It reads none of
-# a Windows sandbox, of one made before it read https://, or of one made while read_tls is false:
-# there it sees only the name a connection opens with, so a sandbox that may use https:// with one
-# such site reaches the others on that network. A site in http_only gets no https:// at all: over
-# http:// each request names its site and is checked. apt checks signatures itself.
+# whichever of them the request inside names. Heron reads each https:// request of a "sites"
+# sandbox, Linux or Windows, which trusts a certificate authority of Heron's own (made on this PC,
+# put into no other), and refuses one for another site than its connection was opened for. One
+# made before Heron read https:// is made to trust it at an agent's next call on it. While read_tls
+# is false Heron sees only the name a connection opens with, so a sandbox that may use https://
+# with one such site reaches the others on that network. A site in http_only gets no https:// at
+# all: over http:// each request names its site and is checked. apt checks signatures itself.
 
 [lists]              # a list name stands for all of its sites
 debian = ["deb.debian.org", "security.debian.org"]
@@ -47,3 +47,9 @@ rust   = ["crates.io", "index.crates.io", "static.crates.io", "static.rust-lang.
 node   = ["registry.npmjs.org"]
 github = ["github.com", "api.github.com", "codeload.github.com", "*.githubusercontent.com"]
 windows-background = ["*.msftconnecttest.com", "*.windowsupdate.com", "*.events.data.microsoft.com"]
+
+# [sandboxes]
+# made_by_another = "ask"  # a tool call on a sandbox another agent made: "ask" (while unset),
+#                          # "allow" or "deny". Agents are told apart by the program that runs
+#                          # them; every omp session comes through one omp daemon, so all count
+#                          # as one agent and are never asked about each other's sandboxes.

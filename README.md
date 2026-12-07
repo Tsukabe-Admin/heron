@@ -27,13 +27,18 @@ something, Heron turns its card yellow and tells your desktop.
 - **Sandboxes for agents (optional).** `heron-server` is an MCP server (the way AI agents are
   given extra tools) that hands an agent throwaway Incus machines to run code in, with no network,
   only the web sites you allow, or, after asking you, the whole internet. A container sandbox
-  (`debian-13`) shares this PC's kernel: given a network, its root can hold up this PC's own
-  network settings for minutes. For code you do not trust at all, use the virtual machine,
-  `debian-13-vm`. A Linux sandbox with only the sites you allow trusts a certificate authority
-  Heron makes for that alone (in `~/.local/state/heron/site-filter`, never added to this PC's own
-  list), so that Heron reads each https:// request and lets it reach only the site it was opened
-  for. A Windows sandbox's https:// passes unread: Heron sees only the site's name, and a server
-  that many sites share answers for the others too.
+  (`debian-13`) shares this PC's kernel. Its network is set up from outside before it starts, and
+  nothing in it may configure a network or make one of its own, which could hold up this PC's own
+  network settings for minutes: ping, tcpdump, arping, VPN clients and Docker do not work there,
+  and Chromium needs `--no-sandbox`. For those, and for code you do not trust at all, use the
+  virtual machine, `debian-13-vm`. One small way remains for every sandbox, container or virtual
+  machine: joining multicast groups adds entries to a table of this PC's bridge (at 4,096 the
+  kernel turns that bridge's multicast snooping off). A sandbox with only the sites you allow,
+  Linux or Windows, trusts a certificate authority Heron makes for that alone (in
+  `~/.local/state/heron/site-filter`, never added to this PC's own list), so that Heron reads
+  each https:// request and lets it reach only the site it was opened for. One made before Heron
+  did so is made to trust it at an agent's next call on it; a tool that trusts only certificates
+  it carries itself fails there.
 
 | Dark mode | A sandbox asks to reach a web site |
 | --- | --- |

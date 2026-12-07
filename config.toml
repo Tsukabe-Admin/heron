@@ -20,7 +20,7 @@ stop_after_minutes = 30
 
 # Templates. An AI agent picks one of these by name and cannot change the values.
 [templates.debian-13]
-description = "Debian 13 Linux in a container, root shell. Starts in about 2 seconds. The usual choice. With no network, programs cannot make a network namespace of their own: run Chromium with --no-sandbox (Playwright does), bwrap with --share-net, and ping does not work. A container shares this PC's kernel: given a network, its root can hold up this PC's own network settings for minutes. For code you do not trust at all, use debian-13-vm."
+description = "Debian 13 Linux in a container, root shell. Starts in about 2 seconds. The usual choice. Its network is set up from outside before it starts, and nothing in it can configure a network or make one of its own: ping, tcpdump, arping, VPN clients, Docker and network namespaces do not work; run Chromium with --no-sandbox (Playwright does) and bwrap with --share-net. It shares this PC's kernel. For those programs, and for code you do not trust at all, use debian-13-vm."
 kind = "container"
 image = "images:debian/13"
 # The command line that runs one command from the AI: {secs} is replaced by the time limit
@@ -58,7 +58,7 @@ max_ttl_minutes = 240
 boot_timeout_secs = 120
 
 [templates.windows-11]
-description = "Windows 11 Pro, PowerShell 5.1 with full rights (the SYSTEM account). For Windows builds and tests. Starts in about 30 seconds. With network \"sites\", Heron's site filter passes its https:// unread, seeing only the site each connection opens with: a server that many sites share answers for the others too."
+description = "Windows 11 Pro, PowerShell 5.1 with full rights (the SYSTEM account). For Windows builds and tests. Starts in about 30 seconds. With network \"sites\", Heron's site filter reads its https:// as a Linux sandbox's: Windows trusts Heron's own certificate authority, and C:\\heron\\ca-bundle.pem holds it with the machine's for tools with lists of their own (their variables point there). Git for Windows is set to OpenSSL; curl and cargo do not stop at revocation checks nobody can answer."
 kind = "vm"
 # Not downloaded: built on this machine by windows/build-image.sh from Microsoft's ISO.
 image = "heron-win11"

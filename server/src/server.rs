@@ -9,6 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::{Duration, Instant},
 };
@@ -59,6 +60,13 @@ const WORKING: [&str; 5] = ["exec", "read_file", "write_file", "snapshot", "rest
 const USE_NOTED_WITHIN: Duration = Duration::from_secs(60);
 /// The programs that are an agent's own harness, as the window names its agents.
 const HARNESSES: [&str; 4] = ["omp", "claude", "codex", "opencode"];
+/// What omp's daemon is called among the processes: it starts the MCP servers of every omp
+/// session (see `Harness`).
+const OMP_DAEMON: &str = "omp daemon";
+/// The rule that decides about a call on a sandbox another agent made, as the rules file names it.
+const MADE_BY_ANOTHER: &str = "sandboxes.made_by_another";
+/// The unit of the start times in `/proc`: USER_HZ, which is 100 wherever Linux runs Heron.
+const TICKS_PER_SECOND: u64 = 100;
 
 #[derive(Deserialize, JsonSchema, Default, PartialEq, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
@@ -88,8 +96,8 @@ struct SpawnEnv {
     template: String,
     /// "none" (the default) gives the sandbox no network at all. "sites" lets it reach only the
     /// web sites named in `sites`, by name over http and https (a list marked "http:// only" in
-    /// list_templates over http only), through Heron's site filter: prefer it. In a Linux
-    /// sandbox the filter reads each https request (the sandbox trusts Heron's own certificate
+    /// list_templates over http only), through Heron's site filter: prefer it. There the filter
+    /// reads each https request (the sandbox, Linux or Windows, trusts Heron's own certificate
     /// authority) and passes it on only to the site its connection was opened for. "internet"
     /// lets it reach the whole public internet, but not the local network or other sandboxes;
     /// the user is asked first.
@@ -208,6 +216,23 @@ struct Turn<'a> {
     _file: std::fs::File,
 }
 
+/// An agent as a server can tell one from another: the process above the server that runs the
+/// agent (its harness), by number and by when it started, so that a process given the same
+/// number later is another. Claude Code, Codex and opencode start a server for themselves, so
+/// the harness above it is the agent. omp's daemon starts the servers of every omp session and
+/// passes nothing that tells the sessions apart (each call says only `omp-coding-agent 1.0.0`),
+/// so all omp sessions behind one daemon are one agent here.
+struct Harness {
+    pid: u32,
+    /// What its process is called: `claude`, `omp daemon`.
+    name: String,
+    /// When it started, in seconds since 1970, rounded down.
+    started: u64,
+}
+
+/// Finds the sandbox an env_id names, as Incus describes it. A test's server finds its own.
+type Find = Box<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<incus::Instance>> + Send>> + Send + Sync>;
+
 pub struct Sandbox {
     config: Config,
     tool_router: ToolRouter<Self>,
@@ -215,6 +240,16 @@ pub struct Sandbox {
     session: String,
     /// Which agent this server works for; written on every sandbox it makes.
     origin: incus::Origin,
+    /// That agent as told from others, read once when the server starts: `None` when the
+    /// process above could not be read.
+    harness: Option<Harness>,
+    /// Where a call's sandbox is looked up, to see who made it.
+    find: Find,
+    /// When a process started (`started_at`), to see whether a sandbox's maker still runs.
+    started: fn(u32) -> Option<u64>,
+    /// The sandboxes found to be this agent's own, or nobody's on record, by env_id: who made a
+    /// sandbox does not change, so they are not looked up again.
+    own: Mutex<HashSet<String>>,
     /// This server's spawns take their turns here first, then with every other server's.
     spawning: tokio::sync::Mutex<()>,
     /// The file every server's spawns take turns through: beside the action log, in Heron's
@@ -225,9 +260,13 @@ pub struct Sandbox {
     /// Per-sandbox wake locks, so two parallel calls on the same paused or idle sandbox serialize
     /// without blocking calls on other sandboxes.
     waking: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// The sandboxes this server found pending with nobody at work on them and tried once more:
+    /// each is tried once, and after that only told about.
+    retried: Mutex<HashSet<String>>,
     /// The user's rules, read again whenever the file changes.
     rules: Mutex<rules::Watched>,
-    /// What the user allowed for the rest of this session, by `grant_key`.
+    /// What the user allowed for the rest of this session: by `grant_key`, and as `use of
+    /// <env_id>` a sandbox another agent made (`made_by_another`).
     grants: Mutex<HashSet<String>>,
     /// Where this server asks the user; its socket is opened at the first question.
     place: asks::Place,
@@ -323,6 +362,7 @@ impl Sandbox {
 impl ServerHandler for Sandbox {
     /// Puts every tool call in the action log: once before it runs, once when it ends.
     /// A call that cannot be logged is refused; so is one the user's rules refuse.
+    /// The log is the one this server's questions go into (`place`): the user's own.
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -339,7 +379,14 @@ impl ServerHandler for Sandbox {
             .and_then(|arguments| arguments.get("env_id"))
             .and_then(|id| id.as_str())
             .map(str::to_owned);
-        let call_id = match audit::call(&self.session, client.as_deref(), &tool, request.arguments.as_ref()) {
+        let logged = audit::call_at(
+            &self.place.log,
+            &self.session,
+            client.as_deref(),
+            &tool,
+            request.arguments.as_ref(),
+        );
+        let call_id = match logged {
             Ok(call_id) => call_id,
             Err(error) => {
                 let refusal = format!("refused: the action log could not be written, so nothing was done ({error:#})");
@@ -401,7 +448,7 @@ impl ServerHandler for Sandbox {
             }
             (true, _) => first_line,
         };
-        if let Err(error) = audit::result(&call_id, &tool, env_id, ok, millis, summary) {
+        if let Err(error) = audit::result_at(&self.place.log, &call_id, &tool, env_id, ok, millis, summary) {
             eprintln!("{error:#}");
         }
         outcome
@@ -640,17 +687,127 @@ fn said_no(wish: &str, note: Option<&str>) -> String {
     }
 }
 
+/// The programs in a list of them as `incus::Origin` writes it, nearest first:
+/// `40001:omp,39990:bash`.
+fn programs(list: &str) -> impl Iterator<Item = (u32, &str)> {
+    list.split(',').filter_map(|entry| {
+        let (pid, name) = entry.split_once(':')?;
+        Some((pid.parse().ok()?, name))
+    })
+}
+
+/// Of the programs above a server, nearest first, the one that is its agent: the nearest
+/// harness (past a shell or `npx` between it and the server) or omp's daemon; else the server's
+/// parent. The programs above that one may end without changing it: the daemon goes on when the
+/// omp session that started it is closed.
+fn harness_of<'a>(programs: impl Iterator<Item = (u32, &'a str)>) -> Option<(u32, &'a str)> {
+    let mut parent = None;
+    for (pid, name) in programs {
+        if name == OMP_DAEMON || HARNESSES.contains(&name) {
+            return Some((pid, name));
+        }
+        parent.get_or_insert((pid, name));
+    }
+    parent
+}
+
+/// The agent of the server whose programs above it are `origin`'s.
+fn harness(origin: &incus::Origin) -> Option<Harness> {
+    let (pid, name) = harness_of(programs(origin.ancestors()))?;
+    Some(Harness {
+        pid,
+        name: name.to_owned(),
+        started: started_at(pid)?,
+    })
+}
+
+/// When the process `pid` started, in seconds since 1970, rounded down: the ticks after boot
+/// that `/proc/<pid>/stat` says, after the boot time that `/proc/stat` says.
+fn started_at(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name may itself hold spaces and brackets, so it ends at the last bracket. The start
+    // time is the 22nd field: the 20th after the name.
+    let ticks: u64 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
+    let system = std::fs::read_to_string("/proc/stat").ok()?;
+    let booted: u64 = system
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(booted + ticks / TICKS_PER_SECOND)
+}
+
+/// A process in words for a question: `claude (process 4000)`.
+fn named(pid: u32, name: &str) -> String {
+    format!("{} (process {pid})", cut(name, MAX_SHOWN_CHARS))
+}
+
+/// Who made `sandbox`, in words, when another agent than `harness` (this server's) did. `None`
+/// when this one did, or when nobody is on record: one made before Heron kept who made it.
+/// `started` says when a process with a number started. The agent that made it was running when
+/// Incus made it, so a process with its number that started later is another, given the number
+/// after that one ended. There is one omp daemon for a user at a time, and its sessions cannot be
+/// told apart: what one that no longer runs made counts as made by the one that runs now.
+fn made_by_another(
+    harness: Option<&Harness>,
+    sandbox: &incus::Instance,
+    started: fn(u32) -> Option<u64>,
+) -> Option<String> {
+    let (pid, name) = harness_of(sandbox.started_by())?;
+    let made = sandbox.created_at();
+    let still_runs = started(pid).is_some_and(|at| made.is_none_or(|made| at <= made));
+    let same = harness.is_some_and(|harness| {
+        let this = harness.pid == pid && made.is_some_and(|made| harness.started <= made);
+        let daemon_before = harness.name == OMP_DAEMON && name == OMP_DAEMON && !still_runs;
+        this || daemon_before
+    });
+    let runs = match still_runs {
+        true => "still running",
+        false => "no longer running",
+    };
+    (!same).then(|| format!("{} (process {pid}, {runs})", cut(name, MAX_SHOWN_CHARS)))
+}
+
+/// What a call of `tool` with `arguments` does in its sandbox, in words after "asks to": "run
+/// make test", "read /etc/hosts".
+fn doing(tool: &str, arguments: Option<&Map<String, Value>>) -> String {
+    let text = |name: &str| {
+        arguments
+            .and_then(|arguments| arguments.get(name))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+    let shown = |name: &str| cut(text(name), MAX_SHOWN_CHARS);
+    match tool {
+        // Its start, and how much more there is: the rest is no less what runs.
+        "exec" => format!("run {}", audit::shorten(text("command"), MAX_SHOWN_CHARS)),
+        "read_file" => format!("read {}", shown("path")),
+        "write_file" => format!("write {}", shown("path")),
+        "snapshot" => format!("take a snapshot of it named {}", shown("name")),
+        "restore" => format!("roll it back to its snapshot {}", shown("name")),
+        "destroy" => "delete it with all its snapshots".to_owned(),
+        _ => format!("use {}", cut(tool, MAX_SHOWN_CHARS)),
+    }
+}
+
 impl Sandbox {
     pub fn new(config: Config, rules: rules::Watched, place: asks::Place) -> Result<Self> {
+        let origin = incus::Origin::of_this_process();
         Ok(Self {
             config,
             tool_router: Self::tool_router(),
             session: heron_core::random_hex(8)?,
-            origin: incus::Origin::of_this_process(),
+            harness: harness(&origin),
+            origin,
+            find: Box::new(|env_id| Box::pin(async move { incus::instance(&env_id).await })),
+            started: started_at,
+            own: Mutex::new(HashSet::new()),
             spawning: tokio::sync::Mutex::new(()),
             turns: place.log.with_file_name("spawn.lock"),
             snapshotting: tokio::sync::Mutex::new(()),
             waking: Mutex::new(HashMap::new()),
+            retried: Mutex::new(HashSet::new()),
             rules: Mutex::new(rules),
             grants: Mutex::new(HashSet::new()),
             place,
@@ -668,7 +825,8 @@ impl Sandbox {
     /// What the user's rules let the call of `tool` with `arguments` do. `Err` holds the refusal
     /// the agent reads. A call the rules ask about waits for the user's answer in Heron's
     /// window, until the wait is over or `withdrawn` is ready: the client cancelled the call or
-    /// went away. `progress` is told every 30 seconds while it waits.
+    /// went away. `progress` is told every 30 seconds while it waits. A call on a sandbox another
+    /// agent made is asked about first (`made_by_another`), unless the tool's own rule refuses it.
     async fn gate(
         &self,
         tool: &str,
@@ -676,33 +834,104 @@ impl Sandbox {
         call_id: &str,
         client: Option<&str>,
         withdrawn: impl Future<Output = ()>,
-        progress: impl FnMut(Duration),
+        mut progress: impl FnMut(Duration),
     ) -> Result<(), String> {
         let rules = lock(&self.rules)
             .current()
             .map_err(|mistake| format!("refused: {mistake}; nothing was done. Ask the user to fix it."))?;
         let verdict = rules.tool(tool, arguments);
-        match verdict.rule {
-            Rule::Allow => return Ok(()),
-            Rule::Ask => {}
-            Rule::Deny => {
-                let file = rules::shown(lock(&self.rules).path());
-                return Err(format!(
-                    "refused: the user's rules in Heron do not let agents {}. Nothing was done. If you need \
-                     it, ask the user to allow it in Heron's rules ({file}).",
-                    deed(tool, &verdict)
-                ));
+        if verdict.rule == Rule::Deny {
+            let file = rules::shown(lock(&self.rules).path());
+            return Err(format!(
+                "refused: the user's rules in Heron do not let agents {}. Nothing was done. If you need \
+                 it, ask the user to allow it in Heron's rules ({file}).",
+                deed(tool, &verdict)
+            ));
+        }
+        let wait = rules.ask.wait();
+        let mut withdrawn = std::pin::pin!(withdrawn);
+        let env_id = arguments
+            .and_then(|arguments| arguments.get("env_id"))
+            .and_then(Value::as_str);
+        if let Some(env_id) = env_id {
+            // One answer covers the sandbox, whatever the tool.
+            let grant = format!("use of {env_id}");
+            let made_by = self
+                .made_by_another(rules.sandboxes.made_by_another, env_id, &grant)
+                .await?;
+            if let Some(made_by) = made_by {
+                let question = self.question_on_anothers(tool, arguments, call_id, client, &made_by, wait);
+                let wish = format!("using {}, which another agent made", cut(env_id, MAX_SHOWN_CHARS));
+                if self
+                    .ask(question, &wish, wait, withdrawn.as_mut(), &mut progress)
+                    .await?
+                {
+                    lock(&self.grants).insert(grant);
+                }
             }
+        }
+        if verdict.rule == Rule::Allow {
+            return Ok(());
         }
         let grant = grant_key(tool, arguments, &verdict);
         if lock(&self.grants).contains(&grant) {
             return Ok(());
         }
-        let wait = rules.ask.wait();
+        let question = self.question(tool, arguments, call_id, client, &verdict, wait);
+        if self
+            .ask(question, &wish(tool, &verdict), wait, withdrawn, progress)
+            .await?
+        {
+            lock(&self.grants).insert(grant);
+        }
+        Ok(())
+    }
+
+    /// Who made the sandbox `env_id`, in words, when it was another agent than this server's and
+    /// `rule` (`[sandboxes].made_by_another`) asks about that; `None` when there is nothing to
+    /// ask: it is this agent's own, or the user allowed this server that sandbox already
+    /// (`grant`). `Err` holds the refusal the agent reads: the rule refuses, or the sandbox could
+    /// not be looked up (and the call would have failed there too).
+    async fn made_by_another(&self, rule: Rule, env_id: &str, grant: &str) -> Result<Option<String>, String> {
+        // Under "deny" no answer of the user's lets a call through.
+        if rule == Rule::Allow
+            || lock(&self.own).contains(env_id)
+            || (rule == Rule::Ask && lock(&self.grants).contains(grant))
+        {
+            return Ok(None);
+        }
+        let sandbox = (self.find)(env_id.to_owned())
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let Some(made_by) = made_by_another(self.harness.as_ref(), &sandbox, self.started) else {
+            lock(&self.own).insert(env_id.to_owned());
+            return Ok(None);
+        };
+        if rule == Rule::Deny {
+            let file = rules::shown(lock(&self.rules).path());
+            return Err(format!(
+                "refused: {env_id} was made by another agent, {made_by}, and the user's rules in Heron do not \
+                 let an agent use another's sandbox. Nothing was done. Spawn a sandbox of your own, or ask \
+                 the user to allow it in Heron's rules ({file})."
+            ));
+        }
+        Ok(Some(made_by))
+    }
+
+    /// Asks the user `question`, until the wait is over or `withdrawn` is ready. `Ok` once they
+    /// said yes, with whether for the rest of this session; else the refusal the agent reads,
+    /// which names `wish`, what it wanted, when they said no.
+    async fn ask(
+        &self,
+        question: Result<Question>,
+        wish: &str,
+        wait: Duration,
+        withdrawn: impl Future<Output = ()>,
+        progress: impl FnMut(Duration),
+    ) -> Result<bool, String> {
         let could_not =
             |error: anyhow::Error| format!("refused: the user could not be asked ({error:#}), so nothing was done.");
         let socket = self.socket();
-        let question = self.question(tool, arguments, call_id, client, &verdict, wait);
         let desk = self
             .desk
             .get_or_try_init(|| asks::Desk::open(self.place.clone(), &socket))
@@ -713,12 +942,9 @@ impl Sandbox {
             .await
             .map_err(could_not)?;
         match outcome {
-            Outcome::Answered(Given { choice, .. }) if choice == "allow" => Ok(()),
-            Outcome::Answered(Given { choice, .. }) if choice == "allow-session" => {
-                lock(&self.grants).insert(grant);
-                Ok(())
-            }
-            Outcome::Answered(Given { note, .. }) => Err(said_no(&wish(tool, &verdict), note.as_deref())),
+            Outcome::Answered(Given { choice, .. }) if choice == "allow" => Ok(false),
+            Outcome::Answered(Given { choice, .. }) if choice == "allow-session" => Ok(true),
+            Outcome::Answered(Given { note, .. }) => Err(said_no(wish, note.as_deref())),
             Outcome::TimedOut => Err(format!(
                 "refused: the user did not answer within {} minutes (they may be away), so nothing was done. \
                  Carry on without it, or try again later.",
@@ -849,6 +1075,41 @@ impl Sandbox {
         if serde_json::to_vec_pretty(&question).is_ok_and(|bytes| bytes.len() > MAX_QUESTION_BYTES) {
             question.detail = cut(&question.detail, 4096);
         }
+        Ok(question)
+    }
+
+    /// The question about the call of `tool` with `arguments` on a sandbox that `made_by`, another
+    /// agent, made: which sandbox, who made it and who asks. "Allow for this session" lets this
+    /// server use that sandbox with every tool.
+    fn question_on_anothers(
+        &self,
+        tool: &str,
+        arguments: Option<&Map<String, Value>>,
+        call_id: &str,
+        client: Option<&str>,
+        made_by: &str,
+        wait: Duration,
+    ) -> Result<Question> {
+        let verdict = Verdict {
+            rule: Rule::Ask,
+            by: MADE_BY_ANOTHER.to_owned(),
+            new_sites: Vec::new(),
+        };
+        let mut question = self.question(tool, arguments, call_id, client, &verdict, wait)?;
+        let env = question.about.env_id.clone().unwrap_or_default();
+        let asker = self.harness.as_ref().map_or_else(
+            || "an agent whose program Heron could not read".to_owned(),
+            |harness| named(harness.pid, &harness.name),
+        );
+        let asked_by = client
+            .map(|client| format!(" Asked by {}.", cut(client, MAX_SHOWN_CHARS)))
+            .unwrap_or_default();
+        question.title = format!("Let an agent use {env}, which another agent made?");
+        question.detail = format!(
+            "{env} was made by {made_by}, and {asker} asks to {}.{asked_by}",
+            doing(tool, arguments)
+        );
+        question.choices[1] = Choice::new("allow-session", "Allow on this sandbox for this session");
         Ok(question)
     }
 
@@ -1129,7 +1390,7 @@ impl Sandbox {
         }
         // A sandbox whose HTTPS is to be read trusts the very authority the running filter signs
         // with: its certificate comes from the filter, and is never made here.
-        let certificate = match reads_https(network, template, &self.rules()?) {
+        let certificate = match reads_https(network, &self.rules()?) {
             false => None,
             true => Some(proxy::certificate().await.context(
                 "sites-only network is not available: Heron's site filter is not running or has no certificate \
@@ -1139,6 +1400,12 @@ impl Sandbox {
 
         let id = incus::new_env_id(name)?;
         let expires_at = incus::now() + u64::from(ttl) * 60;
+        // Until it trusts Heron's authority it is pending, and its own lock, held meanwhile, tells
+        // a call on it that someone is at work on it.
+        let _converting = match certificate.is_some() {
+            true => hold_converting(self.trust_lock(&id), true).await?,
+            false => None,
+        };
         let making = incus::Making {
             template_name: name,
             template,
@@ -1149,7 +1416,7 @@ impl Sandbox {
             origin: &self.origin,
             reads_https: certificate.is_some(),
         };
-        let (id_ref, certificate) = (&id, certificate.as_deref());
+        let (id_ref, certificate, windows) = (&id, certificate.as_deref(), runs_windows(template));
         launch_and_wait_with_cancel(
             cancel,
             || async {
@@ -1168,7 +1435,7 @@ impl Sandbox {
             move || {
                 ready_and_trusted(
                     incus::wait_ready(id_ref, template, network.of_incus()),
-                    certificate.map(|certificate| incus::trust_site_filter(id_ref, certificate)),
+                    certificate.map(|certificate| incus::trust_site_filter(id_ref, certificate, windows)),
                 )
             },
             || incus::delete(&id),
@@ -1250,11 +1517,27 @@ impl Sandbox {
         let instance = incus::instance(env_id).await?;
         let template = self.template_of(&instance)?;
         incus::snapshot_restore(env_id, name).await?;
-        if instance.is_running() {
-            // Incus restarts the sandbox as part of the restore.
-            incus::wait_ready(env_id, template, instance.network()).await?;
+        let restored = format!("restored {env_id} to snapshot {name}");
+        if !instance.is_running() {
+            return Ok(restored);
         }
-        Ok(format!("restored {env_id} to snapshot {name}"))
+        // Incus restarts the sandbox itself as part of the restore: it boots with the mark of its
+        // snapshot. One of a sandbox from before the site filter read HTTPS has none and passes
+        // its HTTPS unread until it is marked pending here, a moment later; a connection it opens
+        // in that moment stays unread for its life. It is made to trust Heron's authority once
+        // it is up.
+        let ready = incus::wait_ready(env_id, template, instance.network());
+        let note = match instance.network() {
+            incus::Network::Sites => self.read_from_now(env_id, true, ready).await?,
+            _ => {
+                ready.await?;
+                None
+            }
+        };
+        Ok(match note {
+            Some(note) => format!("{restored}\n--- note ---\n{note}"),
+            None => restored,
+        })
     }
 
     fn template_of(&self, instance: &incus::Instance) -> Result<&Template> {
@@ -1290,6 +1573,12 @@ impl Sandbox {
         })
     }
 
+    /// The lock of the sandbox `env_id` that whoever makes it trust Heron's authority holds:
+    /// beside the action log.
+    fn trust_lock(&self, env_id: &str) -> PathBuf {
+        self.turns.with_file_name(TRUST_FOLDER).join(format!("{env_id}.lock"))
+    }
+
     fn wake_lock(&self, env_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = lock(&self.waking);
         map.retain(|_, weak| weak.strong_count() > 0);
@@ -1308,42 +1597,122 @@ impl Sandbox {
     async fn wake(&self, env_id: &str) -> Result<Option<String>> {
         let wake_lock = self.wake_lock(env_id);
         let _waking = wake_lock.lock().await;
-        // Any agent of this user may act on any sandbox, another agent's too: who made one is kept
-        // on it (`started_by`) but not checked. A server sees only the programs above it, and they
-        // do not tell one agent's session from another's (one `omp daemon` starts the servers of
-        // all omp sessions); that needs an id for each session, from the harness.
         let instance = incus::instance(env_id).await?;
-        if instance.is_paused() {
+        let woke = if instance.is_paused() {
             incus::resume(env_id).await?;
-            return Ok(Some(format!(
+            Some(format!(
                 "{env_id} was paused; it was resumed for this call, and what runs in it carries on where it was."
-            )));
-        }
-        match instance.rest() {
-            Some(Rest::ByYou) => bail!(
-                "{env_id} was stopped by the user from Heron's window. Its files are kept, but it stays stopped \
-                 until the user starts it again: ask them to, or spawn a new sandbox."
-            ),
-            Some(Rest::Idle(minutes)) => {
-                let template = self.template_of(&instance)?;
-                incus::start(env_id).await?;
-                incus::wait_ready(env_id, template, instance.network()).await?;
-                Ok(Some(format!(
-                    "{env_id} had been stopped after {minutes} minutes without use, to free memory on this PC, and \
-                     was started again for this call. Its files are kept, but programs that were running in it, \
-                     such as servers or jobs in the background, were stopped: start them again if you need them."
-                )))
-            }
-            None => {
-                let noted = instance
-                    .used_at()
-                    .is_some_and(|at| incus::now() < at + USE_NOTED_WITHIN.as_secs());
-                if instance.is_running() && !noted {
-                    incus::mark_used(env_id).await?;
+            ))
+        } else {
+            match instance.rest() {
+                Some(Rest::ByYou) => bail!(
+                    "{env_id} was stopped by the user from Heron's window. Its files are kept, but it stays stopped \
+                     until the user starts it again: ask them to, or spawn a new sandbox."
+                ),
+                Some(Rest::Idle(minutes)) => {
+                    let template = self.template_of(&instance)?;
+                    incus::start(env_id).await?;
+                    incus::wait_ready(env_id, template, instance.network()).await?;
+                    Some(format!(
+                        "{env_id} had been stopped after {minutes} minutes without use, to free memory on this PC, \
+                         and was started again for this call. Its files are kept, but programs that were running \
+                         in it, such as servers or jobs in the background, were stopped: start them again if you \
+                         need them."
+                    ))
                 }
-                Ok(None)
+                None => {
+                    let noted = instance
+                        .used_at()
+                        .is_some_and(|at| incus::now() < at + USE_NOTED_WITHIN.as_secs());
+                    if instance.is_running() && !noted {
+                        incus::mark_used(env_id).await?;
+                    }
+                    None
+                }
             }
+        };
+        // One made before the site filter read HTTPS is brought up to date at its first call
+        // since, and one left pending is told about.
+        let read = match instance.network() == incus::Network::Sites {
+            true if instance.https_unmarked() => self.read_from_now(env_id, true, async { Ok(()) }).await?,
+            true if instance.https() == incus::Https::Pending => {
+                self.read_from_now(env_id, false, async { Ok(()) }).await?
+            }
+            _ => None,
+        };
+        let notes: Vec<String> = [woke, read].into_iter().flatten().collect();
+        Ok((!notes.is_empty()).then(|| notes.join("\n")))
+    }
+
+    /// Brings the HTTPS of the "sites" sandbox `env_id` up to date at an agent's call on it.
+    /// One with no mark (made before the site filter read HTTPS, or restored to a snapshot of
+    /// one) passes its HTTPS unread; while the rules say to read it, it is marked pending, which
+    /// refuses its HTTPS, and once `ready` (one just restored is still starting; a woken one is
+    /// up before the mark) it is made to trust Heron's authority as a new one is. A connection it
+    /// opened before the mark goes on unread for its life. One found pending with nobody at work
+    /// on it (its lock is free: a try that failed, or a server that ended midway) is tried once
+    /// more by this server, and after that told about at every call. `wait`: wait for whoever is
+    /// at work on it. The window's Restore and Start do none of this: the next call does. What
+    /// the agent is to be told, if anything.
+    async fn read_from_now(
+        &self,
+        env_id: &str,
+        wait: bool,
+        ready: impl Future<Output = Result<()>>,
+    ) -> Result<Option<String>> {
+        // The certificate the running filter signs with: none while it does not run, and then
+        // nothing passes at all.
+        let certificate = match self.rules().is_ok_and(|rules| rules.sites.read_tls) {
+            true => proxy::certificate().await,
+            false => None,
+        };
+        let may_retry = !lock(&self.retried).contains(env_id);
+        let path = self.trust_lock(env_id);
+        let reading = read_from_now_with(
+            async || hold_converting(path, wait).await,
+            certificate.as_deref(),
+            may_retry,
+            async || incus::instance(env_id).await,
+            async || incus::mark_pending(env_id).await,
+            ready,
+            async |certificate: &str, windows| incus::trust_site_filter(env_id, certificate, windows).await,
+        )
+        .await?;
+        if let Some(Reading::Retried(_)) = reading {
+            lock(&self.retried).insert(env_id.to_owned());
         }
+        if let Some(Reading::Converted(Ok(())) | Reading::Retried(Ok(()))) = reading {
+            // The call goes on in it at once, and the filter refuses its HTTPS for as long as it
+            // still sees it pending.
+            tokio::time::sleep(FILTER_CATCHES_UP).await;
+        }
+        let unread = "passed its https:// unread, as it was made before Heron's site filter read it (or restored to \
+                      a snapshot of then)";
+        let read = "the filter reads each https:// request and passes it on only to the site its connection was \
+                    opened for";
+        let refused = |why: String| {
+            format!(
+                "{env_id}'s https:// is refused: Heron's certificate authority could not be put into it{why}, and the \
+                 site filter passes no https:// unread. http:// to its sites still works; for https://, spawn a new \
+                 sandbox."
+            )
+        };
+        Ok(reading.map(|reading| match reading {
+            Reading::Converted(Ok(())) => format!(
+                "{env_id} {unread}. It now trusts Heron's own certificate authority, and {read}. A program already \
+                 running in it that carries its own list of authorities trusts it once started again."
+            ),
+            Reading::Converted(Err(error)) => format!(
+                "{env_id} {unread}, and could not be made to trust Heron's certificate authority ({error}). Its \
+                 https:// is refused from now on; http:// to its sites still works. Spawn a new sandbox for https://."
+            ),
+            Reading::Retried(Ok(())) => format!(
+                "{env_id}'s https:// had been refused: Heron's certificate authority could not be put into it \
+                 before. It is in now, and {read}."
+            ),
+            Reading::Retried(Err(error)) => refused(format!(" ({error})")),
+            Reading::Refused => refused(String::new()),
+        }))
     }
 
     async fn describe_envs(&self) -> Result<String> {
@@ -1468,11 +1837,144 @@ async fn ready_and_trusted(
     Ok(())
 }
 
-/// Whether the site filter is to read a new sandbox's HTTPS: one with network "sites" whose guest
-/// Heron can make trust its certificate authority (a Linux one, whose commands run in a POSIX
-/// shell; not Windows), while the rules say so (`[sites].read_tls`).
-fn reads_https(network: Network, template: &Template, rules: &Rules) -> bool {
-    network == Network::Sites && template.command_as == CommandAs::Plain && rules.sites.read_tls
+/// Whether the site filter is to read a new sandbox's HTTPS: one with network "sites", while the
+/// rules say so (`[sites].read_tls`).
+fn reads_https(network: Network, rules: &Rules) -> bool {
+    network == Network::Sites && rules.sites.read_tls
+}
+
+/// Whether a sandbox made from `template` runs Windows: its commands go to PowerShell.
+fn runs_windows(template: &Template) -> bool {
+    template.command_as == CommandAs::PowershellBase64
+}
+
+/// The folder of the sandboxes' own locks, beside the action log: whoever makes a sandbox trust
+/// Heron's authority holds its lock, `<env_id>.lock`, for as long as it is at it.
+const TRUST_FOLDER: &str = "trust";
+
+/// How long the site filter may go on seeing a sandbox as it was marked before: it looks the
+/// sandboxes up again when Incus says one changed, and at a connection of one it sees pending,
+/// at most once a second (`LOOK_AT_MOST` in `proxy`); a look itself takes a moment. Its socket
+/// says nothing of how it sees a sandbox, so the server waits this long rather than ask.
+const FILTER_CATCHES_UP: Duration = Duration::from_millis(1500);
+
+/// What a call did about a "sites" sandbox's HTTPS: see `Sandbox::read_from_now`.
+#[derive(Debug, PartialEq)]
+enum Reading {
+    /// It had no mark: it was marked pending and made to trust the authority, as said.
+    Converted(Result<(), String>),
+    /// It was pending with nobody at work on it: it was made to trust the authority, as said.
+    Retried(Result<(), String>),
+    /// It is pending with nobody at work on it, and is not tried: this server tried once, or the
+    /// rules or the filter read no HTTPS now.
+    Refused,
+}
+
+/// What `Sandbox::read_from_now` does, with `hold`, which takes the sandbox's own lock (none when
+/// someone holds it and is not waited for); `look`, which reads the sandbox as Incus has it now;
+/// `mark`, which marks it pending; and `trust`, which has it trust `certificate`, in Windows when
+/// told so, and marks it read. `certificate` is none while the rules or the filter read no HTTPS;
+/// `may_retry`: this server has not tried a pending one again yet. `Err` only when `ready` fails.
+async fn read_from_now_with<Held>(
+    hold: impl AsyncFnOnce() -> Result<Option<Held>>,
+    certificate: Option<&str>,
+    may_retry: bool,
+    look: impl AsyncFnOnce() -> Result<incus::Instance>,
+    mark: impl AsyncFnOnce() -> Result<()>,
+    ready: impl Future<Output = Result<()>>,
+    trust: impl AsyncFnOnce(&str, bool) -> Result<()>,
+) -> Result<Option<Reading>> {
+    enum Found<'a> {
+        Unmarked(&'a str),
+        Pending,
+    }
+    // Under the sandbox's lock, kept to the end, so that no other call, of this server or
+    // another, is at work on it meanwhile. One that cannot be read or marked stays as it was,
+    // and the call goes on.
+    let found = async {
+        let Some(held) = hold().await? else {
+            return Ok(None);
+        };
+        let sandbox = look().await?;
+        let found = match sandbox.is_running() && sandbox.network() == incus::Network::Sites {
+            true if sandbox.https_unmarked() => certificate.map(Found::Unmarked),
+            true if sandbox.https() == incus::Https::Pending => Some(Found::Pending),
+            _ => None,
+        };
+        if let Some(Found::Unmarked(_)) = found {
+            mark().await?;
+        }
+        anyhow::Ok(found.map(|found| (held, found, sandbox.is_windows())))
+    }
+    .await
+    .unwrap_or_else(|error| {
+        eprintln!("could not bring a sandbox's https:// up to date: {error:#}");
+        None
+    });
+    let ready = ready.await;
+    let Some((_held, found, windows)) = found else {
+        return ready.map(|()| None);
+    };
+    let trusted = async |certificate: &str| trust(certificate, windows).await.map_err(|error| format!("{error:#}"));
+    Ok(Some(match found {
+        Found::Unmarked(certificate) => {
+            ready.context(
+                "it could not be made to trust Heron's certificate authority, so its https:// is refused from now on",
+            )?;
+            Reading::Converted(trusted(certificate).await)
+        }
+        Found::Pending => {
+            ready?;
+            match certificate.filter(|_| may_retry) {
+                Some(certificate) => Reading::Retried(trusted(certificate).await),
+                None => Reading::Refused,
+            }
+        }
+    }))
+}
+
+/// A sandbox's own lock, held by whoever makes it trust Heron's authority. Its file goes as it is
+/// let go: none is left behind for every sandbox ever made.
+struct Converting {
+    path: PathBuf,
+    _file: std::fs::File,
+}
+
+impl Drop for Converting {
+    fn drop(&mut self) {
+        // Before the file closes, which lets the lock go: whoever waited on it then finds it gone.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Takes the lock at `path`, a sandbox's own; when someone holds it, waits for them when `wait`
+/// says so, else gives none. A call cancelled while it waits leaves the wait to this thread,
+/// which lets the lock go as soon as it has it.
+async fn hold_converting(path: PathBuf, wait: bool) -> Result<Option<Converting>> {
+    let shown = path.display().to_string();
+    tokio::task::spawn_blocking(move || {
+        use std::os::unix::fs::MetadataExt;
+        loop {
+            let file = asks::open_lock(&path)?;
+            if wait {
+                file.lock()?;
+            } else if let Err(error) = file.try_lock() {
+                return match error {
+                    std::fs::TryLockError::WouldBlock => Ok(None),
+                    std::fs::TryLockError::Error(error) => Err(error),
+                };
+            }
+            // One who held it before removed its file as they let it go: a lock on a file no
+            // longer at `path` keeps nobody out, so it is taken again, on the file there now.
+            let held = file.metadata()?;
+            if std::fs::metadata(&path).is_ok_and(|there| there.dev() == held.dev() && there.ino() == held.ino()) {
+                return Ok(Some(Converting { path, _file: file }));
+            }
+        }
+    })
+    .await
+    .context("could not wait for a sandbox's lock")?
+    .with_context(|| format!("could not lock {shown}"))
 }
 
 fn validate_exec(request: &Exec) -> Result<u32> {
@@ -1635,21 +2137,314 @@ mod tests {
     }
 
     #[test]
-    fn https_is_read_in_a_new_linux_sites_sandbox_only_while_the_rules_say_so() {
+    fn https_is_read_in_a_new_sites_sandbox_of_linux_or_windows_only_while_the_rules_say_so() {
         let config = Config::load().unwrap();
         let (defaults, mut off) = (Rules::defaults(), Rules::defaults());
         off.sites.read_tls = false;
-        let reads =
-            |network, template: &str, rules: &Rules| reads_https(network, config.template(template).unwrap(), rules);
-        assert!(reads(Network::Sites, "debian-13", &defaults));
-        assert!(reads(Network::Sites, "debian-13-vm", &defaults));
-        assert!(
-            !reads(Network::Sites, "windows-11", &defaults),
-            "Windows is passed unread"
+        assert!(reads_https(Network::Sites, &defaults));
+        assert!(!reads_https(Network::Sites, &off), "the switch is off");
+        assert!(!reads_https(Network::Internet, &defaults));
+        assert!(!reads_https(Network::None, &defaults));
+        let windows = |template: &str| runs_windows(config.template(template).unwrap());
+        assert!(windows("windows-11"), "Windows gets the Windows steps");
+        assert!(!windows("debian-13") && !windows("debian-13-vm"));
+    }
+
+    /// One sandbox in a stand-in for Incus, as `read_from_now_with` sees it, and what was done to
+    /// it, in order.
+    struct Held {
+        instance: Mutex<Value>,
+        done: Mutex<Vec<String>>,
+    }
+
+    /// What a call finds besides the sandbox, for `Held::read`.
+    struct Call {
+        /// It waits for whoever is at work on the sandbox, as a call on one with no mark does.
+        wait: bool,
+        certificate: Option<&'static str>,
+        may_retry: bool,
+        /// Whether the guest comes up.
+        ready: Result<()>,
+        /// Whether the guest takes the certificate.
+        takes: bool,
+        /// How long a look at the sandbox takes.
+        pause: Duration,
+    }
+
+    impl Call {
+        fn plain() -> Self {
+            Self {
+                wait: true,
+                certificate: Some("PEM"),
+                may_retry: true,
+                ready: Ok(()),
+                takes: true,
+                pause: Duration::ZERO,
+            }
+        }
+    }
+
+    impl Held {
+        /// A running sandbox with `network`, whose image runs `os`, marked `tls` (none: unmarked).
+        fn new(network: &str, os: &str, tls: Option<&str>) -> Self {
+            let mut config = json!({"user.heron.network": network, "image.os": os});
+            if let Some(tls) = tls {
+                config["user.heron.tls"] = json!(tls);
+            }
+            let instance = json!({"name": "debian-13-ab12cd", "status": "Running", "config": config});
+            Self {
+                instance: Mutex::new(instance),
+                done: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn tls(&self) -> Option<String> {
+            let instance = lock(&self.instance);
+            instance["config"]["user.heron.tls"].as_str().map(str::to_owned)
+        }
+
+        /// `read_from_now_with` on it, with its own lock at `path`.
+        async fn read(&self, path: &Path, call: Call) -> Result<Option<Reading>, String> {
+            let note = |what: String| lock(&self.done).push(what);
+            let Call {
+                wait,
+                certificate,
+                may_retry,
+                ready,
+                takes,
+                pause,
+            } = call;
+            read_from_now_with(
+                async || hold_converting(path.to_owned(), wait).await,
+                certificate,
+                may_retry,
+                async || {
+                    note("look".to_owned());
+                    let instance = lock(&self.instance).clone();
+                    tokio::time::sleep(pause).await;
+                    Ok(rmcp::serde_json::from_value(instance).unwrap())
+                },
+                async || {
+                    note("pending".to_owned());
+                    lock(&self.instance)["config"]["user.heron.tls"] = json!("pending");
+                    Ok(())
+                },
+                async {
+                    note("ready".to_owned());
+                    ready
+                },
+                async |certificate: &str, windows| {
+                    note(format!("trust {certificate} windows={windows}"));
+                    if !takes {
+                        bail!("it did not take Heron's certificate: refused");
+                    }
+                    lock(&self.instance)["config"]["user.heron.tls"] = json!("read");
+                    Ok(())
+                },
+            )
+            .await
+            .map_err(|error| format!("{error:#}"))
+        }
+
+        fn done(&self) -> Vec<String> {
+            std::mem::take(&mut lock(&self.done))
+        }
+    }
+
+    /// A "sites" sandbox with no mark, made before the site filter read HTTPS, Linux or Windows,
+    /// is marked pending, made to trust the authority and read at its next call, and only once.
+    #[tokio::test]
+    async fn a_sandbox_with_no_mark_is_made_to_trust_the_filter_once() {
+        let path = folder().join("debian-13-ab12cd.lock");
+        for (os, windows) in [("Debian", false), ("Windows 11", true)] {
+            let held = Held::new("sites", os, None);
+            assert_eq!(
+                held.read(&path, Call::plain()).await,
+                Ok(Some(Reading::Converted(Ok(()))))
+            );
+            let trust = format!("trust PEM windows={windows}");
+            assert_eq!(held.done(), ["look", "pending", "ready", trust.as_str()]);
+            assert_eq!(held.tls().as_deref(), Some("read"));
+            assert_eq!(held.read(&path, Call::plain()).await, Ok(None));
+            assert_eq!(held.done(), ["look", "ready"], "once read, nothing more");
+        }
+        assert!(!path.exists(), "no lock file is left behind");
+
+        let held = Held::new("sites", "Debian", None);
+        let failing = Call {
+            takes: false,
+            ..Call::plain()
+        };
+        assert_eq!(
+            held.read(&path, failing).await,
+            Ok(Some(Reading::Converted(Err(
+                "it did not take Heron's certificate: refused".to_owned()
+            ))))
         );
-        assert!(!reads(Network::Sites, "debian-13", &off), "the switch is off");
-        assert!(!reads(Network::Internet, "debian-13", &defaults));
-        assert!(!reads(Network::None, "debian-13", &defaults));
+        assert_eq!(held.done(), ["look", "pending", "ready", "trust PEM windows=false"]);
+        assert_eq!(held.tls().as_deref(), Some("pending"), "its https:// stays refused");
+
+        // Restored to an old snapshot, it is marked before its guest is up; when it does not come
+        // up, it stays pending and the call says so.
+        let held = Held::new("sites", "Debian", None);
+        let not_up = Call {
+            ready: Err(anyhow::anyhow!("not ready after 60s")),
+            ..Call::plain()
+        };
+        assert_eq!(
+            held.read(&path, not_up).await,
+            Err(
+                "it could not be made to trust Heron's certificate authority, so its https:// is refused from now \
+                 on: not ready after 60s"
+                    .to_owned()
+            )
+        );
+        assert_eq!(held.done(), ["look", "pending", "ready"]);
+        assert_eq!(held.tls().as_deref(), Some("pending"));
+    }
+
+    /// One left pending with nobody at work on it (a try that failed, a server that ended midway)
+    /// is tried once more when the server may, else it is only told about; one somebody is at
+    /// work on (a spawn, another call) is left to them, and nothing is said.
+    #[tokio::test]
+    async fn a_sandbox_left_pending_is_tried_once_more_then_told_about_and_never_while_at_work() {
+        let path = folder().join("debian-13-ab12cd.lock");
+        let pending = || Call {
+            wait: false,
+            ..Call::plain()
+        };
+        for os in ["Debian", "Windows 11"] {
+            let held = Held::new("sites", os, Some("pending"));
+            assert_eq!(held.read(&path, pending()).await, Ok(Some(Reading::Retried(Ok(())))));
+            let windows = os == "Windows 11";
+            assert_eq!(
+                held.done(),
+                ["look", "ready", format!("trust PEM windows={windows}").as_str()]
+            );
+            assert_eq!(held.tls().as_deref(), Some("read"));
+        }
+
+        let held = Held::new("sites", "Debian", Some("pending"));
+        let failing = Call {
+            takes: false,
+            ..pending()
+        };
+        assert_eq!(
+            held.read(&path, failing).await,
+            Ok(Some(Reading::Retried(Err(
+                "it did not take Heron's certificate: refused".to_owned()
+            ))))
+        );
+        assert_eq!(held.tls().as_deref(), Some("pending"));
+        held.done();
+        let tried = Call {
+            may_retry: false,
+            ..pending()
+        };
+        assert_eq!(held.read(&path, tried).await, Ok(Some(Reading::Refused)));
+        assert_eq!(held.done(), ["look", "ready"], "tried once by this server: only told");
+        let unread = Call {
+            certificate: None,
+            ..pending()
+        };
+        assert_eq!(held.read(&path, unread).await, Ok(Some(Reading::Refused)));
+        assert_eq!(held.done(), ["look", "ready"]);
+
+        let at_work = hold_converting(path.clone(), true).await.unwrap();
+        assert!(at_work.is_some());
+        assert_eq!(held.read(&path, pending()).await, Ok(None));
+        assert_eq!(held.done(), ["ready"], "one at work on it is left to them");
+        drop(at_work);
+        assert_eq!(held.read(&path, pending()).await, Ok(Some(Reading::Retried(Ok(())))));
+    }
+
+    /// Nothing is done to a sandbox with no network or the whole internet, one already read, one
+    /// made while the rules said not to read HTTPS (marked `passed`), one that does not run, nor
+    /// to one with no mark while the rules or the filter read no HTTPS; a restored one still
+    /// waits until it is ready.
+    #[tokio::test]
+    async fn only_a_running_sites_sandbox_with_no_mark_or_left_pending_is_made_to_trust_the_filter() {
+        let path = folder().join("debian-13-ab12cd.lock");
+        for held in [
+            Held::new("none", "Debian", None),
+            Held::new("internet", "Debian", None),
+            Held::new("internet", "Windows 11", None),
+            Held::new("sites", "Debian", Some("read")),
+            Held::new("sites", "Debian", Some("passed")),
+            Held::new("sites", "Windows 11", Some("passed")),
+        ] {
+            let before = held.tls();
+            assert_eq!(held.read(&path, Call::plain()).await, Ok(None));
+            assert_eq!(held.done(), ["look", "ready"]);
+            assert_eq!(held.tls(), before);
+        }
+        for tls in [None, Some("pending")] {
+            let stopped = Held::new("sites", "Debian", tls);
+            lock(&stopped.instance)["status"] = json!("Stopped");
+            assert_eq!(stopped.read(&path, Call::plain()).await, Ok(None));
+            assert_eq!(stopped.done(), ["look", "ready"]);
+            assert_eq!(stopped.tls().as_deref(), tls);
+        }
+
+        let held = Held::new("sites", "Debian", None);
+        let unread = || Call {
+            certificate: None,
+            ..Call::plain()
+        };
+        assert_eq!(held.read(&path, unread()).await, Ok(None));
+        assert_eq!(held.done(), ["look", "ready"]);
+        let not_up = Call {
+            ready: Err(anyhow::anyhow!("not ready after 60s")),
+            ..unread()
+        };
+        assert_eq!(held.read(&path, not_up).await, Err("not ready after 60s".to_owned()));
+        assert_eq!(held.tls(), None);
+    }
+
+    /// Two calls at once on the same old sandbox, of one server or two: one marks it and has it
+    /// trust the authority; the other waits, then finds it read and does nothing.
+    #[tokio::test]
+    async fn two_calls_at_once_make_a_sandbox_trust_the_filter_once() {
+        let path = folder().join("debian-13-ab12cd.lock");
+        let held = Held::new("sites", "Debian", None);
+        let slow = || Call {
+            pause: Duration::from_millis(50),
+            ..Call::plain()
+        };
+        let (first, second) = tokio::join!(held.read(&path, slow()), held.read(&path, slow()));
+        let mut outcomes = [first, second];
+        outcomes.sort_by_key(|outcome| format!("{outcome:?}"));
+        assert_eq!(outcomes, [Ok(None), Ok(Some(Reading::Converted(Ok(()))))]);
+        let done = held.done();
+        assert_eq!(done.iter().filter(|what| *what == "pending").count(), 1, "{done:?}");
+        assert_eq!(
+            done.iter().filter(|what| what.starts_with("trust")).count(),
+            1,
+            "{done:?}"
+        );
+        assert_eq!(held.tls().as_deref(), Some("read"));
+    }
+
+    /// A sandbox's lock keeps others out while it is held, also from one who waited on it while
+    /// its file was taken away, and no file is left once nobody holds it.
+    #[tokio::test]
+    async fn a_sandbox_s_lock_keeps_others_out_and_leaves_no_file() {
+        let path = folder().join("debian-13-ab12cd.lock");
+        let first = hold_converting(path.clone(), true).await.unwrap().unwrap();
+        assert!(hold_converting(path.clone(), false).await.unwrap().is_none());
+        let waiting = tokio::spawn(hold_converting(path.clone(), true));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "it waits while the first holds it");
+        drop(first);
+        let second = waiting.await.unwrap().unwrap().unwrap();
+        assert!(path.exists());
+        assert!(
+            hold_converting(path.clone(), false).await.unwrap().is_none(),
+            "the one that waited holds it now"
+        );
+        drop(second);
+        assert!(!path.exists());
+        assert!(hold_converting(path.clone(), false).await.unwrap().is_some());
     }
 
     /// A folder of its own in the temporary one.
@@ -1659,7 +2454,9 @@ mod tests {
         dir
     }
 
-    /// A server whose rules are `rules` and whose questions go into `dir`, answered by anyone.
+    /// A server whose rules are `rules` and whose questions and action log go into `dir`,
+    /// answered by anyone. It finds every sandbox it is asked about made by nobody on record,
+    /// and asks no Incus.
     fn sandbox(dir: &Path, rules: &str) -> Sandbox {
         let rules_path = dir.join("rules.toml");
         std::fs::write(&rules_path, rules).unwrap();
@@ -1669,7 +2466,445 @@ mod tests {
             may_answer: |_| true,
             tell: |_| None,
         };
-        Sandbox::new(Config::load().unwrap(), rules::Watched::at(rules_path), place).unwrap()
+        let mut server = Sandbox::new(Config::load().unwrap(), rules::Watched::at(rules_path), place).unwrap();
+        server.find = found(None);
+        server.started = running;
+        server
+    }
+
+    /// When Incus made the sandboxes `found` gives, written as Incus writes it and in seconds.
+    const MADE_AT: (&str, u64) = ("2026-12-06T12:00:00.5Z", 1_796_558_400);
+
+    /// What a test's server finds for any env_id: a running sandbox Incus made at `MADE_AT`,
+    /// which the server under the programs `started_by` made (nobody on record for `None`).
+    fn found(started_by: Option<&'static str>) -> Find {
+        Box::new(move |env_id| {
+            Box::pin(async move {
+                let config = match started_by {
+                    Some(programs) => json!({ "user.heron.started_by": programs }),
+                    None => json!({}),
+                };
+                let sandbox = json!({"name": env_id, "status": "Running", "created_at": MADE_AT.0, "config": config});
+                Ok(rmcp::serde_json::from_value(sandbox)?)
+            })
+        })
+    }
+
+    /// When the tests' processes started: Claude Code 4000 and omp daemon 18400 run still, since
+    /// before `MADE_AT`; no other does.
+    fn running(pid: u32) -> Option<u64> {
+        match pid {
+            4000 => Some(MADE_AT.1 - 3600),
+            18400 => Some(MADE_AT.1 - 86_400),
+            _ => None,
+        }
+    }
+
+    /// The defaults, but every tool that works on a sandbox is asked about: a call that gets
+    /// past who made its sandbox meets a question of its own there, which the tests answer no,
+    /// so that nothing reaches Incus.
+    fn every_call_asked() -> String {
+        ["exec", "read_file", "write_file", "snapshot", "restore", "destroy"]
+            .iter()
+            .fold(rules::DEFAULTS.to_owned(), |rules, tool| {
+                rules.replace(&format!("{tool:<15}= \"allow\""), &format!("{tool:<15}= \"ask\""))
+            })
+    }
+
+    /// A window that answers every question in `dir` as `choose` says, as they come; keeps them
+    /// in the order they came.
+    fn answering(
+        dir: PathBuf,
+        choose: fn(&Question) -> (&'static str, Option<&'static str>),
+    ) -> (tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Question>>>) {
+        let asked = Arc::new(Mutex::new(Vec::<Question>::new()));
+        let kept = asked.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                for question in asks::open_questions(&dir) {
+                    if lock(&kept).iter().any(|seen| seen.id == question.id) {
+                        continue;
+                    }
+                    lock(&kept).push(question.clone());
+                    let ((choice, note), dir) = (choose(&question), dir.clone());
+                    tokio::task::spawn_blocking(move || {
+                        asks::answer(&dir, &question.asker.socket, &question.id, choice, note)
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        (task, asked)
+    }
+
+    /// An agent's MCP client of a server: every call goes in as JSON-RPC and through
+    /// `call_tool`, as an agent's do.
+    struct Client {
+        lines: tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        id: u64,
+    }
+
+    impl Client {
+        async fn of(server: Sandbox) -> Self {
+            use tokio::io::AsyncBufReadExt;
+
+            let (ours, theirs) = tokio::io::duplex(1 << 16);
+            tokio::spawn(async move {
+                let running = server.serve(theirs).await.unwrap();
+                let _ = running.waiting().await;
+            });
+            let (read, write) = tokio::io::split(ours);
+            let mut client = Self {
+                lines: tokio::io::BufReader::new(read).lines(),
+                write,
+                id: 0,
+            };
+            let hello = json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "omp", "version": "19.4.7"}});
+            client.request("initialize", hello).await;
+            client
+                .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                .await;
+            client
+        }
+
+        async fn send(&mut self, message: Value) {
+            use tokio::io::AsyncWriteExt;
+
+            self.write.write_all(format!("{message}\n").as_bytes()).await.unwrap();
+        }
+
+        async fn request(&mut self, method: &str, params: Value) -> Value {
+            self.id += 1;
+            let id = self.id;
+            self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+                .await;
+            loop {
+                let line = self.lines.next_line().await.unwrap().unwrap();
+                let message: Value = rmcp::serde_json::from_str(&line).unwrap();
+                if message["id"] == id {
+                    return message;
+                }
+            }
+        }
+
+        /// What the agent reads back from its call of `tool` with `arguments`.
+        async fn call(&mut self, tool: &str, arguments: Value) -> String {
+            let reply = self
+                .request("tools/call", json!({"name": tool, "arguments": arguments}))
+                .await;
+            reply["result"]["content"][0]["text"].as_str().unwrap().to_owned()
+        }
+    }
+
+    /// Each tool that works on a sandbox, with arguments it takes, on `env_id`.
+    fn on_sandbox(env_id: &str) -> [(&'static str, Value); 6] {
+        [
+            ("exec", json!({"env_id": env_id, "command": "make test"})),
+            ("read_file", json!({"env_id": env_id, "path": "/etc/hosts"})),
+            (
+                "write_file",
+                json!({"env_id": env_id, "path": "/tmp/a", "content": "a"}),
+            ),
+            ("snapshot", json!({"env_id": env_id, "name": "before"})),
+            ("restore", json!({"env_id": env_id, "name": "before"})),
+            ("destroy", json!({"env_id": env_id})),
+        ]
+    }
+
+    /// A server under Claude Code (process 5000, started an hour before the sandboxes), with
+    /// `rules`, which finds every sandbox made under the programs `started_by`.
+    fn under_claude(dir: &Path, rules: &str, started_by: Option<&'static str>) -> Sandbox {
+        let mut server = sandbox(dir, rules);
+        server.harness = Some(Harness {
+            pid: 5000,
+            name: "claude".to_owned(),
+            started: MADE_AT.1 - 3600,
+        });
+        server.find = found(started_by);
+        server
+    }
+
+    /// A call on a sandbox another agent made is asked about first; "Allow for this session"
+    /// covers that sandbox for every tool, and no other sandbox.
+    #[tokio::test]
+    async fn a_call_on_another_agents_sandbox_is_asked_once_for_every_tool_on_it() {
+        let dir = folder();
+        let server = under_claude(&dir, &every_call_asked(), Some("4000:claude,3999:fish"));
+        let mut client = Client::of(server).await;
+        let (window, asked) = answering(dir.join("asks"), |question| match question.about.rule.as_str() {
+            MADE_BY_ANOTHER => ("allow-session", None),
+            _ => ("deny", None),
+        });
+        for (tool, arguments) in on_sandbox("debian-13-aaaaaa") {
+            assert_eq!(
+                client.call(tool, arguments).await,
+                format!("refused: the user said no to this call of {tool}. Nothing was done."),
+                "past who made it, the tool's own question"
+            );
+        }
+        let [(tool, arguments), ..] = on_sandbox("debian-13-bbbbbb");
+        client.call(tool, arguments).await;
+        window.abort();
+        let asked = lock(&asked).clone();
+        let rules: Vec<&str> = asked.iter().map(|question| question.about.rule.as_str()).collect();
+        assert_eq!(
+            rules,
+            [
+                MADE_BY_ANOTHER,
+                "tools.exec",
+                "tools.read_file",
+                "tools.write_file",
+                "tools.snapshot",
+                "tools.restore",
+                "tools.destroy",
+                MADE_BY_ANOTHER,
+                "tools.exec"
+            ]
+        );
+        let first = &asked[0];
+        assert_eq!(
+            first.title,
+            "Let an agent use debian-13-aaaaaa, which another agent made?"
+        );
+        assert_eq!(
+            first.detail,
+            "debian-13-aaaaaa was made by claude (process 4000, still running), and claude (process 5000) asks \
+             to run make test. Asked by omp 19.4.7."
+        );
+        assert_eq!(first.choices[1].label, "Allow on this sandbox for this session");
+        assert_eq!(asked[7].about.env_id.as_deref(), Some("debian-13-bbbbbb"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Under the default rules, which allow every tool, a call of each tool on another agent's
+    /// sandbox is asked about, and a no refuses it.
+    #[tokio::test]
+    async fn a_no_about_another_agents_sandbox_refuses_a_call_of_any_tool() {
+        let dir = folder();
+        let server = under_claude(&dir, rules::DEFAULTS, Some("4000:claude"));
+        let mut client = Client::of(server).await;
+        let (window, asked) = answering(dir.join("asks"), |_| ("deny", Some("not yours")));
+        for (tool, arguments) in on_sandbox("heron-test-aaaaaa") {
+            assert_eq!(
+                client.call(tool, arguments).await,
+                "refused: the user said no to using heron-test-aaaaaa, which another agent made. Their words: \
+                 \"not yours\". Nothing was done.",
+                "{tool}"
+            );
+        }
+        window.abort();
+        let asked: Vec<(String, Option<String>)> = lock(&asked)
+            .iter()
+            .map(|question| (question.about.rule.clone(), question.about.tool.clone()))
+            .collect();
+        let tools = ["exec", "read_file", "write_file", "snapshot", "restore", "destroy"];
+        let each = tools.map(|tool| (MADE_BY_ANOTHER.to_owned(), Some(tool.to_owned())));
+        assert_eq!(asked, each);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The rules, read again as they change, can refuse such a call at once, even on a sandbox
+    /// the user allowed for the session, or let it through without a question.
+    #[tokio::test]
+    async fn the_rules_refuse_or_allow_a_call_on_another_agents_sandbox() {
+        let dir = folder();
+        let with = |rule: &str| format!("{}\n[sandboxes]\nmade_by_another = \"{rule}\"\n", every_call_asked());
+        let mut client = Client::of(under_claude(&dir, &with("ask"), Some("4000:claude"))).await;
+        let (window, asked) = answering(dir.join("asks"), |question| match question.about.rule.as_str() {
+            MADE_BY_ANOTHER => ("allow-session", None),
+            _ => ("deny", None),
+        });
+        let [(tool, arguments), ..] = on_sandbox("debian-13-aaaaaa");
+        client.call(tool, arguments.clone()).await;
+        std::fs::write(dir.join("rules.toml"), with("deny")).unwrap();
+        let refused = client.call(tool, arguments).await;
+        assert!(
+            refused.starts_with(
+                "refused: debian-13-aaaaaa was made by another agent, claude (process 4000, still running), and \
+                 the user's rules in Heron do not let an agent use another's sandbox."
+            ),
+            "{refused}"
+        );
+        std::fs::write(dir.join("rules.toml"), with("allow")).unwrap();
+        let [(tool, arguments), ..] = on_sandbox("debian-13-bbbbbb");
+        client.call(tool, arguments).await;
+        window.abort();
+        let rules: Vec<String> = lock(&asked)
+            .iter()
+            .map(|question| question.about.rule.clone())
+            .collect();
+        assert_eq!(
+            rules,
+            [MADE_BY_ANOTHER, "tools.exec", "tools.exec"],
+            "asked under \"ask\"; under \"deny\" refused without a question; under \"allow\" not asked"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Who made a sandbox is not asked about by the agent that made it, by any omp session
+    /// behind the same omp daemon (whose own parent, the omp session that started it, has ended
+    /// since), nor by anyone for a sandbox made before Heron kept its maker.
+    #[tokio::test]
+    async fn no_agent_is_asked_about_its_own_sandbox_nor_omps_sessions_about_each_others() {
+        let daemon = |list: &'static str| {
+            let (pid, name) = harness_of(programs(list)).unwrap();
+            Harness {
+                pid,
+                name: name.to_owned(),
+                started: MADE_AT.1 - 86_400,
+            }
+        };
+        let cases = [
+            (None, Some("5000:claude,4999:fish")),
+            (
+                Some(daemon("18352:omp daemon,5190:systemd")),
+                Some("18352:omp daemon,18058:omp,18034:fish"),
+            ),
+            (None, None),
+        ];
+        for (harness, started_by) in cases {
+            let dir = folder();
+            let mut server = under_claude(&dir, &every_call_asked(), started_by);
+            if let Some(harness) = harness {
+                server.harness = Some(harness);
+            }
+            let mut client = Client::of(server).await;
+            let (window, asked) = answering(dir.join("asks"), |_| ("deny", None));
+            let [(tool, arguments), ..] = on_sandbox("debian-13-aaaaaa");
+            client.call(tool, arguments).await;
+            window.abort();
+            let rules: Vec<String> = lock(&asked)
+                .iter()
+                .map(|question| question.about.rule.clone())
+                .collect();
+            assert_eq!(rules, ["tools.exec"], "made under {started_by:?}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A process that started after a sandbox was made did not make it, though it has the number
+    /// of the process that did: that one ended, and the number was given again.
+    #[tokio::test]
+    async fn a_process_given_a_makers_number_after_it_ended_is_another_agent() {
+        let dir = folder();
+        let mut server = under_claude(&dir, &every_call_asked(), Some("5000:claude,4999:fish"));
+        server.harness = Some(Harness {
+            pid: 5000,
+            name: "claude".to_owned(),
+            started: MADE_AT.1 + 60,
+        });
+        let mut client = Client::of(server).await;
+        let (window, asked) = answering(dir.join("asks"), |_| ("deny", None));
+        let [(tool, arguments), ..] = on_sandbox("debian-13-aaaaaa");
+        client.call(tool, arguments).await;
+        window.abort();
+        let rules: Vec<String> = lock(&asked)
+            .iter()
+            .map(|question| question.about.rule.clone())
+            .collect();
+        assert_eq!(rules, [MADE_BY_ANOTHER]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// There is one omp daemon at a time: one started after a crash or a restart is asked
+    /// nothing about what the one before it made, which no longer runs. A second omp daemon that
+    /// runs beside it is another agent, and so is anything else whose maker has ended.
+    #[tokio::test]
+    async fn a_sandbox_an_omp_daemon_made_that_no_longer_runs_is_the_present_daemons() {
+        let cases = [
+            ("18352:omp daemon,18058:omp,18034:fish", None),
+            (
+                "18400:omp daemon,5190:systemd",
+                Some("omp daemon (process 18400, still running)"),
+            ),
+            (
+                "4100:claude,4099:fish",
+                Some("claude (process 4100, no longer running)"),
+            ),
+        ];
+        for (started_by, asked_about) in cases {
+            let dir = folder();
+            let mut server = under_claude(&dir, &every_call_asked(), Some(started_by));
+            server.harness = Some(Harness {
+                pid: 18500,
+                name: OMP_DAEMON.to_owned(),
+                started: MADE_AT.1 + 600,
+            });
+            let mut client = Client::of(server).await;
+            let (window, asked) = answering(dir.join("asks"), |_| ("deny", None));
+            let [(tool, arguments), ..] = on_sandbox("debian-13-aaaaaa");
+            client.call(tool, arguments).await;
+            window.abort();
+            let asked = lock(&asked).clone();
+            match asked_about {
+                None => assert_eq!(asked[0].about.rule, "tools.exec", "{started_by}"),
+                Some(maker) => {
+                    assert_eq!(asked[0].about.rule, MADE_BY_ANOTHER, "{started_by}");
+                    assert!(
+                        asked[0]
+                            .detail
+                            .contains(&format!("made by {maker}, and omp daemon (process 18500)"))
+                    );
+                }
+            }
+            assert_eq!(asked.len(), 1);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Who made a sandbox does not change: an agent's own is looked up once, under "deny" too.
+    #[tokio::test]
+    async fn an_agents_own_sandbox_is_looked_up_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = folder();
+        let deny = format!("{}\n[sandboxes]\nmade_by_another = \"deny\"\n", every_call_asked());
+        let mut server = under_claude(&dir, &deny, None);
+        let (looked, counted) = (Arc::new(AtomicUsize::new(0)), found(Some("5000:claude")));
+        let looking = looked.clone();
+        server.find = Box::new(move |env_id| {
+            looking.fetch_add(1, Ordering::SeqCst);
+            counted(env_id)
+        });
+        let mut client = Client::of(server).await;
+        let (window, asked) = answering(dir.join("asks"), |_| ("deny", None));
+        for _ in 0..3 {
+            let [(tool, arguments), ..] = on_sandbox("debian-13-aaaaaa");
+            client.call(tool, arguments).await;
+        }
+        window.abort();
+        assert_eq!(lock(&asked).len(), 3, "each call meets the tool's own question");
+        assert_eq!(looked.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The agent above a server is the nearest harness past wrappers, else its parent.
+    #[test]
+    fn the_agent_above_a_server_is_its_nearest_harness_else_its_parent() {
+        let agent = |list: &'static str| harness_of(programs(list));
+        assert_eq!(agent("300:sh,200:npx,100:claude,50:fish"), Some((100, "claude")));
+        assert_eq!(
+            agent("18400:omp daemon,18058:omp,18034:fish"),
+            Some((18400, "omp daemon"))
+        );
+        assert_eq!(agent("700:goose,600:fish"), Some((700, "goose")));
+        assert_eq!(agent(""), None);
+    }
+
+    /// A process's start is read from `/proc` in seconds since 1970.
+    #[test]
+    fn the_start_of_a_process_is_read_in_seconds_since_1970() {
+        let started = started_at(std::process::id()).unwrap();
+        let now = incus::now();
+        assert!(
+            (now - 3600..=now).contains(&started),
+            "this test began {started}, now is {now}"
+        );
+        assert_eq!(started_at(u32::MAX), None);
     }
 
     fn arguments(value: Value) -> Map<String, Value> {

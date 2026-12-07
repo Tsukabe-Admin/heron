@@ -305,7 +305,8 @@ pub fn call(session: &str, client: Option<&str>, tool: &str, arguments: Option<&
     call_at(&path()?, session, client, tool, arguments)
 }
 
-fn call_at(
+/// [`call`], in the action log at `log`.
+pub fn call_at(
     log: &Path,
     session: &str,
     client: Option<&str>,
@@ -329,7 +330,8 @@ pub fn result(call_id: &str, tool: &str, env_id: Option<&str>, ok: bool, millis:
     result_at(&path()?, call_id, tool, env_id, ok, millis, summary)
 }
 
-fn result_at(
+/// [`result`], in the action log at `log`.
+pub fn result_at(
     log: &Path,
     call_id: &str,
     tool: &str,
