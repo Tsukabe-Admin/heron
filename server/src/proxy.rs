@@ -23,12 +23,15 @@
 //! reads the HTTPS of a sandbox marked for it (`incus::Https::Read`: made since Heron did, it
 //! trusts Heron's own certificate authority, see `authority`). Once the name is allowed, the
 //! filter answers the TLS connection itself with a certificate for that name, offering HTTP/1.1
-//! only (on HTTP/2 one connection carries requests for many names), reads the one request inside
+//! only (on HTTP/2 one connection carries requests for many names), reads each request inside
 //! as it reads plain HTTP, refuses it (`other-site`) unless it is for that same site on port
-//! 443, and only then opens a TLS connection of its own to the site, checking the site's
-//! certificate against this PC's own list of authorities (`bad-certificate` when it fails). The
-//! request and its answer then pass as over plain HTTP: one request per connection. While a new
-//! sandbox is being made to trust the authority (`Https::Pending`) its HTTPS is refused.
+//! 443, and only then passes it on over a TLS connection of its own to the site, checking the
+//! site's certificate against this PC's own list of authorities (`bad-certificate` when it
+//! fails). Both connections are kept for the sandbox's next request, one at a time, while it is
+//! certain where each request and each answer ends: a request with a body, or anything doubtful
+//! about either, is passed on as the last, as over plain HTTP, where every connection carries
+//! one request. While a new sandbox is being made to trust the authority (`Https::Pending`) its
+//! HTTPS is refused.
 //!
 //! Limits it accepts: the HTTPS of a sandbox not marked so passes unread, the filter deciding by
 //! the first name it opens with and seeing nothing after it, so such a sandbox that may use TLS
@@ -71,7 +74,7 @@ use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
     sync::watch,
 };
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::{TlsAcceptor, TlsConnector, client};
 
 use crate::authority::{self, Authority};
 
@@ -109,6 +112,16 @@ const MAX_DIAL_ADDRESSES: usize = 8;
 const MAX_CHUNK_LINE: usize = 8 * 1024;
 /// The TLS alert `access_denied`: what a TLS client is told when its site is blocked.
 const TLS_ACCESS_DENIED: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x31];
+/// How long a connection read inside TLS is kept for the sandbox's next request: a few seconds,
+/// shorter than sites keep theirs, so that the filter is the one to end it. And the most
+/// requests one connection carries.
+const KEEP_IDLE: Duration = Duration::from_secs(4);
+const MOST_KEPT_REQUESTS: usize = 1000;
+/// The longest head of a site's answer that is read to find where the answer ends; a longer one
+/// is passed on as it comes, and ends the connection. And the most interim answers (`1xx`)
+/// before the one to a request.
+const MOST_ANSWER_HEAD: usize = 64 * 1024;
+const MOST_INTERIM: usize = 8;
 
 /// A "sites" sandbox, as the filter knows it.
 #[derive(Clone, PartialEq, Debug)]
@@ -355,11 +368,23 @@ pub struct Filter<W: World> {
     rules: Mutex<rules::Watched>,
     place: Place,
     guests: Mutex<Vec<Guest>>,
+    /// When the sandboxes were last looked up: set once their list is stored.
     looked_at: Mutex<Option<Instant>>,
+    /// Held while they are looked up: a connection that comes meanwhile waits for that list
+    /// rather than find none.
+    looking: tokio::sync::Mutex<()>,
     state: Mutex<State>,
     /// Held while a sandbox is given a site: one at a time.
     granting: tokio::sync::Mutex<()>,
     reading: Reading,
+    keeping: Keeping,
+}
+
+/// How long, and for how many requests, a connection read inside TLS is kept.
+#[derive(Clone, Copy)]
+struct Keeping {
+    idle: Duration,
+    most: usize,
 }
 
 /// What the filter reads a sandbox's HTTPS with: the certificates it serves for the sites, made
@@ -434,18 +459,48 @@ impl<W: World> Filter<W> {
             place,
             guests: Mutex::new(Vec::new()),
             looked_at: Mutex::new(None),
+            looking: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::default()),
             granting: tokio::sync::Mutex::new(()),
             reading,
+            keeping: Keeping {
+                idle: KEEP_IDLE,
+                most: MOST_KEPT_REQUESTS,
+            },
         }
+    }
+
+    /// The same, keeping connections read inside TLS as `keeping` says.
+    #[cfg(test)]
+    fn keeping(mut self, keeping: Keeping) -> Self {
+        self.keeping = keeping;
+        self
+    }
+
+    /// Where `host` may be dialled on `port`: what it resolves to, but for this PC, a network it
+    /// is on and other private addresses.
+    async fn dialable(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        let found = self.world.resolve(host, port).await?;
+        Ok(found
+            .into_iter()
+            .filter(|found| self.world.may_dial(found.ip()))
+            .collect())
     }
 
     /// Looks the sandboxes up again. Questions about one that is gone are withdrawn, and what
     /// was refused for it is forgotten. One without an address is not gone: it may be stopped,
     /// starting or being restored, and keeps both until it is deleted.
     pub async fn look(&self) -> Result<()> {
+        let _one = self.looking.lock().await;
+        self.look_now().await
+    }
+
+    /// The same, while `looking` is held.
+    async fn look_now(&self) -> Result<()> {
+        let found = self.world.guests().await;
+        // A failed lookup counts too: one is tried at most once a second, failing or not.
         *lock(&self.looked_at) = Some(Instant::now());
-        let guests = self.world.guests().await?;
+        let guests = found?;
         let names: HashSet<String> = guests.iter().map(|guest| guest.name.clone()).collect();
         *lock(&self.guests) = guests;
         let gone: Vec<Open> = {
@@ -487,10 +542,12 @@ impl<W: World> Filter<W> {
         }
     }
 
-    /// The sandbox at `address` as Incus has it now, looked up again at most once a second.
+    /// The sandbox at `address` as Incus has it now, looked up again at most once a second. A
+    /// lookup under way is waited for, and is as good as a new one.
     async fn again(&self, address: IpAddr) -> Option<Guest> {
+        let _one = self.looking.lock().await;
         let due = lock(&self.looked_at).is_none_or(|at| at.elapsed() >= LOOK_AT_MOST);
-        if due && let Err(error) = self.look().await {
+        if due && let Err(error) = self.look_now().await {
             eprintln!("could not look up the sandboxes: {error:#}");
         }
         self.known_at(address)
@@ -517,6 +574,9 @@ impl<W: World> Filter<W> {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
+            // An answer's head and body go out as written: held back for the sandbox's
+            // acknowledgement, a kept connection's every answer would wait on it.
+            let _ = stream.set_nodelay(true);
             let filter = self.clone();
             tokio::spawn(async move { filter.handle(stream, peer.ip(), web).await });
         }
@@ -553,7 +613,7 @@ impl<W: World> Filter<W> {
                 Web::Tls => read_name(&mut stream, web)
                     .await
                     .map(|(head, name)| Initial::Tls { head, name }),
-                Web::Http => read_http(&mut stream).await.map(Initial::Http),
+                Web::Http => read_http(&mut stream, Vec::new()).await.map(Initial::Http),
             }
         })
         .await
@@ -578,13 +638,9 @@ impl<W: World> Filter<W> {
             refuse(&mut stream, web, &host, why, asked).await;
             return;
         }
-        let addresses: Vec<SocketAddr> = match self.world.resolve(&host, port).await {
-            Ok(found) => found
-                .into_iter()
-                .filter(|found| self.world.may_dial(found.ip()))
-                .collect(),
-            // A name that does not resolve is the site's trouble, not a decision.
-            Err(_) => return,
+        // A name that does not resolve is the site's trouble, not a decision.
+        let Ok(addresses) = self.dialable(&host, port).await else {
+            return;
         };
         if addresses.is_empty() {
             self.blocked(&guest, &host, port, Why::PrivateAddress, false).await;
@@ -616,9 +672,14 @@ impl<W: World> Filter<W> {
 
     /// A TLS connection from `guest`, which trusts Heron's authority, opened for `host`, which
     /// may be dialled at `addresses`; `hello` is what it sent so far. The filter answers it
-    /// itself with a certificate for `host`, reads the one request inside as it reads plain
-    /// HTTP, and only when that is for `host` on port 443 opens a TLS connection of its own to
-    /// the site, whose certificate must be good for `host`, and passes the request on.
+    /// itself with a certificate for `host`, reads each request inside as it reads plain HTTP,
+    /// and passes on only one for `host` on port 443, over a TLS connection of its own to the
+    /// site, whose certificate must be good for `host`.
+    ///
+    /// Both connections are kept for further requests, one at a time, while it is certain where
+    /// each request and each answer ends (`HttpHead::may_continue`, `kept_exchange`): each
+    /// request is checked as the first was. A request with a body, or anything doubtful, is
+    /// passed on as the last, asking the site to close.
     async fn read_tls(&self, stream: TcpStream, hello: Vec<u8>, guest: &Guest, host: &str, addresses: &[SocketAddr]) {
         let port = Web::Tls.port();
         let served = match self.reading.sites.serve(host) {
@@ -636,36 +697,109 @@ impl<W: World> Filter<W> {
         // A client that does not trust Heron's authority, or speaks HTTP/2 only, ends here.
         let accepted = tokio::time::timeout(NAME_TIME, TlsAcceptor::from(served).accept(replayed)).await;
         let Ok(Ok(mut inside)) = accepted else { return };
-        let (http, body_prefix) = match tokio::time::timeout(NAME_TIME, read_http(&mut inside)).await {
-            Ok(Ok(Some(read))) => read,
-            Ok(Ok(None)) => {
-                self.blocked(guest, "(no name)", port, Why::NoName, false).await;
-                refuse_inside(&mut inside, "this site", Why::NoName).await;
+        let mut outside: Option<client::TlsStream<TcpStream>> = None;
+        // What came after the last request: the start of the next.
+        let mut next = Vec::new();
+        for count in 0..self.keeping.most {
+            let wait = (count > 0).then_some(self.keeping.idle);
+            let (http, rest) = match next_request(&mut inside, next, wait).await {
+                Next::Request(http, rest) => (http, rest),
+                Next::Unreadable => {
+                    self.blocked(guest, "(no name)", port, Why::NoName, false).await;
+                    refuse_inside(&mut inside, "this site", Why::NoName).await;
+                    return;
+                }
+                Next::Gone => {
+                    let _ = inside.shutdown().await;
+                    return;
+                }
+            };
+            if let Some(asked) = other_site(&http, host) {
+                self.blocked(guest, &asked, port, Why::OtherSite, false).await;
+                refuse_inside(&mut inside, &asked, Why::OtherSite).await;
                 return;
             }
-            _ => return,
-        };
-        if let Some(asked) = other_site(&http, host) {
-            self.blocked(guest, &asked, port, Why::OtherSite, false).await;
-            refuse_inside(&mut inside, &asked, Why::OtherSite).await;
-            return;
+            // The rules may have changed since the connection was opened.
+            if count > 0
+                && let Err((why, asked)) = self.decide(guest, host, port).await
+            {
+                self.blocked(guest, host, port, why, asked).await;
+                refuse_inside(&mut inside, host, why).await;
+                return;
+            }
+            let reached = match outside.take() {
+                None => self.reach(&mut inside, guest, host, Some(addresses)).await,
+                Some(mut kept) => match waited(&mut kept).await {
+                    Waited::Open => Some(kept),
+                    // The site ended it while the sandbox was quiet: a new one, reached as the
+                    // first was. Nothing was sent on the old one since its last answer.
+                    Waited::Closed => self.reach(&mut inside, guest, host, None).await,
+                    // It sent more than its last answer: whatever that is, the sandbox does not
+                    // get it as the answer to this request.
+                    Waited::Spoke => {
+                        let _ = inside.shutdown().await;
+                        return;
+                    }
+                },
+            };
+            let Some(mut site) = reached else { return };
+            if count == 0 {
+                self.note(&guest.name, host, port, true, None).await;
+            }
+            if !http.may_continue || count + 1 == self.keeping.most {
+                forward_http(&mut inside, &mut site, http, &rest).await;
+                return;
+            }
+            match kept_exchange(&mut inside, &mut site, &http).await {
+                Kept::Again => {
+                    outside = Some(site);
+                    next = rest;
+                }
+                Kept::Done => {
+                    let _ = inside.shutdown().await;
+                    return;
+                }
+                Kept::Over => return,
+            }
         }
-        let Some(tcp) = dial(addresses).await else { return };
-        let Ok(name) = ServerName::try_from(host.to_owned()) else {
-            return;
+    }
+
+    /// A TLS connection of the filter's own to `host`, at `addresses` or, when `None`, wherever
+    /// it resolves now, by the same rules; its certificate checked for `host`. `None` when there
+    /// is none, the sandbox on `inside` told why when there is a why to tell.
+    async fn reach(
+        &self,
+        inside: &mut impl Conn,
+        guest: &Guest,
+        host: &str,
+        addresses: Option<&[SocketAddr]>,
+    ) -> Option<client::TlsStream<TcpStream>> {
+        let port = Web::Tls.port();
+        let resolved;
+        let addresses = match addresses {
+            Some(addresses) => addresses,
+            None => {
+                resolved = self.dialable(host, port).await.ok()?;
+                if resolved.is_empty() {
+                    self.blocked(guest, host, port, Why::PrivateAddress, false).await;
+                    refuse_inside(inside, host, Why::PrivateAddress).await;
+                    return None;
+                }
+                &resolved
+            }
         };
-        let mut outside = match tokio::time::timeout(CONNECT_TIME, self.reading.outside.connect(name, tcp)).await {
-            Ok(Ok(outside)) => outside,
+        let tcp = dial(addresses).await?;
+        let name = ServerName::try_from(host.to_owned()).ok()?;
+        match tokio::time::timeout(CONNECT_TIME, self.reading.outside.connect(name, tcp)).await {
+            Ok(Ok(outside)) => Some(outside),
             Ok(Err(error)) if bad_certificate(&error) => {
                 self.blocked(guest, host, port, Why::BadCertificate, false).await;
-                refuse_inside(&mut inside, host, Why::BadCertificate).await;
-                return;
+                refuse_inside(inside, host, Why::BadCertificate).await;
+                None
             }
             // The site's trouble, as a site that does not answer is.
-            _ => return,
-        };
-        self.note(&guest.name, host, port, true, None).await;
-        forward_http(&mut inside, &mut outside, http, &body_prefix).await;
+            _ => None,
+        }
     }
 
     /// Whether `guest` may reach `host`: `Err` says why not, and whether the user was asked.
@@ -1122,10 +1256,9 @@ async fn read_name(stream: &mut TcpStream, web: Web) -> io::Result<(Vec<u8>, Opt
     }
 }
 
-/// Reads from `stream` until the HTTP request head is complete and parsed, returning the parsed
-/// head and any body prefix bytes already read after `\r\n\r\n`.
-async fn read_http<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Option<(HttpHead, Vec<u8>)>> {
-    let mut read = Vec::with_capacity(2048);
+/// Reads from `stream`, after `read` that came already, until the HTTP request head is complete
+/// and parsed, returning the parsed head and any bytes already read after `\r\n\r\n`.
+async fn read_http<S: AsyncRead + Unpin>(stream: &mut S, mut read: Vec<u8>) -> io::Result<Option<(HttpHead, Vec<u8>)>> {
     let mut chunk = [0; 4096];
     loop {
         match parse_http_head(&read) {
@@ -1142,6 +1275,36 @@ async fn read_http<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Option<(H
             return Ok(None);
         }
         read.extend_from_slice(&chunk[..got]);
+    }
+}
+
+/// What came of waiting for a request on a connection read inside TLS.
+enum Next {
+    /// A request's head, and what came after it.
+    Request(HttpHead, Vec<u8>),
+    /// Something that is no request the filter passes on: refused as such.
+    Unreadable,
+    /// Nothing in time, or the sandbox went: the connection ends quietly.
+    Gone,
+}
+
+/// The next request on `inside`, which sent `read` of it already. Its whole head must come
+/// within `NAME_TIME`, after its first byte within `wait`, the idle time between requests, for
+/// a connection kept for another (none for the first request, whose head was due at once).
+async fn next_request(inside: &mut impl Conn, mut read: Vec<u8>, wait: Option<Duration>) -> Next {
+    if let Some(wait) = wait
+        && read.is_empty()
+    {
+        let mut chunk = [0u8; 4096];
+        match tokio::time::timeout(wait, inside.read(&mut chunk)).await {
+            Ok(Ok(got)) if got > 0 => read.extend_from_slice(&chunk[..got]),
+            _ => return Next::Gone,
+        }
+    }
+    match tokio::time::timeout(NAME_TIME, read_http(inside, read)).await {
+        Ok(Ok(Some((head, rest)))) => Next::Request(head, rest),
+        Ok(Ok(None)) => Next::Unreadable,
+        _ => Next::Gone,
     }
 }
 
@@ -1212,6 +1375,7 @@ async fn dial(addresses: &[SocketAddr]) -> Option<TcpStream> {
             };
             let Ok(socket) = socket else { continue };
             let _ = socket.set_keepalive(true);
+            let _ = socket.set_nodelay(true);
             if let Ok(Ok(stream)) = tokio::time::timeout(CONNECT_TIME, socket.connect(*address)).await {
                 return Some(stream);
             }
@@ -1300,7 +1464,9 @@ async fn read_crlf_line(stream: &mut impl Conn, buf: &mut Vec<u8>, pos: &mut usi
     }
 }
 
-async fn forward_chunked_body(stream: &mut impl Conn, upstream: &mut impl Conn, prefix: &[u8]) -> io::Result<()> {
+/// Passes a chunked body from `stream` on to `upstream`, its chunks and trailers exactly as they
+/// came; gives back what was read past its end.
+async fn forward_chunked_body(stream: &mut impl Conn, upstream: &mut impl Conn, prefix: &[u8]) -> io::Result<Vec<u8>> {
     let mut buf = prefix.to_vec();
     let mut pos = 0;
     loop {
@@ -1319,7 +1485,7 @@ async fn forward_chunked_body(stream: &mut impl Conn, upstream: &mut impl Conn, 
                 let trailer = read_crlf_line(stream, &mut buf, &mut pos).await?;
                 write_with_idle(upstream, &trailer).await?;
                 if trailer == b"\r\n" {
-                    return Ok(());
+                    return Ok(buf.split_off(pos));
                 }
             }
         }
@@ -1358,7 +1524,7 @@ async fn forward_chunked_body(stream: &mut impl Conn, upstream: &mut impl Conn, 
 /// agrees (`101`), the connection is passed on both ways. It carries WebSocket frames from
 /// then on, which no site reads as a request for another of its names.
 async fn forward_http(stream: &mut impl Conn, upstream: &mut impl Conn, head: HttpHead, body_prefix: &[u8]) {
-    if write_with_idle(upstream, &head.rewritten_head).await.is_err() {
+    if write_with_idle(upstream, &head.rewritten(false)).await.is_err() {
         return;
     }
     // A sandbox that waits for a go-ahead before its body (`Expect: 100-continue`, as curl sends
@@ -1375,7 +1541,7 @@ async fn forward_http(stream: &mut impl Conn, upstream: &mut impl Conn, head: Ht
             let mut pos = 0;
             forward_exact_bytes(stream, upstream, &mut buf, &mut pos, len).await
         }
-        HttpFraming::Chunked => forward_chunked_body(stream, upstream, body_prefix).await,
+        HttpFraming::Chunked => forward_chunked_body(stream, upstream, body_prefix).await.map(drop),
     };
     if body_ok.is_err() {
         return;
@@ -1400,10 +1566,22 @@ async fn forward_http(stream: &mut impl Conn, upstream: &mut impl Conn, head: Ht
         }
         // Any other answer is copied as that of every request, and then it is over.
     }
-    // What the sandbox sends after its one request goes nowhere. When it stops sending or is
-    // gone, the site is told so, as the sandbox itself would have told it: a sandbox that left
-    // in the middle of an answer that never ends would else keep the connection, and its share
-    // of connections, until nothing came for `IDLE_TIME`.
+    pass_until_closed(stream, upstream, false).await;
+}
+
+/// Passes what `upstream` sends on to `stream` until the site closes: an answer whose end is
+/// not otherwise known. When the sandbox stops sending or is gone, the site is told so, as the
+/// sandbox itself would have told it: a sandbox that left in the middle of an answer that never
+/// ends would else keep the connection, and its share of connections, until nothing came for
+/// `IDLE_TIME`.
+///
+/// What the sandbox sends meanwhile goes nowhere. After a request that asked the site to close,
+/// that is all; after one that asked it to keep the connection (`kept`), the site need not
+/// close, and a sandbox sends again only once it takes the answer to be over: the connection
+/// ends then, and the sandbox asks again on a new one rather than wait for an answer that
+/// never comes.
+async fn pass_until_closed(stream: &mut impl Conn, upstream: &mut impl Conn, kept: bool) {
+    let mut buf = vec![0u8; 16 * 1024];
     let mut unread = [0u8; 4096];
     let mut sending = true;
     // Whether the site ended its answer as it should. Only then is the sandbox told that it
@@ -1428,6 +1606,7 @@ async fn forward_http(stream: &mut impl Conn, upstream: &mut impl Conn, head: Ht
                     sending = false;
                     let _ = upstream.shutdown().await;
                 }
+                Ok(_) if kept => break,
                 Ok(_) => {}
                 Err(_) => break,
             },
@@ -1436,6 +1615,261 @@ async fn forward_http(stream: &mut impl Conn, upstream: &mut impl Conn, head: Ht
     if ended {
         let _ = stream.shutdown().await;
     }
+}
+
+/// How a connection kept for further requests stands after one answer.
+#[derive(PartialEq, Eq, Debug)]
+enum Kept {
+    /// The answer ended where it said it would: the connection may carry another request.
+    Again,
+    /// The answer was passed on whole, but the connection ends here.
+    Done,
+    /// The connection is over: the answer was cut short, or passed on until the site closed or
+    /// the sandbox sent again.
+    Over,
+}
+
+/// Passes `head`, a request with no body that may be followed by another (`may_continue`), on
+/// to `outside`, asking the site to keep the connection, and its answer back to `inside`. Where
+/// the answer ends must be certain for the connection to carry another request: its length, or
+/// its chunks, as `parse_answer_head` reads them, and nothing past them. Interim answers (`1xx`)
+/// are passed on before it. An answer whose end is not certain is passed on until the site
+/// closes or the sandbox sends again, whichever is first (`pass_until_closed`).
+async fn kept_exchange(inside: &mut impl Conn, outside: &mut impl Conn, head: &HttpHead) -> Kept {
+    if write_with_idle(outside, &head.rewritten(true)).await.is_err() {
+        return Kept::Over;
+    }
+    let mut read = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    let mut interim = 0;
+    loop {
+        let parsed = loop {
+            match parse_answer_head(&read) {
+                AnswerParsed::More if read.len() < MOST_ANSWER_HEAD => {}
+                AnswerParsed::More => break AnswerParsed::Doubtful,
+                parsed => break parsed,
+            }
+            match tokio::time::timeout(IDLE_TIME, outside.read(&mut chunk)).await {
+                Ok(Ok(got)) if got > 0 => read.extend_from_slice(&chunk[..got]),
+                // Gone before its answer had a whole head: it is passed on as far as it came,
+                // and the request is not sent again.
+                _ => {
+                    let _ = write_with_idle(inside, &read).await;
+                    return Kept::Over;
+                }
+            }
+        };
+        let AnswerParsed::Head(answer) = parsed else {
+            if write_with_idle(inside, &read).await.is_ok() {
+                pass_until_closed(inside, outside, true).await;
+            }
+            return Kept::Over;
+        };
+        let mut rest = read.split_off(answer.end);
+        if write_with_idle(inside, &read).await.is_err() {
+            return Kept::Over;
+        }
+        if answer.interim {
+            interim += 1;
+            if interim > MOST_INTERIM {
+                return Kept::Over;
+            }
+            read = rest;
+            continue;
+        }
+        let length = match answer.length {
+            _ if head.head_only => AnswerLength::None,
+            length => length,
+        };
+        let past = match length {
+            AnswerLength::None => rest,
+            AnswerLength::Exact(size) => {
+                let mut at = 0;
+                if forward_exact_bytes(outside, inside, &mut rest, &mut at, size)
+                    .await
+                    .is_err()
+                {
+                    return Kept::Over;
+                }
+                rest.split_off(at)
+            }
+            AnswerLength::Chunked => match forward_chunked_body(outside, inside, &rest).await {
+                Ok(past) => past,
+                Err(_) => return Kept::Over,
+            },
+            AnswerLength::UntilClose => {
+                if write_with_idle(inside, &rest).await.is_ok() {
+                    pass_until_closed(inside, outside, true).await;
+                }
+                return Kept::Over;
+            }
+        };
+        // Bytes past the answer's end are no part of it, nor of the next.
+        return match past.is_empty() && !answer.closes {
+            true => Kept::Again,
+            false => Kept::Done,
+        };
+    }
+}
+
+/// What became of a connection to a site, kept for the next request, while that came.
+enum Waited {
+    Open,
+    /// The site closed it, or it broke.
+    Closed,
+    /// The site sent something more.
+    Spoke,
+}
+
+/// Whether the site closed or wrote to `outside` since its last answer, looked at once,
+/// without waiting.
+async fn waited(outside: &mut impl Conn) -> Waited {
+    let mut byte = [0u8; 1];
+    let mut buffer = ReadBuf::new(&mut byte);
+    let polled =
+        std::future::poll_fn(|context| Poll::Ready(Pin::new(&mut *outside).poll_read(context, &mut buffer))).await;
+    match polled {
+        Poll::Pending => Waited::Open,
+        Poll::Ready(Ok(())) if buffer.filled().is_empty() => Waited::Closed,
+        Poll::Ready(Ok(())) => Waited::Spoke,
+        Poll::Ready(Err(_)) => Waited::Closed,
+    }
+}
+
+/// Where an answer's body ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AnswerLength {
+    /// It has none.
+    None,
+    Exact(u64),
+    Chunked,
+    /// Where the site closes the connection.
+    UntilClose,
+}
+
+/// The head of a site's answer, as far as it tells where the answer ends.
+#[derive(PartialEq, Eq, Debug)]
+struct AnswerHead {
+    /// Where its head ends, past its empty line.
+    end: usize,
+    /// An interim answer (`1xx` but `101`): the answer to the request follows it.
+    interim: bool,
+    length: AnswerLength,
+    /// The site closes the connection after it.
+    closes: bool,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum AnswerParsed {
+    More,
+    /// Its end cannot be told for certain.
+    Doubtful,
+    Head(AnswerHead),
+}
+
+/// Whether `text` is a token as HTTP's names and methods are: letters, digits and
+/// ``!#$%&'*+-.^_`|~``.
+fn token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+/// Whether the header `name` spells one that frames a message or names its site with `_` for
+/// `-`, which some servers read as the same.
+fn disguised(name: &str) -> bool {
+    const FRAMING: [&str; 6] = [
+        "content-length",
+        "transfer-encoding",
+        "host",
+        "connection",
+        "upgrade",
+        "expect",
+    ];
+    name.contains('_')
+        && FRAMING
+            .iter()
+            .any(|real| name.replace('_', "-").eq_ignore_ascii_case(real))
+}
+
+/// The head of a site's answer at the start of `data`, strictly: whatever about it could be
+/// read two ways (two lengths, a length and chunks, an odd name or line end, a coding other
+/// than chunked) is `Doubtful`. Answers to `HEAD` have no body either; the caller knows those.
+fn parse_answer_head(data: &[u8]) -> AnswerParsed {
+    let found = data.windows(4).position(|four| four == b"\r\n\r\n");
+    let head = &data[..found.unwrap_or(data.len())];
+    let bare = head.iter().enumerate().any(|(at, &byte)| match byte {
+        b'\n' => at == 0 || head[at - 1] != b'\r',
+        b'\r' => at + 1 < head.len() && head[at + 1] != b'\n',
+        _ => false,
+    });
+    let Some(found) = found else {
+        return if bare {
+            AnswerParsed::Doubtful
+        } else {
+            AnswerParsed::More
+        };
+    };
+    if bare {
+        return AnswerParsed::Doubtful;
+    }
+    // Values may hold bytes that are not UTF-8; only names and the few values read here count.
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().unwrap_or_default();
+    let Some((version, rest)) = status_line.split_once(' ') else {
+        return AnswerParsed::Doubtful;
+    };
+    let status = rest
+        .get(..3)
+        .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()));
+    let (Some(status), true) = (status, rest.len() == 3 || rest.as_bytes()[3] == b' ') else {
+        return AnswerParsed::Doubtful;
+    };
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") || status == "101" {
+        return AnswerParsed::Doubtful;
+    }
+    let mut closes = version == "HTTP/1.0";
+    let (mut length, mut chunked) = (None, false);
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            return AnswerParsed::Doubtful;
+        };
+        if !token(name) || disguised(name) {
+            return AnswerParsed::Doubtful;
+        }
+        let value = value.trim_matches([' ', '\t']);
+        if name.eq_ignore_ascii_case("content-length") {
+            match (length, value.parse::<u64>()) {
+                (None, Ok(size)) if value.bytes().all(|byte| byte.is_ascii_digit()) => length = Some(size),
+                _ => return AnswerParsed::Doubtful,
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if chunked || !value.eq_ignore_ascii_case("chunked") {
+                return AnswerParsed::Doubtful;
+            }
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("connection") {
+            closes |= value
+                .split(',')
+                .any(|option| option.trim_matches([' ', '\t']).eq_ignore_ascii_case("close"));
+        }
+    }
+    let interim = status.starts_with('1');
+    let length = match (length, chunked) {
+        (Some(_), true) => return AnswerParsed::Doubtful,
+        _ if interim || status == "204" || status == "304" => AnswerLength::None,
+        (Some(size), false) => AnswerLength::Exact(size),
+        (None, true) => AnswerLength::Chunked,
+        (None, false) => AnswerLength::UntilClose,
+    };
+    AnswerParsed::Head(AnswerHead {
+        end: found + 4,
+        interim,
+        length,
+        closes,
+    })
 }
 
 /// Passes bytes both ways between `inside` and `outside` until both have closed, or until
@@ -1648,14 +2082,35 @@ struct HttpHead {
     port: Option<u16>,
     /// It asks to be passed on to wherever its target says (`CONNECT`).
     connect: bool,
-    rewritten_head: Vec<u8>,
+    /// Its request line and the headers passed on, each with its line end; its own
+    /// `Connection` headers are not among them (`rewritten`).
+    lines: Vec<u8>,
     body_offset: usize,
     framing: HttpFraming,
-    /// It asks for a WebSocket: `rewritten_head` then says `Connection: Upgrade`, not `close`.
+    /// It asks for a WebSocket: `rewritten` then says `Connection: Upgrade`, not `close`.
     upgrade: bool,
     /// It waits for a go-ahead before it sends its body (`Expect: 100-continue`), which
-    /// `rewritten_head` no longer asks of the site.
+    /// `rewritten` no longer asks of the site.
     expects_continue: bool,
+    /// Another request may follow it on the connection: where it ends is certain for any
+    /// server. An HTTP/1.1 `GET` or `HEAD` with no body (no length, or `Content-Length: 0`, and
+    /// no `Transfer-Encoding`), no `Upgrade` or `Expect`, that does not ask to close.
+    may_continue: bool,
+    /// A `HEAD`: its answer has no body, whatever the answer's head says.
+    head_only: bool,
+}
+
+impl HttpHead {
+    /// The head as the site gets it: asked to keep the connection when `kept`, else to close it
+    /// after the answer (or to switch to the WebSocket asked for).
+    fn rewritten(&self, kept: bool) -> Vec<u8> {
+        let connection: &[u8] = match (kept, self.upgrade) {
+            (true, _) => b"",
+            (false, true) => b"Connection: Upgrade\r\n",
+            (false, false) => b"Connection: close\r\n",
+        };
+        [&self.lines[..], connection, b"\r\n"].concat()
+    }
 }
 
 enum HttpParsed {
@@ -1757,8 +2212,7 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
     else {
         return HttpParsed::Invalid;
     };
-    if method.is_empty()
-        || method.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    if !token(method)
         || target.is_empty()
         || target.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
         || !version.starts_with("HTTP/1.")
@@ -1788,15 +2242,20 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
     let mut content_length: Option<u64> = None;
     let mut transfer_chunked = false;
     let (mut websocket, mut asks_upgrade, mut expects_continue) = (false, false, false);
-    let mut rewritten = Vec::with_capacity(end + 32);
-    rewritten.extend_from_slice(request_line.as_bytes());
-    rewritten.extend_from_slice(b"\r\n");
+    // Whatever makes it doubtful that another request may follow it on the connection.
+    let (mut upgrade_named, mut expect_named, mut closes) = (false, false, false);
+    let mut lines_kept = Vec::with_capacity(end + 32);
+    lines_kept.extend_from_slice(request_line.as_bytes());
+    lines_kept.extend_from_slice(b"\r\n");
 
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             return HttpParsed::Invalid;
         };
-        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+        // A name that is no token (whitespace before the colon, a line folded onto the one
+        // before it) or one spelled `Content_Length` is read one way here and another by some
+        // server. So is a value with a control character in it.
+        if !token(name) || disguised(name) || value.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
             return HttpParsed::Invalid;
         }
         // Only the spaces and tabs HTTP allows around a value: any other whitespace stays, and a
@@ -1825,15 +2284,19 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
             }
             transfer_chunked = true;
         } else if name.eq_ignore_ascii_case("upgrade") {
+            upgrade_named = true;
             websocket |= val.eq_ignore_ascii_case("websocket");
         } else if name.eq_ignore_ascii_case("connection") {
-            asks_upgrade |= val
-                .split(',')
-                .any(|option| option.trim_matches([' ', '\t']).eq_ignore_ascii_case("upgrade"));
-        } else if name.eq_ignore_ascii_case("expect") && val.eq_ignore_ascii_case("100-continue") {
-            // Answered by the filter itself (`forward_http`): the site is asked without it.
-            expects_continue = true;
-            continue;
+            let options = || val.split(',').map(|option| option.trim_matches([' ', '\t']));
+            asks_upgrade |= options().any(|option| option.eq_ignore_ascii_case("upgrade"));
+            closes |= options().any(|option| option.eq_ignore_ascii_case("close"));
+        } else if name.eq_ignore_ascii_case("expect") {
+            expect_named = true;
+            if val.eq_ignore_ascii_case("100-continue") {
+                // Answered by the filter itself (`forward_http`): the site is asked without it.
+                expects_continue = true;
+                continue;
+            }
         }
         if name.eq_ignore_ascii_case("connection")
             || name.eq_ignore_ascii_case("proxy-connection")
@@ -1841,8 +2304,8 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
         {
             continue;
         }
-        rewritten.extend_from_slice(line.as_bytes());
-        rewritten.extend_from_slice(b"\r\n");
+        lines_kept.extend_from_slice(line.as_bytes());
+        lines_kept.extend_from_slice(b"\r\n");
     }
 
     if content_length.is_some() && transfer_chunked {
@@ -1873,22 +2336,25 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
     // Only a WebSocket, and only asked for as a browser asks: any other upgrade (HTTP/2 in
     // clear text, say) could carry requests for other names, and stays a plain request.
     let upgrade = websocket && asks_upgrade && matches!(framing, HttpFraming::None);
-    let connection: &[u8] = if upgrade {
-        b"Connection: Upgrade\r\n\r\n"
-    } else {
-        b"Connection: close\r\n\r\n"
-    };
-    rewritten.extend_from_slice(connection);
+    let bodiless = matches!(framing, HttpFraming::None | HttpFraming::ContentLength(0));
+    let may_continue = version == "HTTP/1.1"
+        && matches!(method, "GET" | "HEAD")
+        && bodiless
+        && !upgrade_named
+        && !expect_named
+        && !closes;
 
     HttpParsed::Head(HttpHead {
         host: host.to_owned(),
         port,
         connect: method.eq_ignore_ascii_case("CONNECT"),
-        rewritten_head: rewritten,
+        lines: lines_kept,
         body_offset: end + 4,
         framing,
         upgrade,
         expects_continue,
+        may_continue,
+        head_only: method == "HEAD",
     })
 }
 
@@ -2491,12 +2957,24 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         granted: Mutex<Vec<(String, Vec<String>)>>,
         /// What the filter is to do with its HTTPS, as Incus has it marked.
         https: Mutex<Https>,
+        /// Where every site's name leads once set, `private.test`'s aside.
+        moved: Mutex<Option<SocketAddr>>,
+        /// How long each lookup of the sandboxes takes, as Incus takes it, and how many came.
+        look_takes: Mutex<Duration>,
+        looked: std::sync::atomic::AtomicUsize,
     }
+
+    /// An address on the loopback that stands for one on the local network: the stand-in may not
+    /// dial it, and a test listens there for a filter that dials it all the same.
+    const STANDS_FOR_PRIVATE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 9));
 
     const SANDBOX: &str = "debian-13-test01";
 
     impl World for Arc<StandIn> {
         async fn guests(&self) -> Result<Vec<Guest>> {
+            self.looked.fetch_add(1, Ordering::SeqCst);
+            let takes = *lock(&self.look_takes);
+            tokio::time::sleep(takes).await;
             let sites = lock(&self.granted)
                 .last()
                 .map_or_else(|| vec!["allowed.test".to_owned()], |(_, sites)| sites.clone());
@@ -2515,12 +2993,12 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         async fn resolve(&self, host: &str, _: u16) -> io::Result<Vec<SocketAddr>> {
             match host {
                 "private.test" => Ok(vec!["192.168.1.10:80".parse().unwrap()]),
-                _ => Ok(vec![self.upstream]),
+                _ => Ok(vec![lock(&self.moved).unwrap_or(self.upstream)]),
             }
         }
 
         fn may_dial(&self, address: IpAddr) -> bool {
-            address.is_loopback()
+            address.is_loopback() && address != STANDS_FOR_PRIVATE
         }
 
         async fn grant(&self, name: &str, sites: &[String]) -> Result<()> {
@@ -2561,10 +3039,19 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         stand_in: Arc<StandIn>,
         filter: Arc<Filter<Arc<StandIn>>>,
         heard: Arc<Mutex<Vec<Vec<u8>>>>,
+        /// How many connections the stand-in content network took, when it is the site.
+        connections: Arc<std::sync::atomic::AtomicUsize>,
         /// The filter's own certificate authority, as a sandbox that trusts it holds it.
         authority: CertificateDer<'static>,
         _socket: asks::Listening,
     }
+
+    /// How long the filters of these tests keep a connection for the next request: short, so
+    /// that a test's client that reads to the end is not kept waiting.
+    const TEST_KEEPING: Keeping = Keeping {
+        idle: Duration::from_millis(300),
+        most: MOST_KEPT_REQUESTS,
+    };
 
     /// The filter on 127.0.0.1, with the rules `rules` and the stand-in PC, telling nobody.
     async fn running(rules: &str) -> Running {
@@ -2581,7 +3068,17 @@ fe800000000000000211223344556677 02 40 20 80     eth0
     async fn running_with(
         rules: &str,
         tell: fn(&Question) -> Option<Notice>,
+        upstream: (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>),
+    ) -> Running {
+        running_keeping(rules, tell, upstream, TEST_KEEPING).await
+    }
+
+    /// The same, keeping connections read inside TLS as `keeping` says.
+    async fn running_keeping(
+        rules: &str,
+        tell: fn(&Question) -> Option<Notice>,
         (upstream, heard): (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>),
+        keeping: Keeping,
     ) -> Running {
         let dir = folder();
         let rules_path = dir.join("rules.toml");
@@ -2597,6 +3094,9 @@ fe800000000000000211223344556677 02 40 20 80     eth0
             there: Mutex::new(Some(Some("127.0.0.1".parse().unwrap()))),
             granted: Mutex::new(Vec::new()),
             https: Mutex::new(Https::Passed),
+            moved: Mutex::new(None),
+            look_takes: Mutex::new(Duration::ZERO),
+            looked: Default::default(),
         });
         // The sites' certificates come from the stand-in sites' authority, as real ones come
         // from one this PC trusts.
@@ -2604,12 +3104,15 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         let authority = CertificateDer::from_pem_slice(made.certificate().as_bytes()).unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(SITES_ROOT.certificate.clone()).unwrap();
-        let filter = Arc::new(Filter::new(
-            stand_in.clone(),
-            rules::Watched::at(rules_path),
-            place.clone(),
-            Reading::new(made, roots).unwrap(),
-        ));
+        let filter = Arc::new(
+            Filter::new(
+                stand_in.clone(),
+                rules::Watched::at(rules_path),
+                place.clone(),
+                Reading::new(made, roots).unwrap(),
+            )
+            .keeping(keeping),
+        );
         let socket = filter.listen().await.unwrap();
         let (http, tls) = (
             TcpListener::bind("127.0.0.1:0").await.unwrap(),
@@ -2626,6 +3129,7 @@ fe800000000000000211223344556677 02 40 20 80     eth0
             stand_in,
             filter,
             heard,
+            connections: Arc::default(),
             authority,
             _socket: socket,
         }
@@ -2692,6 +3196,32 @@ fe800000000000000211223344556677 02 40 20 80     eth0
                 ("allowed.test".into(), 443, "allowed".into()),
                 ("deb.debian.org".into(), 80, "allowed".into())
             ]
+        );
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn connections_that_come_while_the_sandboxes_are_first_looked_up_are_all_served() {
+        let filter = running(&quick(0)).await;
+        // No sandbox is known yet: the first connection looks them up, as slowly as Incus can,
+        // and the others come meanwhile.
+        *lock(&filter.stand_in.look_takes) = Duration::from_millis(300);
+        let (at, ask) = (filter.http, get("allowed.test"));
+        let asks: Vec<_> = (0..6)
+            .map(|_| {
+                let ask = ask.clone();
+                tokio::spawn(async move { exchange(at, &ask).await })
+            })
+            .collect();
+        for ask in asks {
+            let back = ask.await.unwrap();
+            assert!(back.ends_with(b"\r\n\r\nok"), "{}", String::from_utf8_lossy(&back));
+        }
+        assert_eq!(lock(&filter.heard).len(), 6);
+        assert_eq!(
+            filter.stand_in.looked.load(Ordering::SeqCst),
+            1,
+            "one lookup, waited for"
         );
         std::fs::remove_dir_all(&filter.dir).unwrap();
     }
@@ -3481,42 +4011,59 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         u8::try_from(at % 251).unwrap()
     }
 
-    /// Reads one request, head and body, into `all`; gives back its head.
-    async fn whole_request(stream: &mut (impl AsyncRead + Unpin), all: &mut Vec<u8>) -> Option<String> {
+    /// Splits one whole request, head and body, off the start of what `stream` sends into
+    /// `buffer`: its head in small letters, and its bytes.
+    async fn site_request(stream: &mut (impl AsyncRead + Unpin), buffer: &mut Vec<u8>) -> Option<(String, Vec<u8>)> {
         let mut chunk = [0u8; 16 * 1024];
         loop {
-            if let Some(end) = all.windows(4).position(|four| four == b"\r\n\r\n") {
-                let head = String::from_utf8_lossy(&all[..end]).to_ascii_lowercase();
-                let body = &all[end + 4..];
+            if let Some(end) = buffer.windows(4).position(|four| four == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
+                let body = &buffer[end + 4..];
                 let length = head
                     .lines()
                     .find_map(|line| line.strip_prefix("content-length:"))
                     .map(|length| length.trim().parse::<usize>().unwrap());
                 let whole = match length {
-                    Some(length) => body.len() >= length,
-                    None if head.contains("transfer-encoding: chunked") => body.ends_with(b"0\r\n\r\n"),
-                    None => true,
+                    Some(length) => (body.len() >= length).then_some(end + 4 + length),
+                    None if head.contains("transfer-encoding: chunked") => body
+                        .windows(5)
+                        .position(|five| five == b"0\r\n\r\n")
+                        .map(|at| end + 4 + at + 5),
+                    None => Some(end + 4),
                 };
-                if whole {
-                    return Some(head);
+                if let Some(whole) = whole {
+                    let rest = buffer.split_off(whole);
+                    return Some((head, std::mem::replace(buffer, rest)));
                 }
             }
             let got = stream.read(&mut chunk).await.ok()?;
             if got == 0 {
                 return None;
             }
-            all.extend_from_slice(&chunk[..got]);
+            buffer.extend_from_slice(&chunk[..got]);
         }
     }
 
     /// A content network's server on 127.0.0.1, serving `certificate`, as one that many sites
-    /// share: it answers each request for the site its `Host` names (`page of allowed.test`,
-    /// `page of other.test`), `/big` with `BIG` bytes, and `/ws` with a WebSocket that sends back
-    /// what it is sent. What came on each connection is kept once that one has ended, and
-    /// `(no handshake)` for one whose TLS failed.
+    /// share, which keeps a connection for more requests as such servers do. It answers each
+    /// request for the site its `Host` names (`page of allowed.test`, `page of other.test`) with
+    /// its length, a `HEAD` with that head alone, and these paths their own way: `/big` with
+    /// `BIG` bytes; `/chunked` in chunks, with a trailer; `/nocontent` a 204; `/notmodified` a
+    /// 304 that names a length; `/hints` a 103 first; `/nolength` no length, closing after it;
+    /// `/extra` more than its length; `/close` saying it closes; `/bye` closing after it without
+    /// saying so; `/die` closing without one; `/cut` cut short; `/ws` a WebSocket that sends back
+    /// what it is sent. A request that asks to close is answered and closed.
+    ///
+    /// It keeps each request whole as it comes, and what came after the last one when a
+    /// connection ends; `(no handshake)` for one whose TLS failed. It counts the connections it
+    /// took.
     async fn content_network(
         (certificate, key): (CertificateDer<'static>, PrivateKeyDer<'static>),
-    ) -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
+    ) -> (
+        SocketAddr,
+        Arc<Mutex<Vec<Vec<u8>>>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         let provider = authority::crypto();
         let mut config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -3529,81 +4076,125 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
-        let kept = heard.clone();
+        let connections: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let (kept, counted) = (heard.clone(), connections.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
                 let (acceptor, kept) = (acceptor.clone(), kept.clone());
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(stream).await else {
                         lock(&kept).push(b"(no handshake)".to_vec());
                         return;
                     };
-                    let mut all = Vec::new();
-                    if let Some(head) = whole_request(&mut tls, &mut all).await {
+                    let mut buffer = Vec::new();
+                    while let Some((head, request)) = site_request(&mut tls, &mut buffer).await {
+                        lock(&kept).push(request);
                         let host = head
                             .lines()
                             .find_map(|line| line.strip_prefix("host:"))
                             .unwrap_or("")
-                            .trim();
-                        let path = head.split(' ').nth(1).unwrap_or("/");
-                        if path == "/cut" {
-                            let _ = tls
-                                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nthe start of it")
-                                .await;
-                            let _ = tls.flush().await;
-                            lock(&kept).push(all);
-                            // Gone without TLS's word that it is done, as a broken connection goes.
-                            drop(tls.into_inner().0);
-                            return;
-                        }
-                        if path == "/ws" {
-                            lock(&kept).push(all);
-                            let agreed = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
-                            let _ = tls.write_all(agreed).await;
-                            let _ = tls.flush().await;
-                            let (mut from, mut to) = tokio::io::split(tls);
-                            let _ = tokio::io::copy(&mut from, &mut to).await;
-                            return;
-                        }
-                        if path == "/big" {
-                            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {BIG}\r\nConnection: close\r\n\r\n");
-                            let _ = tls.write_all(head.as_bytes()).await;
-                            for start in (0..BIG).step_by(64 * 1024) {
-                                let piece: Vec<u8> = (start..start + 64 * 1024).map(big_byte).collect();
-                                if tls.write_all(&piece).await.is_err() {
-                                    break;
-                                }
+                            .trim()
+                            .to_owned();
+                        let mut words = head.split(' ');
+                        let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or("/"));
+                        let page = format!("page of {host}");
+                        let sized = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", page.len());
+                        let answer = match (method, path) {
+                            ("head", _) => sized.into_bytes(),
+                            (_, "/chunked") => format!(
+                                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\npage of \r\n{:x}\r\n{host}\r\n\
+                                 0\r\nX-Trail: 1\r\n\r\n",
+                                host.len()
+                            )
+                            .into_bytes(),
+                            (_, "/nocontent") => b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+                            (_, "/notmodified") => {
+                                b"HTTP/1.1 304 Not Modified\r\nETag: \"1\"\r\nContent-Length: 99\r\n\r\n".to_vec()
                             }
-                        } else {
-                            let page = format!("page of {host}");
-                            let answer = format!(
+                            (_, "/hints") => {
+                                format!("HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n{sized}{page}")
+                                    .into_bytes()
+                            }
+                            (_, "/nolength") => b"HTTP/1.1 200 OK\r\n\r\nno length".to_vec(),
+                            (_, "/extra") => {
+                                format!("{sized}{page}HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged").into_bytes()
+                            }
+                            (_, "/close") => format!(
                                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
                                 page.len()
-                            );
-                            let _ = tls.write_all(answer.as_bytes()).await;
+                            )
+                            .into_bytes(),
+                            (_, "/die") => Vec::new(),
+                            (_, "/twolengths") => {
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcd".to_vec()
+                            }
+                            // Two lengths, then the site keeps its connection for more.
+                            (_, "/doubtful") => {
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello".to_vec()
+                            }
+                            (_, "/unsized") => b"HTTP/1.1 200 OK\r\n\r\nno length".to_vec(),
+                            (_, "/cut") => b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nthe start of it".to_vec(),
+                            (_, "/ws") => {
+                                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                                    .to_vec()
+                            }
+                            (_, "/big") => {
+                                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {BIG}\r\n\r\n");
+                                let mut big = head.into_bytes();
+                                big.extend((0..BIG).map(big_byte));
+                                big
+                            }
+                            _ => format!("{sized}{page}").into_bytes(),
+                        };
+                        let _ = tls.write_all(&answer).await;
+                        let _ = tls.flush().await;
+                        match path {
+                            "/ws" => {
+                                let (mut from, mut to) = tokio::io::split(tls);
+                                let _ = tokio::io::copy(&mut from, &mut to).await;
+                                return;
+                            }
+                            // Gone without TLS's word that it is done, as a broken connection goes.
+                            "/cut" => {
+                                drop(tls.into_inner().0);
+                                return;
+                            }
+                            "/nolength" | "/bye" | "/die" | "/twolengths" => break,
+                            _ if head.lines().any(|line| line == "connection: close") => break,
+                            _ => {}
                         }
-                        let _ = tls.shutdown().await;
                     }
-                    // Whatever comes after its one request is kept too.
+                    let _ = tls.shutdown().await;
+                    // Whatever comes after the last whole request is kept too.
                     let mut chunk = [0u8; 4096];
                     let rest = async {
                         while let Ok(got @ 1..) = tls.read(&mut chunk).await {
-                            all.extend_from_slice(&chunk[..got]);
+                            buffer.extend_from_slice(&chunk[..got]);
                         }
                     };
                     let _ = tokio::time::timeout(Duration::from_millis(300), rest).await;
-                    lock(&kept).push(all);
+                    if !buffer.is_empty() {
+                        lock(&kept).push(buffer);
+                    }
                 });
             }
         });
-        (address, heard)
+        (address, heard, connections)
     }
 
     /// The filter with the default rules, a sandbox whose HTTPS is read, and every site at one
     /// content network that serves a certificate for both `allowed.test` and `other.test`.
     async fn reading() -> Running {
+        reading_keeping(TEST_KEEPING).await
+    }
+
+    /// The same, keeping connections as `keeping` says.
+    async fn reading_keeping(keeping: Keeping) -> Running {
         let certificate = site_certificate(&SITES_ROOT, &["allowed.test", "other.test"], false);
-        let filter = running_with(&quick(0), |_| None, content_network(certificate).await).await;
+        let (address, heard, connections) = content_network(certificate).await;
+        let mut filter = running_keeping(&quick(0), |_| None, (address, heard), keeping).await;
+        filter.connections = connections;
         *lock(&filter.stand_in.https) = Https::Read;
         filter
     }
@@ -3668,9 +4259,11 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         );
         assert_eq!(
             heard(&filter, 0).await,
-            "GET / HTTP/1.1\r\nHost: allowed.test\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+            "GET / HTTP/1.1\r\nHost: allowed.test\r\nAccept: */*\r\n\r\n",
+            "asked as it came: the connection may carry another"
         );
-        assert_eq!(lock(&filter.heard).len(), 1, "one connection, one request");
+        assert_eq!(lock(&filter.heard).len(), 1, "one request");
+        assert_eq!(filter.connections.load(Ordering::SeqCst), 1, "over one connection");
         let reached: Vec<Value> = log(&filter.place.log);
         assert!(reached.iter().any(|event| event["event"] == "site"
             && event["host"] == "allowed.test"
@@ -3701,7 +4294,8 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         // A sandbox whose HTTPS is not read, as before: the same request goes through.
         *lock(&filter.stand_in.https) = Https::Passed;
         filter.filter.look().await.unwrap();
-        let back = exchange_inside(&filter, "allowed.test", &SITES_ROOT.certificate, &get("other.test")).await;
+        let closing = b"GET / HTTP/1.1\r\nHost: other.test\r\nConnection: close\r\n\r\n";
+        let back = exchange_inside(&filter, "allowed.test", &SITES_ROOT.certificate, closing).await;
         assert!(
             back.ends_with(b"\r\n\r\npage of other.test"),
             "{}",
@@ -3711,17 +4305,15 @@ fe800000000000000211223344556677 02 40 20 80     eth0
     }
 
     #[tokio::test]
-    async fn inside_tls_only_one_plain_request_for_the_same_site_and_port_passes() {
+    async fn inside_tls_each_request_must_be_a_plain_one_for_the_same_site_and_port() {
         let filter = reading().await;
         let heron = filter.authority.clone();
-        // A second request on the same connection is never passed on.
+        // A second request for another site, sent with the first, is refused when its turn comes.
         let two = b"GET /1 HTTP/1.1\r\nHost: allowed.test\r\n\r\nGET /2 HTTP/1.1\r\nHost: other.test\r\n\r\n";
-        let back = exchange_inside(&filter, "allowed.test", &heron, two).await;
-        assert!(back.ends_with(b"\r\n\r\npage of allowed.test"));
-        assert_eq!(
-            heard(&filter, 0).await,
-            "GET /1 HTTP/1.1\r\nHost: allowed.test\r\nConnection: close\r\n\r\n"
-        );
+        let back = String::from_utf8(exchange_inside(&filter, "allowed.test", &heron, two).await).unwrap();
+        assert!(back.starts_with("HTTP/1.1 200 OK\r\n"), "{back}");
+        assert!(back.contains("\r\n\r\npage of allowed.testHTTP/1.1 403 Forbidden\r\nX-Heron-Blocked: other-site\r\n"));
+        assert_eq!(heard(&filter, 0).await, "GET /1 HTTP/1.1\r\nHost: allowed.test\r\n\r\n");
         // The port it names, by `Host` or a target with its scheme, is 443 or none.
         let same = b"GET https://allowed.test/x HTTP/1.1\r\nHost: allowed.test:443\r\n\r\n";
         assert!(
@@ -3883,7 +4475,8 @@ fe800000000000000211223344556677 02 40 20 80     eth0
             site_certificate(&SITES_ROOT, &["allowed.test"], true),
             site_certificate(&elsewhere, &["allowed.test"], false),
         ] {
-            let filter = running_with(&quick(0), |_| None, content_network(certificate).await).await;
+            let (address, kept, _) = content_network(certificate).await;
+            let filter = running_with(&quick(0), |_| None, (address, kept)).await;
             *lock(&filter.stand_in.https) = Https::Read;
             let back = exchange_inside(&filter, "allowed.test", &filter.authority, &get("allowed.test")).await;
             let back = String::from_utf8(back).unwrap();
@@ -4123,6 +4716,489 @@ fe800000000000000211223344556677 02 40 20 80     eth0
                 .await
                 .starts_with("GET / HTTP/1.1\r\nHost: allowed.test\r\n"),
             "the refused connection never reached the site; the next one did"
+        );
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[test]
+    fn a_request_may_be_followed_by_another_only_when_its_end_is_certain() {
+        let parsed = |request: &str| match parse_http_head(request.as_bytes()) {
+            HttpParsed::Head(head) => Some(head.may_continue),
+            _ => None,
+        };
+        let head = |method: &str, more: &str| format!("{method} / HTTP/1.1\r\nHost: a.org\r\n{more}\r\n");
+        assert_eq!(parsed(&head("GET", "")), Some(true));
+        assert_eq!(parsed(&head("HEAD", "")), Some(true));
+        assert_eq!(parsed(&head("GET", "Content-Length: 0\r\n")), Some(true));
+        for passed_as_the_last in [
+            head("GET", "Content-Length: 5\r\n"),
+            head("GET", "Transfer-Encoding: chunked\r\n"),
+            head("POST", ""),
+            head("get", ""),
+            head("GET", "Upgrade: h2c\r\n"),
+            head("GET", "Expect: 100-continue\r\n"),
+            head("GET", "Expect: something\r\n"),
+            head("GET", "Connection: keep-alive, close\r\n"),
+            "GET / HTTP/1.0\r\nHost: a.org\r\n\r\n".to_owned(),
+        ] {
+            assert_eq!(parsed(&passed_as_the_last), Some(false), "{passed_as_the_last:?}");
+        }
+        // What a lenient server might read as a body, or as a second request, is no request.
+        for refused in [
+            head("GET", "Content-Length: 0\r\nContent-Length: 5\r\n"),
+            head("GET", "Content_Length: 5\r\n"),
+            head("GET", "transfer_encoding: chunked\r\n"),
+            head("GET", "X-A: 1\r\n Transfer-Encoding: chunked\r\n"),
+            head("GET", "X-A: 1\r\n\tHost: other.test\r\n"),
+            head("GET", "Content-Length : 5\r\n"),
+            head("GET", "X-[A]: 1\r\n"),
+            head("GET", "X-A: 1\u{b}2\r\n"),
+            head("GET", "X-A: 1\u{7f}\r\n"),
+            head("G(T", ""),
+            head("GET", "Transfer-Encoding: chunked, identity\r\n"),
+        ] {
+            assert_eq!(parsed(&refused), None, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_s_end_is_read_strictly() {
+        let parsed = |answer: &str| parse_answer_head(answer.as_bytes());
+        // A whole head, `text`, read as ending where it does.
+        let head = |text: &str, length, closes, interim| {
+            AnswerParsed::Head(AnswerHead {
+                end: text.len(),
+                interim,
+                length,
+                closes,
+            })
+        };
+        let sized = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+        let with_body = format!("{sized}hello");
+        assert_eq!(parsed(&with_body), head(sized, AnswerLength::Exact(5), false, false));
+        assert_eq!(parsed(&sized[..20]), AnswerParsed::More);
+        let chunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: Chunked\r\n\r\n";
+        assert_eq!(parsed(chunked), head(chunked, AnswerLength::Chunked, false, false));
+        let open = "HTTP/1.1 200 OK\r\n\r\n";
+        assert_eq!(parsed(open), head(open, AnswerLength::UntilClose, false, false));
+        let unchanged = "HTTP/1.1 304 Not Modified\r\nContent-Length: 99\r\n\r\n";
+        assert_eq!(parsed(unchanged), head(unchanged, AnswerLength::None, false, false));
+        let empty = "HTTP/1.1 204 No Content\r\n\r\n";
+        assert_eq!(parsed(empty), head(empty, AnswerLength::None, false, false));
+        let hints = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+        assert_eq!(parsed(hints), head(hints, AnswerLength::None, false, true));
+        let closing = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive, Close\r\n\r\n";
+        assert_eq!(parsed(closing), head(closing, AnswerLength::Exact(0), true, false));
+        let older = "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(parsed(older), head(older, AnswerLength::Exact(0), true, false));
+        for doubtful in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent_Length: 5\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nX-A: 1\r\n Content-Length: 5\r\n\r\n",
+            "HTTP/1.1 200 OK\nContent-Length: 5\r\n\r\n",
+            "HTTP/1.1 101 Switching Protocols\r\n\r\n",
+            "HTTP/2 200\r\n\r\n",
+            "HTTP/1.1 20 OK\r\n\r\n",
+        ] {
+            assert_eq!(parsed(doubtful), AnswerParsed::Doubtful, "{doubtful:?}");
+        }
+    }
+
+    /// A sandbox's client on one connection read inside TLS, for `allowed.test`, that reads each
+    /// answer by what its head says, as one that keeps a connection does.
+    struct Client {
+        tls: tokio_rustls::client::TlsStream<TcpStream>,
+        buffer: Vec<u8>,
+    }
+
+    impl Client {
+        async fn to(filter: &Running) -> Self {
+            let tls = tls_to(filter.tls, "allowed.test", &filter.authority, &[b"http/1.1"]);
+            Self {
+                tls: tls.await.unwrap(),
+                buffer: Vec::new(),
+            }
+        }
+
+        async fn send(&mut self, bytes: &[u8]) {
+            self.tls.write_all(bytes).await.unwrap();
+            self.tls.flush().await.unwrap();
+        }
+
+        /// More of what comes: `false` once the connection has ended.
+        async fn more(&mut self) -> bool {
+            let mut chunk = [0u8; 16 * 1024];
+            match tokio::time::timeout(Duration::from_secs(5), self.tls.read(&mut chunk)).await {
+                Ok(Ok(got)) if got > 0 => {
+                    self.buffer.extend_from_slice(&chunk[..got]);
+                    true
+                }
+                Ok(_) => false,
+                Err(_) => panic!("nothing came"),
+            }
+        }
+
+        /// The next answer, head and body; no body for `head_only` (one to a `HEAD`), a `1xx`,
+        /// `204` or `304`.
+        async fn answer(&mut self, head_only: bool) -> (String, Vec<u8>) {
+            let end = loop {
+                if let Some(at) = self.buffer.windows(4).position(|four| four == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                assert!(
+                    self.more().await,
+                    "ended before an answer: {:?}",
+                    String::from_utf8_lossy(&self.buffer)
+                );
+            };
+            let head = String::from_utf8_lossy(&self.buffer[..end]).into_owned();
+            let lower = head.to_ascii_lowercase();
+            let status = &head[9..12];
+            let length = lower
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|length| length.trim().parse::<usize>().unwrap());
+            let body_end = loop {
+                let body = &self.buffer[end..];
+                let found = if head_only || status.starts_with('1') || status == "204" || status == "304" {
+                    Some(0)
+                } else if let Some(length) = length {
+                    (body.len() >= length).then_some(length)
+                } else {
+                    // Chunked: its last chunk, then its trailers up to an empty line.
+                    let last = if body.starts_with(b"0\r\n") {
+                        Some(0)
+                    } else {
+                        body.windows(5).position(|five| five == b"\r\n0\r\n").map(|at| at + 2)
+                    };
+                    last.and_then(|last| {
+                        let after = &body[last..];
+                        let trailers = after.windows(4).position(|four| four == b"\r\n\r\n");
+                        let blank = after.starts_with(b"0\r\n\r\n").then_some(1);
+                        blank.or(trailers).map(|at| last + at + 4)
+                    })
+                };
+                if let Some(found) = found {
+                    break found;
+                }
+                assert!(
+                    self.more().await,
+                    "ended in an answer: {:?}",
+                    String::from_utf8_lossy(&self.buffer)
+                );
+            };
+            let rest = self.buffer.split_off(end + body_end);
+            let body = self.buffer.split_off(end);
+            self.buffer = rest;
+            (head, body)
+        }
+
+        /// Whether the filter ended the connection, with nothing more than what was read.
+        async fn ended(&mut self) -> bool {
+            self.buffer.is_empty() && !self.more().await
+        }
+    }
+
+    fn request(method: &str, path: &str) -> Vec<u8> {
+        format!("{method} {path} HTTP/1.1\r\nHost: allowed.test\r\n\r\n").into_bytes()
+    }
+
+    /// What the site was asked, each request as it came.
+    fn asked(filter: &Running) -> Vec<String> {
+        lock(&filter.heard)
+            .iter()
+            .map(|request| String::from_utf8_lossy(request).into_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn bodiless_requests_share_one_connection_to_the_site_and_get_their_own_answers() {
+        let filter = reading().await;
+        let mut client = Client::to(&filter).await;
+        let page = b"page of allowed.test".to_vec();
+        client.send(&request("GET", "/")).await;
+        assert_eq!(client.answer(false).await.1, page);
+        client.send(&request("GET", "/chunked")).await;
+        let chunked = b"8\r\npage of \r\nc\r\nallowed.test\r\n0\r\nX-Trail: 1\r\n\r\n".to_vec();
+        assert_eq!(client.answer(false).await.1, chunked, "chunks and trailer as they came");
+        client.send(&request("HEAD", "/")).await;
+        let (head, body) = client.answer(true).await;
+        assert!(head.contains("Content-Length: 20") && body.is_empty());
+        client.send(&request("GET", "/nocontent")).await;
+        assert!(client.answer(false).await.0.starts_with("HTTP/1.1 204 "));
+        client.send(&request("GET", "/notmodified")).await;
+        assert!(
+            client.answer(false).await.0.starts_with("HTTP/1.1 304 "),
+            "its length names no body"
+        );
+        client.send(&request("GET", "/hints")).await;
+        assert!(client.answer(false).await.0.starts_with("HTTP/1.1 103 "));
+        assert_eq!(client.answer(false).await.1, page, "the answer after the hints");
+        // Two at once: answered in turn.
+        client
+            .send(&[request("GET", "/1"), request("GET", "/2")].concat())
+            .await;
+        assert_eq!(client.answer(false).await.1, page);
+        assert_eq!(client.answer(false).await.1, page);
+        let paths = ["/", "/chunked", "/", "/nocontent", "/notmodified", "/hints", "/1", "/2"];
+        let methods = ["GET", "GET", "HEAD", "GET", "GET", "GET", "GET", "GET"];
+        let sent: Vec<String> = methods
+            .iter()
+            .zip(paths)
+            .map(|(method, path)| String::from_utf8(request(method, path)).unwrap())
+            .collect();
+        assert_eq!(asked(&filter), sent, "each as it came, none asked to close");
+        assert_eq!(filter.connections.load(Ordering::SeqCst), 1, "all over one connection");
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_later_request_on_a_kept_connection_is_checked_as_the_first_was() {
+        let filter = reading().await;
+        let later: [(&[u8], &str); 4] = [
+            (b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n", "other-site"),
+            (b"GET / HTTP/1.1\r\nHost: allowed.test:8443\r\n\r\n", "other-site"),
+            (
+                b"CONNECT allowed.test:443 HTTP/1.1\r\nHost: allowed.test:443\r\n\r\n",
+                "other-site",
+            ),
+            (
+                b"GET / HTTP/1.1\r\nHost: allowed.test\r\nX-A: 1\r\n Host: other.test\r\n\r\n",
+                "no-name",
+            ),
+        ];
+        for (passed, (request, why)) in later.into_iter().enumerate() {
+            let mut client = Client::to(&filter).await;
+            client.send(&get("allowed.test")).await;
+            assert_eq!(client.answer(false).await.1, b"page of allowed.test");
+            client.send(request).await;
+            let (head, _) = client.answer(false).await;
+            assert!(head.contains(&format!("X-Heron-Blocked: {why}\r\n")), "{head}");
+            assert!(client.ended().await, "and it ends there");
+            assert_eq!(lock(&filter.heard).len(), passed + 1, "only the first reached the site");
+        }
+        // Nothing more reaches it when the connections to it end.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(lock(&filter.heard).len(), 4);
+        assert_eq!(
+            blocked_in(&filter),
+            [
+                ("other.test".to_owned(), 443, "other-site".to_owned()),
+                ("allowed.test".to_owned(), 443, "other-site".to_owned()),
+                ("(no name)".to_owned(), 443, "no-name".to_owned())
+            ]
+        );
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    /// Each first request is followed, in the same write, by one a lenient server could take
+    /// for the rest of it: no site ever sees that one.
+    #[tokio::test]
+    async fn what_a_lenient_server_could_read_as_more_never_reaches_it() {
+        let filter = reading().await;
+        let smuggled = "GET /smuggled HTTP/1.1\r\nHost: allowed.test\r\n\r\n";
+        let refused = [
+            "Content-Length: 0\r\nContent-Length: 47\r\n",
+            "Content_Length: 47\r\n",
+            "Transfer_Encoding: chunked\r\n",
+            "X-A: 1\r\n\tTransfer-Encoding: chunked\r\n",
+            "X-[A]: 1\r\n",
+            "X-A: 1\u{b}\r\n",
+        ];
+        for more in refused {
+            let mut client = Client::to(&filter).await;
+            client
+                .send(format!("GET / HTTP/1.1\r\nHost: allowed.test\r\n{more}\r\n{smuggled}").as_bytes())
+                .await;
+            let (head, _) = client.answer(false).await;
+            assert!(head.contains("X-Heron-Blocked: no-name"), "{more:?}: {head}");
+            assert!(client.ended().await);
+        }
+        // Passed on as the last request on its connection, with a body or with something that
+        // makes its end doubtful: what follows it goes nowhere.
+        let passed = [
+            "GET / HTTP/1.1\r\nHost: allowed.test\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 5\r\n\r\nhello",
+            "GET / HTTP/1.1\r\nHost: allowed.test\r\nExpect: 100-continue\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: allowed.test\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: allowed.test\r\nConnection: close\r\n\r\n",
+            "GET / HTTP/1.0\r\nHost: allowed.test\r\n\r\n",
+            "get / HTTP/1.1\r\nHost: allowed.test\r\n\r\n",
+        ];
+        for first in passed {
+            let both = format!("{first}{smuggled}");
+            let back = exchange_inside(&filter, "allowed.test", &filter.authority, both.as_bytes()).await;
+            assert!(back.ends_with(b"page of allowed.test"), "{first:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let asked = asked(&filter);
+        assert_eq!(asked.len(), passed.len(), "{asked:?}");
+        assert!(asked.iter().all(|request| request.contains("Connection: close\r\n")));
+        assert!(!asked.iter().any(|request| request.contains("smuggled")));
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_whose_end_is_not_certain_ends_the_connection() {
+        let filter = reading().await;
+        // No length: passed on until the site closes; the request sent with it goes nowhere.
+        for (path, answer) in [
+            ("/nolength", &b"HTTP/1.1 200 OK\r\n\r\nno length"[..]),
+            (
+                "/twolengths",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcd",
+            ),
+        ] {
+            let both = [request("GET", path), request("GET", "/after")].concat();
+            assert_eq!(
+                exchange_inside(&filter, "allowed.test", &filter.authority, &both).await,
+                answer
+            );
+        }
+        // Bytes past an answer's length are no part of it, nor of the next one: the connection
+        // ends, and a request sent on it gets nothing.
+        let mut client = Client::to(&filter).await;
+        client.send(&request("GET", "/extra")).await;
+        assert_eq!(client.answer(false).await.1, b"page of allowed.test");
+        // Sent as the filter ends it: the write may find it gone.
+        let _ = client.tls.write_all(&request("GET", "/after")).await;
+        let _ = client.tls.flush().await;
+        assert!(client.ended().await, "it ends without them");
+        // A site that says it closes, and has not yet: the connection ends all the same, and a
+        // request sent on it gets nothing.
+        let mut client = Client::to(&filter).await;
+        client.send(&request("GET", "/close")).await;
+        assert_eq!(client.answer(false).await.1, b"page of allowed.test");
+        let _ = client.tls.write_all(&request("GET", "/after")).await;
+        let _ = client.tls.flush().await;
+        assert!(client.ended().await);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let asked = asked(&filter);
+        assert!(!asked.iter().any(|request| request.contains("/after")), "{asked:?}");
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_that_asks_again_after_an_answer_of_doubtful_end_is_not_left_waiting() {
+        let filter = reading().await;
+        // Answers whose end is not certain, from a site that keeps its connection: a kept request
+        // did not ask it to close.
+        for (path, answer) in [
+            (
+                "/doubtful",
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"[..],
+            ),
+            ("/unsized", b"HTTP/1.1 200 OK\r\n\r\nno length"),
+        ] {
+            let mut client = Client::to(&filter).await;
+            client.send(&request("GET", path)).await;
+            while client.buffer.len() < answer.len() {
+                assert!(client.more().await, "{path}");
+            }
+            assert_eq!(client.buffer, answer, "{path}");
+            client.buffer.clear();
+            // Taking it for whole, the sandbox asks again: the connection ends at once, rather
+            // than when nothing came for `IDLE_TIME`.
+            client.send(&request("GET", "/after")).await;
+            assert!(client.ended().await, "{path}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let asked = asked(&filter);
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(!asked.iter().any(|request| request.contains("/after")), "{asked:?}");
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_site_that_closed_between_requests_is_reached_again_and_nothing_is_sent_twice() {
+        let filter = reading().await;
+        let mut client = Client::to(&filter).await;
+        client.send(&request("GET", "/bye")).await;
+        assert_eq!(client.answer(false).await.1, b"page of allowed.test");
+        // The site has closed its end by the time the next request comes.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.send(&request("GET", "/next")).await;
+        assert_eq!(client.answer(false).await.1, b"page of allowed.test");
+        assert_eq!(filter.connections.load(Ordering::SeqCst), 2, "a new connection for it");
+        // One it closes on without an answer is not asked again: the sandbox's connection ends.
+        client.send(&request("GET", "/die")).await;
+        assert!(client.ended().await);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(filter.connections.load(Ordering::SeqCst), 2);
+        let sent: Vec<String> = ["/bye", "/next", "/die"]
+            .iter()
+            .map(|path| String::from_utf8(request("GET", path)).unwrap())
+            .collect();
+        assert_eq!(asked(&filter), sent, "each once");
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_site_reached_again_is_refused_when_its_name_now_leads_to_a_private_address() {
+        let filter = reading().await;
+        let private = TcpListener::bind((STANDS_FOR_PRIVATE, 0)).await.unwrap();
+        let mut client = Client::to(&filter).await;
+        client.send(&request("GET", "/bye")).await;
+        assert_eq!(client.answer(false).await.1, b"page of allowed.test");
+        // The site has closed its end, and its name now leads to the local network.
+        *lock(&filter.stand_in.moved) = Some(private.local_addr().unwrap());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.send(&request("GET", "/next")).await;
+        let (head, _) = client.answer(false).await;
+        assert!(head.contains("X-Heron-Blocked: private-address\r\n"), "{head}");
+        assert!(client.ended().await);
+        let dialled = tokio::time::timeout(Duration::from_millis(300), private.accept()).await;
+        assert!(dialled.is_err(), "nothing reached the private address");
+        assert_eq!(asked(&filter).len(), 1);
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rules_changed_while_a_connection_is_kept_apply_to_its_next_request() {
+        let filter = reading().await;
+        let mut client = Client::to(&filter).await;
+        client.send(&request("GET", "/")).await;
+        assert_eq!(client.answer(false).await.1, b"page of allowed.test");
+        let never = quick(0).replace("never         = []", "never         = [\"allowed.test\"]");
+        std::fs::write(filter.dir.join("rules.toml"), never).unwrap();
+        client.send(&request("GET", "/then")).await;
+        let (head, _) = client.answer(false).await;
+        assert!(head.contains("X-Heron-Blocked: rule\r\n"), "{head}");
+        assert!(client.ended().await);
+        assert_eq!(lock(&filter.heard).len(), 1, "the second never reached the site");
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_kept_connection_ends_when_idle_or_after_its_most_requests() {
+        let filter = reading().await;
+        let mut client = Client::to(&filter).await;
+        let sent = Instant::now();
+        client.send(&request("GET", "/")).await;
+        client.answer(false).await;
+        assert!(client.ended().await);
+        assert!(sent.elapsed() >= TEST_KEEPING.idle, "ended once idle");
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+
+        let filter = reading_keeping(Keeping {
+            idle: TEST_KEEPING.idle,
+            most: 3,
+        })
+        .await;
+        let mut client = Client::to(&filter).await;
+        for path in ["/1", "/2", "/3"] {
+            client.send(&request("GET", path)).await;
+            assert_eq!(client.answer(false).await.1, b"page of allowed.test");
+        }
+        assert!(client.ended().await, "after the third");
+        let asked = asked(&filter);
+        assert!(!asked[0].contains("Connection") && !asked[1].contains("Connection"));
+        assert!(
+            asked[2].ends_with("Connection: close\r\n\r\n"),
+            "the last is asked to close"
         );
         std::fs::remove_dir_all(&filter.dir).unwrap();
     }
