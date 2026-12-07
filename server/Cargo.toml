@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 heron-core.workspace = true
 anyhow.workspace = true
+bytes = "1.12.2"
+h2 = "0.4.21"
+http = "1.6.0"
 libc = "0.2.191"
 rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "pem", "ring"] }
 rmcp = { version = "3.11.0", features = ["server", "transport-io", "macros"] }

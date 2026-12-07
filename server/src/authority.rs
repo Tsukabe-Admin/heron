@@ -289,9 +289,10 @@ impl Sites {
         self.authority.certificate()
     }
 
-    /// What serves a TLS connection opened for `host`: a certificate for that name alone, and
-    /// HTTP/1.1 alone. HTTP/2 would carry requests for many names on one connection, and each
-    /// connection is checked against the one name it was opened for.
+    /// What serves a TLS connection opened for `host`: a certificate for that name alone,
+    /// offering HTTP/1.1. The filter offers HTTP/2 instead, with the same certificate and
+    /// sessions (`proxy::speaking_h2`), when the site takes it, and checks each stream against
+    /// the one name the connection was opened for.
     pub fn serve(&self, host: &str) -> Result<Arc<ServerConfig>> {
         if let Some((made, config)) = lock(&self.kept).by_site.get(host)
             && made.elapsed() < SITE_RENEW

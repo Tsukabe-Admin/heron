@@ -137,6 +137,7 @@ pub(super) fn site_words(host: &str, port: u16, allowed: bool, why: Option<&str>
         Some("http-only") => "it passes over http:// only",
         Some("other-site") => "asked for inside an https:// connection opened for another site",
         Some("bad-certificate") => "its certificate did not pass Heron's check",
+        Some("not-ready") => "the sandbox was not yet set up to have its https:// read",
         _ => "blocked",
     };
     match host {
