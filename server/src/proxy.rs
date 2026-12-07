@@ -17,18 +17,30 @@
 //! blocked without one, and the newest question counts it. Only one of its questions at a time
 //! shows a desktop notice. A connection that passes nothing either way for `IDLE_TIME` is closed.
 //!
-//! Limits it accepts: it decides by the first name a connection gives, and inside TLS it sees
-//! nothing after that name. A server that many sites share (a content network: Fastly,
-//! Cloudflare) answers for whichever of them the request inside names, whatever name the
-//! connection opened with: on 2026-12-05 `curl https://deb.debian.org -H 'Host: www.python.org'`
-//! got python.org's page. So a sandbox that may open TLS to one such site reaches the others
-//! on that network; Encrypted Client Hello, and an HTTP/2 connection used again for another
-//! name, come to the same. Hence `[sites].http_only`: a site named there gets no TLS tunnel at
-//! all (plain HTTP names its site in every request, and each request is checked), and the
-//! defaults keep Debian's mirrors, which every sandbox gets, to it. A site that needs TLS stays
-//! open to this: only reading the TLS itself would close it. Questions are answered from the
-//! window, which `asks::is_window` tells by its program; an agent with a shell as the same user
-//! can get past that, and can edit the rules file too.
+//! A server that many sites share (a content network: Fastly, Cloudflare) answers for whichever
+//! of them the request inside names, whatever name the connection opened with: on 2026-12-05
+//! `curl https://deb.debian.org -H 'Host: www.python.org'` got python.org's page. So the filter
+//! reads the HTTPS of a sandbox marked for it (`incus::Https::Read`: made since Heron did, it
+//! trusts Heron's own certificate authority, see `authority`). Once the name is allowed, the
+//! filter answers the TLS connection itself with a certificate for that name, offering HTTP/1.1
+//! only (on HTTP/2 one connection carries requests for many names), reads the one request inside
+//! as it reads plain HTTP, refuses it (`other-site`) unless it is for that same site on port
+//! 443, and only then opens a TLS connection of its own to the site, checking the site's
+//! certificate against this PC's own list of authorities (`bad-certificate` when it fails). The
+//! request and its answer then pass as over plain HTTP: one request per connection. While a new
+//! sandbox is being made to trust the authority (`Https::Pending`) its HTTPS is refused.
+//!
+//! Limits it accepts: the HTTPS of a sandbox not marked so passes unread, the filter deciding by
+//! the first name it opens with and seeing nothing after it, so such a sandbox that may use TLS
+//! with one site on a shared network reaches the others there. That is a Windows sandbox, one
+//! made before the filter read HTTPS, and any made while `[sites].read_tls` is false. A site
+//! named in `[sites].http_only` gets no TLS at all, in every sandbox: the defaults keep Debian's
+//! mirrors, which every sandbox gets, to plain HTTP. A site the sandbox may reach that itself
+//! passes requests on elsewhere (a proxy, a service that fetches what it is told) reaches what it
+//! reaches, read or not. A tool that trusts only certificates it carries itself (it pins them)
+//! fails in a read sandbox. Questions are answered from the window, which `asks::is_window` tells
+//! by its program; an agent with a shell as the same user can get past that, and can edit the
+//! rules file too, or take Heron's authority's key.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -44,13 +56,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use heron_core::{
     asks::{self, About, Asker, Choice, Kind, Notice, Place, Question, Request},
     audit,
-    incus::{self, Network},
+    incus::{self, Https, Network},
     rules::{self, Reach, Rule},
 };
+use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -58,6 +71,9 @@ use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
     sync::watch,
 };
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::authority::{self, Authority};
 
 /// Where the host sends a sandbox's HTTPS and HTTP.
 pub const TLS_PORT: u16 = 8143;
@@ -103,6 +119,8 @@ pub struct Guest {
     pub address: Option<IpAddr>,
     /// What it was given: list names and sites.
     pub sites: Vec<String>,
+    /// Whether its HTTPS is read.
+    pub https: Https,
 }
 
 /// What the filter needs from the PC. Tests put their own here.
@@ -146,6 +164,11 @@ pub enum Why {
     PrivateAddress,
     Quiet,
     HttpOnly,
+    /// A request read inside TLS is for another site, or port, than the connection was opened
+    /// for, or asks to be passed on (`CONNECT`).
+    OtherSite,
+    /// The site's own certificate did not pass the check.
+    BadCertificate,
 }
 
 impl Why {
@@ -158,6 +181,8 @@ impl Why {
             Self::PrivateAddress => "private-address",
             Self::Quiet => "quiet",
             Self::HttpOnly => "http-only",
+            Self::OtherSite => "other-site",
+            Self::BadCertificate => "bad-certificate",
         }
     }
 
@@ -182,7 +207,32 @@ impl Why {
             (Self::HttpOnly, _) => {
                 format!("Heron blocked {host} over https://: this site passes over http:// only.\n")
             }
+            (Self::OtherSite, _) => format!(
+                "Heron blocked {host}: an https:// connection reaches only the site it was opened for, on port \
+                 443. Open a connection to {host} by its own name.\n"
+            ),
+            (Self::BadCertificate, _) => format!(
+                "Heron blocked {host}: its certificate did not pass Heron's check (it has expired, is for \
+                 another name, or is not from an authority this PC trusts).\n"
+            ),
         }
+    }
+
+    /// The whole HTTP answer that tells a sandbox why its request was blocked: `502` when the
+    /// site itself failed the check, `403` for the rest.
+    fn answer(self, host: &str, asked: bool) -> Vec<u8> {
+        let page = self.page(host, asked);
+        let status = match self {
+            Self::BadCertificate => "502 Bad Gateway",
+            _ => "403 Forbidden",
+        };
+        format!(
+            "HTTP/1.1 {status}\r\nX-Heron-Blocked: {}\r\nContent-Type: text/plain; charset=utf-8\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            self.word(),
+            page.len()
+        )
+        .into_bytes()
     }
 
     /// The same for `exec`'s note, in a few words.
@@ -197,6 +247,10 @@ impl Why {
             (Self::NoName, _) => "no name: only web addresses by their full name pass, like example.org",
             (Self::PrivateAddress, _) => "it points at a private address",
             (Self::HttpOnly, _) => "it passes over http:// only: use http://, not https://",
+            (Self::OtherSite, _) => {
+                "asked for inside an https:// connection opened for another site: connect to it by its own name"
+            }
+            (Self::BadCertificate, _) => "its certificate did not pass Heron's check",
         }
     }
 }
@@ -305,6 +359,46 @@ pub struct Filter<W: World> {
     state: Mutex<State>,
     /// Held while a sandbox is given a site: one at a time.
     granting: tokio::sync::Mutex<()>,
+    reading: Reading,
+}
+
+/// What the filter reads a sandbox's HTTPS with: the certificates it serves for the sites, made
+/// by Heron's authority, and what checks a site's own certificate.
+pub struct Reading {
+    sites: authority::Sites,
+    outside: TlsConnector,
+}
+
+impl Reading {
+    /// Certificates from `authority`; a site's own must come from one of `roots`.
+    pub fn new(authority: Authority, roots: RootCertStore) -> Result<Self> {
+        let provider = authority::crypto();
+        let mut outside = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        outside.alpn_protocols = vec![b"http/1.1".to_vec()];
+        // rustls keeps sessions with the sites by their name and resumes one only with that name.
+        Ok(Self {
+            sites: authority::Sites::new(authority, provider),
+            outside: TlsConnector::from(Arc::new(outside)),
+        })
+    }
+
+    /// Heron's authority, and this PC's own list of authorities for the sites: the one its own
+    /// programs trust, which its system's updates keep current (an authority found untrustworthy
+    /// leaves it with an update, not with a new build of Heron), and no list compiled in.
+    fn of_user() -> Result<Self> {
+        let found = rustls_native_certs::load_native_certs();
+        let mut roots = RootCertStore::empty();
+        let (added, _) = roots.add_parsable_certificates(found.certs);
+        ensure!(
+            added > 0,
+            "found no certificate authorities on this PC to check the sites' certificates against: {:?}",
+            found.errors
+        );
+        Self::new(Authority::of_user()?, roots)
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -333,7 +427,7 @@ impl<W: World> Drop for Slot<'_, W> {
 }
 
 impl<W: World> Filter<W> {
-    pub fn new(world: W, rules: rules::Watched, place: Place) -> Self {
+    pub fn new(world: W, rules: rules::Watched, place: Place, reading: Reading) -> Self {
         Self {
             world,
             rules: Mutex::new(rules),
@@ -342,6 +436,7 @@ impl<W: World> Filter<W> {
             looked_at: Mutex::new(None),
             state: Mutex::new(State::default()),
             granting: tokio::sync::Mutex::new(()),
+            reading,
         }
     }
 
@@ -386,9 +481,14 @@ impl<W: World> Filter<W> {
 
     /// The sandbox at `address`, looking again when it is not known, at most once a second.
     async fn guest(&self, address: IpAddr) -> Option<Guest> {
-        if let Some(guest) = self.known_at(address) {
-            return Some(guest);
+        match self.known_at(address) {
+            Some(guest) => Some(guest),
+            None => self.again(address).await,
         }
+    }
+
+    /// The sandbox at `address` as Incus has it now, looked up again at most once a second.
+    async fn again(&self, address: IpAddr) -> Option<Guest> {
         let due = lock(&self.looked_at).is_none_or(|at| at.elapsed() >= LOOK_AT_MOST);
         if due && let Err(error) = self.look().await {
             eprintln!("could not look up the sandboxes: {error:#}");
@@ -425,7 +525,21 @@ impl<W: World> Filter<W> {
     /// One connection from `peer`.
     async fn handle(&self, mut stream: TcpStream, peer: IpAddr, web: Web) {
         // Nothing that is not a Heron sandbox is told anything.
-        let Some(guest) = self.guest(peer).await else { return };
+        let Some(mut guest) = self.guest(peer).await else {
+            return;
+        };
+        // One being made to trust Heron's authority may have just been: else its HTTPS is
+        // refused, so that none passes unread for want of the filter having heard it was done.
+        if web == Web::Tls && guest.https == Https::Pending {
+            match self.again(peer).await {
+                Some(now) if now.https != Https::Pending => guest = now,
+                _ => {
+                    let _ = stream.write_all(&TLS_ACCESS_DENIED).await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+            }
+        }
         let Some(_slot) = self.take_slot(&guest.name) else {
             return;
         };
@@ -477,6 +591,12 @@ impl<W: World> Filter<W> {
             refuse(&mut stream, web, &host, Why::PrivateAddress, false).await;
             return;
         }
+        let initial = match initial {
+            Initial::Tls { head, .. } if guest.https == Https::Read => {
+                return self.read_tls(stream, head, &guest, &host, &addresses).await;
+            }
+            initial => initial,
+        };
         let Some(mut upstream) = dial(&addresses).await else {
             return;
         };
@@ -492,6 +612,60 @@ impl<W: World> Filter<W> {
             }
             Initial::Http(None) => unreachable!(),
         }
+    }
+
+    /// A TLS connection from `guest`, which trusts Heron's authority, opened for `host`, which
+    /// may be dialled at `addresses`; `hello` is what it sent so far. The filter answers it
+    /// itself with a certificate for `host`, reads the one request inside as it reads plain
+    /// HTTP, and only when that is for `host` on port 443 opens a TLS connection of its own to
+    /// the site, whose certificate must be good for `host`, and passes the request on.
+    async fn read_tls(&self, stream: TcpStream, hello: Vec<u8>, guest: &Guest, host: &str, addresses: &[SocketAddr]) {
+        let port = Web::Tls.port();
+        let served = match self.reading.sites.serve(host) {
+            Ok(served) => served,
+            Err(error) => {
+                eprintln!("could not make a certificate for {host}: {error:#}");
+                return;
+            }
+        };
+        let replayed = Replayed {
+            read: hello,
+            at: 0,
+            stream,
+        };
+        // A client that does not trust Heron's authority, or speaks HTTP/2 only, ends here.
+        let accepted = tokio::time::timeout(NAME_TIME, TlsAcceptor::from(served).accept(replayed)).await;
+        let Ok(Ok(mut inside)) = accepted else { return };
+        let (http, body_prefix) = match tokio::time::timeout(NAME_TIME, read_http(&mut inside)).await {
+            Ok(Ok(Some(read))) => read,
+            Ok(Ok(None)) => {
+                self.blocked(guest, "(no name)", port, Why::NoName, false).await;
+                refuse_inside(&mut inside, "this site", Why::NoName).await;
+                return;
+            }
+            _ => return,
+        };
+        if let Some(asked) = other_site(&http, host) {
+            self.blocked(guest, &asked, port, Why::OtherSite, false).await;
+            refuse_inside(&mut inside, &asked, Why::OtherSite).await;
+            return;
+        }
+        let Some(tcp) = dial(addresses).await else { return };
+        let Ok(name) = ServerName::try_from(host.to_owned()) else {
+            return;
+        };
+        let mut outside = match tokio::time::timeout(CONNECT_TIME, self.reading.outside.connect(name, tcp)).await {
+            Ok(Ok(outside)) => outside,
+            Ok(Err(error)) if bad_certificate(&error) => {
+                self.blocked(guest, host, port, Why::BadCertificate, false).await;
+                refuse_inside(&mut inside, host, Why::BadCertificate).await;
+                return;
+            }
+            // The site's trouble, as a site that does not answer is.
+            _ => return,
+        };
+        self.note(&guest.name, host, port, true, None).await;
+        forward_http(&mut inside, &mut outside, http, &body_prefix).await;
     }
 
     /// Whether `guest` may reach `host`: `Err` says why not, and whether the user was asked.
@@ -906,7 +1080,8 @@ impl<W: World> Filter<W> {
     /// What comes in on `proxy.sock`.
     async fn reply(&self, request: Request) -> Value {
         match request {
-            Request::Hello => json!({"ok": true}),
+            // With the certificate of the authority it signs with, for a new sandbox to trust.
+            Request::Hello => json!({"ok": true, "certificate": self.reading.sites.certificate()}),
             Request::Answer { id, choice, .. } => self.answer(&id, &choice).await,
             Request::Blocked { env_id, since_ms } => self.blocked_since(&env_id, since_ms),
         }
@@ -949,7 +1124,7 @@ async fn read_name(stream: &mut TcpStream, web: Web) -> io::Result<(Vec<u8>, Opt
 
 /// Reads from `stream` until the HTTP request head is complete and parsed, returning the parsed
 /// head and any body prefix bytes already read after `\r\n\r\n`.
-async fn read_http(stream: &mut TcpStream) -> io::Result<Option<(HttpHead, Vec<u8>)>> {
+async fn read_http<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Option<(HttpHead, Vec<u8>)>> {
     let mut read = Vec::with_capacity(2048);
     let mut chunk = [0; 4096];
     loop {
@@ -987,19 +1162,43 @@ fn site_detail(name: &str, host: &str, more: usize) -> String {
 async fn refuse(stream: &mut TcpStream, web: Web, host: &str, why: Why, asked: bool) {
     let bytes = match web {
         Web::Tls => TLS_ACCESS_DENIED.to_vec(),
-        Web::Http => {
-            let page = why.page(host, asked);
-            format!(
-                "HTTP/1.1 403 Forbidden\r\nX-Heron-Blocked: {}\r\nContent-Type: text/plain; charset=utf-8\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
-                why.word(),
-                page.len()
-            )
-            .into_bytes()
-        }
+        Web::Http => why.answer(host, asked),
     };
     let _ = stream.write_all(&bytes).await;
     let _ = stream.shutdown().await;
+}
+
+/// Tells the sandbox why, inside a TLS connection the filter answered itself: an HTTP page.
+async fn refuse_inside(stream: &mut impl Conn, host: &str, why: Why) {
+    if write_with_idle(stream, &why.answer(host, false)).await.is_ok() {
+        let _ = stream.shutdown().await;
+    }
+}
+
+/// What a request read inside a TLS connection opened for `host` asks for instead, when it is
+/// not a plain request for `host` on port 443: the name to log (`host` itself for another port,
+/// or for `CONNECT`, which asks to be passed on).
+fn other_site(http: &HttpHead, host: &str) -> Option<String> {
+    let named = rules::host_name(&http.host);
+    let same = named.as_deref() == Some(host);
+    if same && !http.connect && http.port.is_none_or(|port| port == Web::Tls.port()) {
+        return None;
+    }
+    Some(match named {
+        _ if same => host.to_owned(),
+        Some(other) => other,
+        None => "(no name)".to_owned(),
+    })
+}
+
+/// Whether the TLS connection to a site failed on the site's certificate: expired, for another
+/// name, from an authority not trusted, or not one at all.
+fn bad_certificate(error: &io::Error) -> bool {
+    let tls = error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>());
+    matches!(
+        tls,
+        Some(rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented)
+    )
 }
 
 /// The first of `addresses` (up to `MAX_DIAL_ADDRESSES`) that answers within `CONNECT_TIME * 2`,
@@ -1024,15 +1223,25 @@ async fn dial(addresses: &[SocketAddr]) -> Option<TcpStream> {
     .flatten()
 }
 
-async fn write_with_idle(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
-    tokio::time::timeout(IDLE_TIME, stream.write_all(bytes))
+/// Either end of a connection the filter passes bytes between: TCP, or TLS over it.
+trait Conn: AsyncRead + AsyncWrite + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin> Conn for T {}
+
+/// Writes `bytes` and sends them on: TLS keeps what it is given until then.
+async fn write_with_idle(stream: &mut impl Conn, bytes: &[u8]) -> io::Result<()> {
+    let written = async {
+        stream.write_all(bytes).await?;
+        stream.flush().await
+    };
+    tokio::time::timeout(IDLE_TIME, written)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timed out"))?
 }
 
 async fn forward_exact_bytes(
-    stream: &mut TcpStream,
-    upstream: &mut TcpStream,
+    stream: &mut impl Conn,
+    upstream: &mut impl Conn,
     buf: &mut [u8],
     pos: &mut usize,
     mut remaining: u64,
@@ -1059,7 +1268,7 @@ async fn forward_exact_bytes(
     Ok(())
 }
 
-async fn read_crlf_line(stream: &mut TcpStream, buf: &mut Vec<u8>, pos: &mut usize) -> io::Result<Vec<u8>> {
+async fn read_crlf_line(stream: &mut impl Conn, buf: &mut Vec<u8>, pos: &mut usize) -> io::Result<Vec<u8>> {
     loop {
         if let Some(rel) = buf[*pos..].windows(2).position(|w| w == b"\r\n") {
             let line_end = *pos + rel + 2;
@@ -1091,7 +1300,7 @@ async fn read_crlf_line(stream: &mut TcpStream, buf: &mut Vec<u8>, pos: &mut usi
     }
 }
 
-async fn forward_chunked_body(stream: &mut TcpStream, upstream: &mut TcpStream, prefix: &[u8]) -> io::Result<()> {
+async fn forward_chunked_body(stream: &mut impl Conn, upstream: &mut impl Conn, prefix: &[u8]) -> io::Result<()> {
     let mut buf = prefix.to_vec();
     let mut pos = 0;
     loop {
@@ -1148,8 +1357,15 @@ async fn forward_chunked_body(stream: &mut TcpStream, upstream: &mut TcpStream, 
 /// A request for a WebSocket is the one exception to "one answer, then closed": when the site
 /// agrees (`101`), the connection is passed on both ways. It carries WebSocket frames from
 /// then on, which no site reads as a request for another of its names.
-async fn forward_http(stream: &mut TcpStream, upstream: &mut TcpStream, head: HttpHead, body_prefix: &[u8]) {
+async fn forward_http(stream: &mut impl Conn, upstream: &mut impl Conn, head: HttpHead, body_prefix: &[u8]) {
     if write_with_idle(upstream, &head.rewritten_head).await.is_err() {
+        return;
+    }
+    // A sandbox that waits for a go-ahead before its body (`Expect: 100-continue`, as curl sends
+    // a large upload) gets it from here, the site being asked without it: else it would wait
+    // for an answer the site holds back until the body has come.
+    let has_body = !matches!(head.framing, HttpFraming::None);
+    if head.expects_continue && has_body && write_with_idle(stream, b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err() {
         return;
     }
     let body_ok = match head.framing {
@@ -1190,10 +1406,17 @@ async fn forward_http(stream: &mut TcpStream, upstream: &mut TcpStream, head: Ht
     // of connections, until nothing came for `IDLE_TIME`.
     let mut unread = [0u8; 4096];
     let mut sending = true;
+    // Whether the site ended its answer as it should. Only then is the sandbox told that it
+    // ended: inside TLS, an answer cut short must not end as if whole.
+    let mut ended = false;
     loop {
         tokio::select! {
             answered = tokio::time::timeout(IDLE_TIME, upstream.read(&mut buf)) => match answered {
-                Ok(Ok(got)) if got > 0 => {
+                Ok(Ok(0)) => {
+                    ended = true;
+                    break;
+                }
+                Ok(Ok(got)) => {
                     if write_with_idle(stream, &buf[..got]).await.is_err() {
                         break;
                     }
@@ -1210,13 +1433,15 @@ async fn forward_http(stream: &mut TcpStream, upstream: &mut TcpStream, head: Ht
             },
         }
     }
-    let _ = stream.shutdown().await;
+    if ended {
+        let _ = stream.shutdown().await;
+    }
 }
 
 /// Passes bytes both ways between `inside` and `outside` until both have closed, or until
 /// nothing has passed either way for `idle`: a quiet connection would otherwise keep its
 /// sandbox's share and two of the filter's files for good.
-async fn splice(inside: &mut TcpStream, outside: &mut TcpStream, idle: Duration) {
+async fn splice(inside: &mut impl Conn, outside: &mut impl Conn, idle: Duration) {
     let start = tokio::time::Instant::now();
     // When bytes last came from either side, in milliseconds since `start`.
     let heard = AtomicU64::new(0);
@@ -1246,13 +1471,13 @@ async fn splice(inside: &mut TcpStream, outside: &mut TcpStream, idle: Duration)
 }
 
 /// A stream that notes when bytes last came out of it.
-struct Heard<'a> {
-    stream: &'a mut TcpStream,
+struct Heard<'a, S> {
+    stream: &'a mut S,
     start: tokio::time::Instant,
     heard: &'a AtomicU64,
 }
 
-impl AsyncRead for Heard<'_> {
+impl<S: Conn> AsyncRead for Heard<'_, S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
@@ -1268,7 +1493,7 @@ impl AsyncRead for Heard<'_> {
     }
 }
 
-impl AsyncWrite for Heard<'_> {
+impl<S: Conn> AsyncWrite for Heard<'_, S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
@@ -1283,6 +1508,52 @@ impl AsyncWrite for Heard<'_> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut *self.stream).poll_shutdown(context)
+    }
+}
+
+/// A connection whose first bytes were read already, to learn the site it wants: they come
+/// out again first, to the TLS library that answers it.
+struct Replayed {
+    read: Vec<u8>,
+    at: usize,
+    stream: TcpStream,
+}
+
+impl AsyncRead for Replayed {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.at < self.read.len() {
+            let take = (self.read.len() - self.at).min(buffer.remaining());
+            buffer.put_slice(&self.read[self.at..self.at + take]);
+            self.at += take;
+            if self.at == self.read.len() {
+                self.read = Vec::new();
+                self.at = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.stream).poll_read(context, buffer)
+    }
+}
+
+impl AsyncWrite for Replayed {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(context, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(context)
     }
 }
 
@@ -1372,11 +1643,19 @@ enum HttpFraming {
 
 struct HttpHead {
     host: String,
+    /// The port it names, in its target or `Host` (an absolute target names its scheme's when
+    /// it names none); `0` when the two differ or it is no port.
+    port: Option<u16>,
+    /// It asks to be passed on to wherever its target says (`CONNECT`).
+    connect: bool,
     rewritten_head: Vec<u8>,
     body_offset: usize,
     framing: HttpFraming,
     /// It asks for a WebSocket: `rewritten_head` then says `Connection: Upgrade`, not `close`.
     upgrade: bool,
+    /// It waits for a go-ahead before it sends its body (`Expect: 100-continue`), which
+    /// `rewritten_head` no longer asks of the site.
+    expects_continue: bool,
 }
 
 enum HttpParsed {
@@ -1426,9 +1705,20 @@ fn authority_host(authority: &str) -> Option<&str> {
     strip_port(host_port)
 }
 
+/// The port `host_port`, as `strip_port` passes it, names after its host: `0` for one too large
+/// to be a port.
+fn port_of(host_port: &str) -> Option<u16> {
+    let after_host = match host_port.find(']') {
+        Some(end) => &host_port[end + 1..],
+        None => host_port,
+    };
+    let (_, port) = after_host.split_once(':')?;
+    Some(port.parse().unwrap_or(0))
+}
+
 fn host_header_host(value: &str) -> Option<&str> {
     if value.contains('@')
-        || value.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
         || value.contains(['/', '?', '#'])
     {
         return None;
@@ -1478,20 +1768,26 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
         return HttpParsed::Invalid;
     }
 
-    let abs_host = if let Some(rest) = strip_http_scheme(target) {
+    let (abs_host, abs_port) = if let Some(rest) = strip_http_scheme(target) {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         let Some(host) = authority_host(authority) else {
             return HttpParsed::Invalid;
         };
-        Some(host)
+        let scheme_port = if target.len() - rest.len() == "http://".len() {
+            80
+        } else {
+            443
+        };
+        let named = port_of(authority.rsplit('@').next().unwrap_or(authority));
+        (Some(host), Some(named.unwrap_or(scheme_port)))
     } else {
-        None
+        (None, None)
     };
 
-    let mut host_header: Option<&str> = None;
+    let (mut host_header, mut host_port): (Option<&str>, Option<u16>) = (None, None);
     let mut content_length: Option<u64> = None;
     let mut transfer_chunked = false;
-    let (mut websocket, mut asks_upgrade) = (false, false);
+    let (mut websocket, mut asks_upgrade, mut expects_continue) = (false, false, false);
     let mut rewritten = Vec::with_capacity(end + 32);
     rewritten.extend_from_slice(request_line.as_bytes());
     rewritten.extend_from_slice(b"\r\n");
@@ -1503,7 +1799,9 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
         if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
             return HttpParsed::Invalid;
         }
-        let val = value.trim();
+        // Only the spaces and tabs HTTP allows around a value: any other whitespace stays, and a
+        // `Host` with it is refused, rather than checked without it and passed on with it.
+        let val = value.trim_matches([' ', '\t']);
         if name.eq_ignore_ascii_case("host") {
             if host_header.is_some() {
                 return HttpParsed::Invalid;
@@ -1512,6 +1810,7 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
                 return HttpParsed::Invalid;
             };
             host_header = Some(h);
+            host_port = port_of(val);
         } else if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() || val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
                 return HttpParsed::Invalid;
@@ -1530,7 +1829,11 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
         } else if name.eq_ignore_ascii_case("connection") {
             asks_upgrade |= val
                 .split(',')
-                .any(|option| option.trim().eq_ignore_ascii_case("upgrade"));
+                .any(|option| option.trim_matches([' ', '\t']).eq_ignore_ascii_case("upgrade"));
+        } else if name.eq_ignore_ascii_case("expect") && val.eq_ignore_ascii_case("100-continue") {
+            // Answered by the filter itself (`forward_http`): the site is asked without it.
+            expects_continue = true;
+            continue;
         }
         if name.eq_ignore_ascii_case("connection")
             || name.eq_ignore_ascii_case("proxy-connection")
@@ -1557,7 +1860,10 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
         (None, Some(h)) => h,
         (None, None) => return HttpParsed::Invalid,
     };
-
+    let port = match (abs_port, host_port) {
+        (Some(target), Some(named)) if target != named => Some(0),
+        (target, named) => target.or(named),
+    };
     let framing = match (content_length, transfer_chunked) {
         (Some(len), false) => HttpFraming::ContentLength(len),
         (None, true) => HttpFraming::Chunked,
@@ -1576,10 +1882,13 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
 
     HttpParsed::Head(HttpHead {
         host: host.to_owned(),
+        port,
+        connect: method.eq_ignore_ascii_case("CONNECT"),
         rewritten_head: rewritten,
         body_offset: end + 4,
         framing,
         upgrade,
+        expects_continue,
     })
 }
 
@@ -1749,6 +2058,7 @@ impl World for ThisPc {
                 name: instance.name.clone(),
                 address: guest_address_from_leases(instance, &leases),
                 sites: instance.sites().into_iter().map(str::to_owned).collect(),
+                https: instance.https(),
             })
             .collect())
     }
@@ -1856,7 +2166,8 @@ pub async fn run() -> Result<()> {
         near: Mutex::new(nearby()),
         resolving: tokio::sync::Semaphore::new(MAX_RESOLVE_CONCURRENCY),
     };
-    let filter = Arc::new(Filter::new(world, rules::Watched::of_user()?, place));
+    let reading = Reading::of_user()?;
+    let filter = Arc::new(Filter::new(world, rules::Watched::of_user()?, place, reading));
     let _socket = filter.listen().await?;
     tokio::spawn(keep_looking(filter.clone()));
     let address = bridge_address().await;
@@ -1900,9 +2211,21 @@ pub async fn running() -> bool {
         .is_ok_and(|reply| asks::accepted(&reply).is_ok())
 }
 
+/// The certificate, in PEM, of the authority the running site filter signs with: what a new
+/// sandbox whose HTTPS is read is to trust. `None` when the filter does not run, or is one from
+/// before it read HTTPS.
+pub async fn certificate() -> Option<String> {
+    let socket = asks::dir().ok()?.join(asks::PROXY_SOCKET);
+    let reply = asks::request(&socket, Request::Hello).await.ok()?;
+    asks::accepted(&reply).ok()?;
+    Some(reply.get("certificate")?.as_str()?.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject};
 
     use super::*;
 
@@ -2015,6 +2338,18 @@ mod tests {
             Sniffed::Name("[::1]".into())
         );
         assert_eq!(rules::host_name("[::1]"), None, "which is then refused");
+        // Around a value only the spaces and tabs HTTP allows are taken away: a name with any
+        // other whitespace would be checked without it, and pass on with it.
+        assert_eq!(
+            host("GET / HTTP/1.1\r\nHost: \t deb.debian.org \t\r\n\r\n"),
+            Sniffed::Name("deb.debian.org".into())
+        );
+        for odd in ['\u{3000}', '\u{a0}', '\u{85}', '\u{2028}', '\u{b}'] {
+            for value in [format!("{odd}deb.debian.org"), format!("deb.debian.org{odd}")] {
+                let request = format!("GET / HTTP/1.1\r\nHost: {value}\r\n\r\n");
+                assert_eq!(host(&request), Sniffed::Nameless, "{value:?}");
+            }
+        }
         // Parser differentials rejected:
         assert_eq!(
             host("GET / HTTP/1.1\nHost: allowed.test\r\n\r\n"),
@@ -2154,6 +2489,8 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         /// Where the sandbox is: `None` once it is deleted, `Some(None)` while it has no address.
         there: Mutex<Option<Option<IpAddr>>>,
         granted: Mutex<Vec<(String, Vec<String>)>>,
+        /// What the filter is to do with its HTTPS, as Incus has it marked.
+        https: Mutex<Https>,
     }
 
     const SANDBOX: &str = "debian-13-test01";
@@ -2169,6 +2506,7 @@ fe800000000000000211223344556677 02 40 20 80     eth0
                     name: SANDBOX.to_owned(),
                     address,
                     sites,
+                    https: *lock(&self.https),
                 })
                 .into_iter()
                 .collect())
@@ -2223,6 +2561,8 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         stand_in: Arc<StandIn>,
         filter: Arc<Filter<Arc<StandIn>>>,
         heard: Arc<Mutex<Vec<Vec<u8>>>>,
+        /// The filter's own certificate authority, as a sandbox that trusts it holds it.
+        authority: CertificateDer<'static>,
         _socket: asks::Listening,
     }
 
@@ -2256,11 +2596,19 @@ fe800000000000000211223344556677 02 40 20 80     eth0
             upstream,
             there: Mutex::new(Some(Some("127.0.0.1".parse().unwrap()))),
             granted: Mutex::new(Vec::new()),
+            https: Mutex::new(Https::Passed),
         });
+        // The sites' certificates come from the stand-in sites' authority, as real ones come
+        // from one this PC trusts.
+        let made = Authority::at(&dir.join("authority")).unwrap();
+        let authority = CertificateDer::from_pem_slice(made.certificate().as_bytes()).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(SITES_ROOT.certificate.clone()).unwrap();
         let filter = Arc::new(Filter::new(
             stand_in.clone(),
             rules::Watched::at(rules_path),
             place.clone(),
+            Reading::new(made, roots).unwrap(),
         ));
         let socket = filter.listen().await.unwrap();
         let (http, tls) = (
@@ -2278,6 +2626,7 @@ fe800000000000000211223344556677 02 40 20 80     eth0
             stand_in,
             filter,
             heard,
+            authority,
             _socket: socket,
         }
     }
@@ -2964,6 +3313,7 @@ fe800000000000000211223344556677 02 40 20 80     eth0
             name: SANDBOX.to_owned(),
             address: Some("127.0.0.1".parse().unwrap()),
             sites: vec!["allowed.test".to_owned()],
+            https: Https::Passed,
         };
         for i in 0..1000 {
             let host = format!("flood-{i}.test");
@@ -3079,5 +3429,701 @@ fe800000000000000211223344556677 02 40 20 80     eth0
             guest_address_from_leases(&no_mac, &leases),
             Some("10.88.0.99".parse().unwrap())
         );
+    }
+
+    /// An authority for the stand-in sites, as this PC's own list holds one for real sites.
+    struct SitesRoot {
+        issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+        certificate: CertificateDer<'static>,
+    }
+
+    fn new_root(name: &str) -> SitesRoot {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params.distinguished_name.push(rcgen::DnType::CommonName, name);
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let certificate = params.self_signed(&key).unwrap().der().clone();
+        SitesRoot {
+            issuer: rcgen::Issuer::new(params, key),
+            certificate,
+        }
+    }
+
+    /// The one the filter checks the stand-in sites against in these tests.
+    static SITES_ROOT: std::sync::LazyLock<SitesRoot> =
+        std::sync::LazyLock::new(|| new_root("Stand-in sites' authority"));
+
+    /// A certificate from `root` for `names`, and its key: one that ran out yesterday when
+    /// `expired`.
+    fn site_certificate(
+        root: &SitesRoot,
+        names: &[&str],
+        expired: bool,
+    ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let mut params = rcgen::CertificateParams::new(names).unwrap();
+        if expired {
+            let now = std::time::SystemTime::now();
+            params.not_before = (now - Duration::from_secs(10 * 24 * 3600)).into();
+            params.not_after = (now - Duration::from_secs(24 * 3600)).into();
+        }
+        let certificate = params.signed_by(&key, &root.issuer).unwrap().der().clone();
+        (certificate, PrivatePkcs8KeyDer::from(key.serialize_der()).into())
+    }
+
+    /// How long the stand-in content network's answer to `/big` is, and its byte at `at`.
+    const BIG: usize = 4 * 1024 * 1024;
+
+    fn big_byte(at: usize) -> u8 {
+        u8::try_from(at % 251).unwrap()
+    }
+
+    /// Reads one request, head and body, into `all`; gives back its head.
+    async fn whole_request(stream: &mut (impl AsyncRead + Unpin), all: &mut Vec<u8>) -> Option<String> {
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            if let Some(end) = all.windows(4).position(|four| four == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&all[..end]).to_ascii_lowercase();
+                let body = &all[end + 4..];
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map(|length| length.trim().parse::<usize>().unwrap());
+                let whole = match length {
+                    Some(length) => body.len() >= length,
+                    None if head.contains("transfer-encoding: chunked") => body.ends_with(b"0\r\n\r\n"),
+                    None => true,
+                };
+                if whole {
+                    return Some(head);
+                }
+            }
+            let got = stream.read(&mut chunk).await.ok()?;
+            if got == 0 {
+                return None;
+            }
+            all.extend_from_slice(&chunk[..got]);
+        }
+    }
+
+    /// A content network's server on 127.0.0.1, serving `certificate`, as one that many sites
+    /// share: it answers each request for the site its `Host` names (`page of allowed.test`,
+    /// `page of other.test`), `/big` with `BIG` bytes, and `/ws` with a WebSocket that sends back
+    /// what it is sent. What came on each connection is kept once that one has ended, and
+    /// `(no handshake)` for one whose TLS failed.
+    async fn content_network(
+        (certificate, key): (CertificateDer<'static>, PrivateKeyDer<'static>),
+    ) -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let provider = authority::crypto();
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let kept = heard.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (acceptor, kept) = (acceptor.clone(), kept.clone());
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        lock(&kept).push(b"(no handshake)".to_vec());
+                        return;
+                    };
+                    let mut all = Vec::new();
+                    if let Some(head) = whole_request(&mut tls, &mut all).await {
+                        let host = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("host:"))
+                            .unwrap_or("")
+                            .trim();
+                        let path = head.split(' ').nth(1).unwrap_or("/");
+                        if path == "/cut" {
+                            let _ = tls
+                                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nthe start of it")
+                                .await;
+                            let _ = tls.flush().await;
+                            lock(&kept).push(all);
+                            // Gone without TLS's word that it is done, as a broken connection goes.
+                            drop(tls.into_inner().0);
+                            return;
+                        }
+                        if path == "/ws" {
+                            lock(&kept).push(all);
+                            let agreed = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                            let _ = tls.write_all(agreed).await;
+                            let _ = tls.flush().await;
+                            let (mut from, mut to) = tokio::io::split(tls);
+                            let _ = tokio::io::copy(&mut from, &mut to).await;
+                            return;
+                        }
+                        if path == "/big" {
+                            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {BIG}\r\nConnection: close\r\n\r\n");
+                            let _ = tls.write_all(head.as_bytes()).await;
+                            for start in (0..BIG).step_by(64 * 1024) {
+                                let piece: Vec<u8> = (start..start + 64 * 1024).map(big_byte).collect();
+                                if tls.write_all(&piece).await.is_err() {
+                                    break;
+                                }
+                            }
+                        } else {
+                            let page = format!("page of {host}");
+                            let answer = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                                page.len()
+                            );
+                            let _ = tls.write_all(answer.as_bytes()).await;
+                        }
+                        let _ = tls.shutdown().await;
+                    }
+                    // Whatever comes after its one request is kept too.
+                    let mut chunk = [0u8; 4096];
+                    let rest = async {
+                        while let Ok(got @ 1..) = tls.read(&mut chunk).await {
+                            all.extend_from_slice(&chunk[..got]);
+                        }
+                    };
+                    let _ = tokio::time::timeout(Duration::from_millis(300), rest).await;
+                    lock(&kept).push(all);
+                });
+            }
+        });
+        (address, heard)
+    }
+
+    /// The filter with the default rules, a sandbox whose HTTPS is read, and every site at one
+    /// content network that serves a certificate for both `allowed.test` and `other.test`.
+    async fn reading() -> Running {
+        let certificate = site_certificate(&SITES_ROOT, &["allowed.test", "other.test"], false);
+        let filter = running_with(&quick(0), |_| None, content_network(certificate).await).await;
+        *lock(&filter.stand_in.https) = Https::Read;
+        filter
+    }
+
+    /// A TLS connection through the filter at `at` for `name`, by a client that trusts `root`
+    /// and offers `alpn`.
+    async fn tls_to(
+        at: SocketAddr,
+        name: &str,
+        root: &CertificateDer<'static>,
+        alpn: &[&[u8]],
+    ) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let mut roots = RootCertStore::empty();
+        roots.add(root.clone()).unwrap();
+        let mut config = ClientConfig::builder_with_provider(authority::crypto())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+        let tcp = TcpStream::connect(at).await?;
+        let name = ServerName::try_from(name.to_owned()).unwrap();
+        let connecting = TlsConnector::from(Arc::new(config)).connect(name, tcp);
+        tokio::time::timeout(Duration::from_secs(10), connecting).await.unwrap()
+    }
+
+    /// Sends `bytes` inside TLS through the filter for `name`, as a client that trusts `root`
+    /// and offers HTTP/2 and HTTP/1.1, as most do, and gives back all that comes back.
+    async fn exchange_inside(filter: &Running, name: &str, root: &CertificateDer<'static>, bytes: &[u8]) -> Vec<u8> {
+        let mut stream = tls_to(filter.tls, name, root, &[b"h2", b"http/1.1"]).await.unwrap();
+        stream.write_all(bytes).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut back = Vec::new();
+        let reading = stream.read_to_end(&mut back);
+        let _ = tokio::time::timeout(Duration::from_secs(20), reading).await.unwrap();
+        back
+    }
+
+    /// What the action log says was blocked: site, port, why.
+    fn blocked_in(filter: &Running) -> Vec<(String, u64, String)> {
+        log(&filter.place.log)
+            .iter()
+            .filter(|event| event["verdict"] == "blocked")
+            .map(|event| {
+                (
+                    event["host"].as_str().unwrap().to_owned(),
+                    event["port"].as_u64().unwrap(),
+                    event["why"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_honest_request_inside_tls_reaches_its_site_once() {
+        let filter = reading().await;
+        let back = exchange_inside(&filter, "allowed.test", &filter.authority, &get("allowed.test")).await;
+        let back = String::from_utf8(back).unwrap();
+        assert!(
+            back.starts_with("HTTP/1.1 200 OK\r\n") && back.ends_with("\r\n\r\npage of allowed.test"),
+            "{back}"
+        );
+        assert_eq!(
+            heard(&filter, 0).await,
+            "GET / HTTP/1.1\r\nHost: allowed.test\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(lock(&filter.heard).len(), 1, "one connection, one request");
+        let reached: Vec<Value> = log(&filter.place.log);
+        assert!(reached.iter().any(|event| event["event"] == "site"
+            && event["host"] == "allowed.test"
+            && event["port"] == 443
+            && event["verdict"] == "allowed"));
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    /// The finding: a content network answers for the site the request names. Unread, a
+    /// connection opened for `allowed.test` gets `other.test`'s page; read, it is refused and the
+    /// content network hears nothing at all.
+    #[tokio::test]
+    async fn a_request_for_another_site_inside_tls_is_refused_before_anything_goes_out() {
+        let filter = reading().await;
+        let back = exchange_inside(&filter, "allowed.test", &filter.authority, &get("other.test")).await;
+        let back = String::from_utf8(back).unwrap();
+        assert!(
+            back.starts_with("HTTP/1.1 403 Forbidden\r\nX-Heron-Blocked: other-site\r\n"),
+            "{back}"
+        );
+        assert!(back.contains("Heron blocked other.test: an https:// connection reaches only the site"));
+        assert_eq!(blocked_in(&filter), [("other.test".into(), 443, "other-site".into())]);
+        let tried = filter.filter.blocked_since(SANDBOX, 0);
+        assert_eq!(tried["blocked"][0]["why"], "other-site");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(lock(&filter.heard).is_empty(), "the content network heard nothing");
+
+        // A sandbox whose HTTPS is not read, as before: the same request goes through.
+        *lock(&filter.stand_in.https) = Https::Passed;
+        filter.filter.look().await.unwrap();
+        let back = exchange_inside(&filter, "allowed.test", &SITES_ROOT.certificate, &get("other.test")).await;
+        assert!(
+            back.ends_with(b"\r\n\r\npage of other.test"),
+            "{}",
+            String::from_utf8_lossy(&back)
+        );
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inside_tls_only_one_plain_request_for_the_same_site_and_port_passes() {
+        let filter = reading().await;
+        let heron = filter.authority.clone();
+        // A second request on the same connection is never passed on.
+        let two = b"GET /1 HTTP/1.1\r\nHost: allowed.test\r\n\r\nGET /2 HTTP/1.1\r\nHost: other.test\r\n\r\n";
+        let back = exchange_inside(&filter, "allowed.test", &heron, two).await;
+        assert!(back.ends_with(b"\r\n\r\npage of allowed.test"));
+        assert_eq!(
+            heard(&filter, 0).await,
+            "GET /1 HTTP/1.1\r\nHost: allowed.test\r\nConnection: close\r\n\r\n"
+        );
+        // The port it names, by `Host` or a target with its scheme, is 443 or none.
+        let same = b"GET https://allowed.test/x HTTP/1.1\r\nHost: allowed.test:443\r\n\r\n";
+        assert!(
+            exchange_inside(&filter, "allowed.test", &heron, same)
+                .await
+                .ends_with(b"page of allowed.test:443")
+        );
+        assert!(
+            heard(&filter, 1)
+                .await
+                .starts_with("GET https://allowed.test/x HTTP/1.1\r\n")
+        );
+        let refused: [&[u8]; 6] = [
+            b"GET https://other.test/ HTTP/1.1\r\nHost: other.test\r\n\r\n",
+            b"GET https://other.test/ HTTP/1.1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: allowed.test:8443\r\n\r\n",
+            b"GET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n",
+            b"GET https://allowed.test:443/ HTTP/1.1\r\nHost: allowed.test:444\r\n\r\n",
+            b"CONNECT allowed.test:443 HTTP/1.1\r\nHost: allowed.test:443\r\n\r\n",
+        ];
+        for request in refused {
+            let back = String::from_utf8(exchange_inside(&filter, "allowed.test", &heron, request).await).unwrap();
+            assert!(
+                back.starts_with("HTTP/1.1 403 Forbidden\r\nX-Heron-Blocked: other-site\r\n"),
+                "{back} for {}",
+                String::from_utf8_lossy(request)
+            );
+        }
+        // A `Host` with whitespace other than spaces and tabs is no name, not the name without it.
+        let odd = "GET / HTTP/1.1\r\nHost: \u{3000}allowed.test\r\n\r\n";
+        let back = String::from_utf8(exchange_inside(&filter, "allowed.test", &heron, odd.as_bytes()).await).unwrap();
+        assert!(
+            back.starts_with("HTTP/1.1 403 Forbidden\r\nX-Heron-Blocked: no-name\r\n"),
+            "{back}"
+        );
+        let other_site = |host: &str| (host.to_owned(), 443, "other-site".to_owned());
+        assert_eq!(
+            blocked_in(&filter),
+            [
+                other_site("other.test"),
+                other_site("allowed.test"),
+                ("(no name)".to_owned(), 443, "no-name".to_owned())
+            ]
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            lock(&filter.heard).len(),
+            2,
+            "only the two that passed reached the site"
+        );
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bodies_and_a_large_answer_pass_whole_inside_tls() {
+        let filter = reading().await;
+        let heron = filter.authority.clone();
+        let chunked = b"POST /ch HTTP/1.1\r\nHost: allowed.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let back = exchange_inside(&filter, "allowed.test", &heron, chunked).await;
+        assert!(back.ends_with(b"page of allowed.test"));
+        assert_eq!(
+            heard(&filter, 0).await,
+            "POST /ch HTTP/1.1\r\nHost: allowed.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+             5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        );
+        let body: Vec<u8> = (0..1024 * 1024).map(|at| big_byte(at * 7)).collect();
+        let mut sized = format!(
+            "POST /cl HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        sized.extend_from_slice(&body);
+        let back = exchange_inside(&filter, "allowed.test", &heron, &sized).await;
+        assert!(back.ends_with(b"page of allowed.test"));
+        let head = format!(
+            "POST /cl HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        for _ in 0..500 {
+            if lock(&filter.heard).len() > 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let arrived = lock(&filter.heard)[1].clone();
+        assert_eq!(arrived.len(), head.len() + body.len());
+        assert!(
+            arrived.starts_with(head.as_bytes()) && arrived.ends_with(&body),
+            "the body came whole"
+        );
+        let big = b"GET /big HTTP/1.1\r\nHost: allowed.test\r\n\r\n";
+        let back = exchange_inside(&filter, "allowed.test", &heron, big).await;
+        let end = back.windows(4).position(|four| four == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(back.len() - end, BIG);
+        assert!(
+            back[end..].iter().enumerate().all(|(at, byte)| *byte == big_byte(at)),
+            "the answer came whole"
+        );
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_websocket_inside_tls_passes_both_ways() {
+        let filter = reading().await;
+        let mut stream = tls_to(filter.tls, "allowed.test", &filter.authority, &[b"http/1.1"])
+            .await
+            .unwrap();
+        stream
+            .write_all(b"GET /ws HTTP/1.1\r\nHost: allowed.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let mut back = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !back.windows(4).any(|window| window == b"\r\n\r\n") {
+            let got = stream.read(&mut chunk).await.unwrap();
+            assert!(got > 0, "closed after {:?}", String::from_utf8_lossy(&back));
+            back.extend_from_slice(&chunk[..got]);
+        }
+        assert!(back.starts_with(b"HTTP/1.1 101 "));
+        assert_eq!(
+            heard(&filter, 0).await,
+            "GET /ws HTTP/1.1\r\nHost: allowed.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        );
+        for frame in [&b"first frame"[..], b"second"] {
+            stream.write_all(frame).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut echo = vec![0u8; frame.len()];
+            tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echo))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(echo, frame);
+        }
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_client_that_speaks_only_http2_or_does_not_trust_heron_gets_nothing_through() {
+        let filter = reading().await;
+        let h2 = tls_to(filter.tls, "allowed.test", &filter.authority, &[b"h2"]).await;
+        assert!(
+            h2.is_err(),
+            "no HTTP/2: one connection would carry requests for many names"
+        );
+        let distrusting = tls_to(filter.tls, "allowed.test", &SITES_ROOT.certificate, &[b"http/1.1"]).await;
+        let error = distrusting.err().unwrap();
+        assert!(error.to_string().contains("UnknownIssuer"), "{error}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(lock(&filter.heard).is_empty(), "nothing went out");
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_site_whose_certificate_fails_the_check_is_refused_and_logged() {
+        let elsewhere = new_root("An authority this PC does not trust");
+        for certificate in [
+            site_certificate(&SITES_ROOT, &["wrong.test"], false),
+            site_certificate(&SITES_ROOT, &["allowed.test"], true),
+            site_certificate(&elsewhere, &["allowed.test"], false),
+        ] {
+            let filter = running_with(&quick(0), |_| None, content_network(certificate).await).await;
+            *lock(&filter.stand_in.https) = Https::Read;
+            let back = exchange_inside(&filter, "allowed.test", &filter.authority, &get("allowed.test")).await;
+            let back = String::from_utf8(back).unwrap();
+            assert!(
+                back.starts_with("HTTP/1.1 502 Bad Gateway\r\nX-Heron-Blocked: bad-certificate\r\n"),
+                "{back}"
+            );
+            assert_eq!(
+                blocked_in(&filter),
+                [("allowed.test".into(), 443, "bad-certificate".into())]
+            );
+            assert_eq!(
+                heard(&filter, 0).await,
+                "(no handshake)",
+                "nothing of the request was sent"
+            );
+            std::fs::remove_dir_all(&filter.dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn before_any_tls_is_accepted_http_only_and_unlisted_sites_are_decided_as_ever() {
+        let filter = reading().await;
+        let tls = exchange(filter.tls, &client_hello(Some("deb.debian.org"), 10, 16 * 1024)).await;
+        assert_eq!(tls, TLS_ACCESS_DENIED, "http_only wins: a bare alert, no handshake");
+        let tls = exchange(filter.tls, &client_hello(Some("asked.test"), 10, 16 * 1024)).await;
+        assert_eq!(tls, TLS_ACCESS_DENIED);
+        assert_eq!(question_about(&filter.place.dir, "asked.test").about.port, Some(443));
+        assert!(lock(&filter.heard).is_empty());
+        assert_eq!(
+            blocked_in(&filter),
+            [
+                ("deb.debian.org".into(), 443, "http-only".into()),
+                ("asked.test".into(), 443, "not-listed".into())
+            ]
+        );
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_the_site_cuts_short_does_not_end_as_if_whole() {
+        let filter = reading().await;
+        let answer = async |request: &[u8]| {
+            let mut stream = tls_to(filter.tls, "allowed.test", &filter.authority, &[b"http/1.1"])
+                .await
+                .unwrap();
+            stream.write_all(request).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut back = Vec::new();
+            let ended = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut back)).await;
+            (back, ended.unwrap())
+        };
+        let (back, ended) = answer(b"GET /cut HTTP/1.1\r\nHost: allowed.test\r\n\r\n").await;
+        assert!(back.ends_with(b"\r\n\r\nthe start of it"));
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        let (back, ended) = answer(&get("allowed.test")).await;
+        assert!(
+            back.ends_with(b"page of allowed.test") && ended.is_ok(),
+            "a whole one ends as such"
+        );
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_waits_for_a_go_ahead_gets_it_at_once() {
+        let filter = reading().await;
+        let mut stream = tls_to(filter.tls, "allowed.test", &filter.authority, &[b"http/1.1"])
+            .await
+            .unwrap();
+        let head = b"PUT /up HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n";
+        stream.write_all(head).await.unwrap();
+        stream.flush().await.unwrap();
+        // curl waits a second for it, and then sends the body anyway.
+        let mut go = [0u8; 25];
+        tokio::time::timeout(Duration::from_millis(500), stream.read_exact(&mut go))
+            .await
+            .expect("a go-ahead at once")
+            .unwrap();
+        assert_eq!(&go, b"HTTP/1.1 100 Continue\r\n\r\n");
+        stream.write_all(b"hello").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut back = Vec::new();
+        let _ = stream.read_to_end(&mut back).await;
+        assert!(back.ends_with(b"page of allowed.test"));
+        assert_eq!(
+            heard(&filter, 0).await,
+            "PUT /up HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            "the site is asked without it, and gets the body"
+        );
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    /// What a new sandbox is made to trust is what the running filter answers on its socket:
+    /// the authority it signs with, even once its file is gone.
+    #[tokio::test]
+    async fn the_filter_tells_the_authority_it_signs_with() {
+        let filter = reading().await;
+        std::fs::remove_dir_all(filter.dir.join("authority")).unwrap();
+        let socket = filter.place.dir.join(asks::PROXY_SOCKET);
+        let hello = asks::request(&socket, Request::Hello).await.unwrap();
+        let told = hello["certificate"].as_str().unwrap();
+        let told = CertificateDer::from_pem_slice(told.as_bytes()).unwrap();
+        assert_eq!(told, filter.authority);
+        let back = exchange_inside(&filter, "allowed.test", &told, &get("allowed.test")).await;
+        assert!(back.ends_with(b"page of allowed.test"));
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    /// A client's store of TLS sessions that offers the one it was given for any site to every
+    /// site, as a sandbox would that tries to resume one site's session in a connection for
+    /// another; `offered` counts the TLS 1.3 sessions it offered.
+    #[derive(Debug)]
+    struct AnyName {
+        sessions: rustls::client::ClientSessionMemoryCache,
+        offered: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AnyName {
+        fn name() -> ServerName<'static> {
+            ServerName::try_from("allowed.test").unwrap()
+        }
+    }
+
+    impl rustls::client::ClientSessionStore for AnyName {
+        fn set_kx_hint(&self, _: ServerName<'static>, group: rustls::NamedGroup) {
+            self.sessions.set_kx_hint(Self::name(), group);
+        }
+
+        fn kx_hint(&self, _: &ServerName<'_>) -> Option<rustls::NamedGroup> {
+            self.sessions.kx_hint(&Self::name())
+        }
+
+        fn set_tls12_session(&self, _: ServerName<'static>, value: rustls::client::Tls12ClientSessionValue) {
+            self.sessions.set_tls12_session(Self::name(), value);
+        }
+
+        fn tls12_session(&self, _: &ServerName<'_>) -> Option<rustls::client::Tls12ClientSessionValue> {
+            self.sessions.tls12_session(&Self::name())
+        }
+
+        fn remove_tls12_session(&self, _: &ServerName<'static>) {
+            self.sessions.remove_tls12_session(&Self::name());
+        }
+
+        fn insert_tls13_ticket(&self, _: ServerName<'static>, value: rustls::client::Tls13ClientSessionValue) {
+            self.sessions.insert_tls13_ticket(Self::name(), value);
+        }
+
+        fn take_tls13_ticket(&self, _: &ServerName<'static>) -> Option<rustls::client::Tls13ClientSessionValue> {
+            let taken = self.sessions.take_tls13_ticket(&Self::name());
+            if taken.is_some() {
+                self.offered.fetch_add(1, Ordering::SeqCst);
+            }
+            taken
+        }
+    }
+
+    /// Sessions are resumed, which spares a client part of each new handshake, but only within
+    /// the site they were made for: a session for `allowed.test` offered in a connection opened
+    /// for `other.test` comes to nothing, and that connection is a whole new one, with
+    /// `other.test`'s certificate and request.
+    #[tokio::test]
+    async fn a_session_made_for_one_site_never_resumes_a_connection_for_another() {
+        let filter = reading().await;
+        let both = vec!["allowed.test".to_owned(), "other.test".to_owned()];
+        lock(&filter.stand_in.granted).push((SANDBOX.to_owned(), both));
+        filter.filter.look().await.unwrap();
+        let store = Arc::new(AnyName {
+            sessions: rustls::client::ClientSessionMemoryCache::new(8),
+            offered: std::sync::atomic::AtomicUsize::new(0),
+        });
+        // One client, as rustls offers a session only to connections with the settings it was
+        // made with.
+        let mut roots = RootCertStore::empty();
+        roots.add(filter.authority.clone()).unwrap();
+        let mut config = ClientConfig::builder_with_provider(authority::crypto())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.resumption = rustls::client::Resumption::store(store.clone());
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let client = TlsConnector::from(Arc::new(config));
+        let connect = async |name: &str| {
+            let tcp = TcpStream::connect(filter.tls).await.unwrap();
+            let server_name = ServerName::try_from(name.to_owned()).unwrap();
+            let mut tls = client.connect(server_name, tcp).await.unwrap();
+            let kind = tls.get_ref().1.handshake_kind().unwrap();
+            let certificate = tls.get_ref().1.peer_certificates().unwrap()[0].clone();
+            tls.write_all(&get(name)).await.unwrap();
+            tls.flush().await.unwrap();
+            // Reading the answer takes in the sessions the filter hands out after the handshake.
+            let mut back = Vec::new();
+            let _ = tls.read_to_end(&mut back).await;
+            (kind, certificate, back)
+        };
+        let (kind, allowed, back) = connect("allowed.test").await;
+        assert_eq!(kind, rustls::HandshakeKind::Full);
+        assert!(back.ends_with(b"page of allowed.test"));
+        let (kind, _, back) = connect("allowed.test").await;
+        assert_eq!(
+            kind,
+            rustls::HandshakeKind::Resumed,
+            "a session is resumed for its own site"
+        );
+        assert!(back.ends_with(b"page of allowed.test"));
+        let offered = store.offered.load(Ordering::SeqCst);
+        let (kind, certificate, back) = connect("other.test").await;
+        assert_eq!(
+            store.offered.load(Ordering::SeqCst),
+            offered + 1,
+            "allowed.test's session was offered"
+        );
+        assert_eq!(kind, rustls::HandshakeKind::Full, "and came to nothing");
+        assert_ne!(certificate, allowed);
+        assert!(back.ends_with(b"page of other.test"));
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_still_being_made_to_trust_heron_has_its_https_refused_until_it_does() {
+        let filter = reading().await;
+        *lock(&filter.stand_in.https) = Https::Pending;
+        let tls = exchange(filter.tls, &client_hello(Some("allowed.test"), 10, 16 * 1024)).await;
+        assert_eq!(tls, TLS_ACCESS_DENIED, "refused, not passed unread");
+        *lock(&filter.stand_in.https) = Https::Read;
+        // The filter still has it as it was; it looks again, at most once a second.
+        tokio::time::sleep(LOOK_AT_MOST).await;
+        let back = exchange_inside(&filter, "allowed.test", &filter.authority, &get("allowed.test")).await;
+        assert!(
+            back.ends_with(b"page of allowed.test"),
+            "{}",
+            String::from_utf8_lossy(&back)
+        );
+        assert!(
+            heard(&filter, 0)
+                .await
+                .starts_with("GET / HTTP/1.1\r\nHost: allowed.test\r\n"),
+            "the refused connection never reached the site; the next one did"
+        );
+        std::fs::remove_dir_all(&filter.dir).unwrap();
     }
 }

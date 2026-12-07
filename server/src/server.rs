@@ -29,7 +29,7 @@ use serde_json::{Map, Value};
 use heron_core::{
     asks::{self, About, Agent, Asker, Choice, Given, Kind, Outcome, Question},
     audit,
-    config::{Budget, Config, Template},
+    config::{Budget, CommandAs, Config, Template},
     incus::{self, Rest},
     rules::{self, Rule, Rules, Site, Verdict},
 };
@@ -88,9 +88,11 @@ struct SpawnEnv {
     template: String,
     /// "none" (the default) gives the sandbox no network at all. "sites" lets it reach only the
     /// web sites named in `sites`, by name over http and https (a list marked "http:// only" in
-    /// list_templates over http only), through Heron's site filter: prefer it. "internet" lets
-    /// it reach the whole public internet, but not the local network or other sandboxes; the
-    /// user is asked first.
+    /// list_templates over http only), through Heron's site filter: prefer it. In a Linux
+    /// sandbox the filter reads each https request (the sandbox trusts Heron's own certificate
+    /// authority) and passes it on only to the site its connection was opened for. "internet"
+    /// lets it reach the whole public internet, but not the local network or other sandboxes;
+    /// the user is asked first.
     #[serde(default)]
     network: Network,
     /// With network "sites" only: list names from list_templates, such as "python" or
@@ -1125,6 +1127,15 @@ impl Sandbox {
                  can start it with: systemctl --user start heron-proxy"
             );
         }
+        // A sandbox whose HTTPS is to be read trusts the very authority the running filter signs
+        // with: its certificate comes from the filter, and is never made here.
+        let certificate = match reads_https(network, template, &self.rules()?) {
+            false => None,
+            true => Some(proxy::certificate().await.context(
+                "sites-only network is not available: Heron's site filter is not running or has no certificate \
+                 yet. The user can restart it with: systemctl --user restart heron-proxy",
+            )?),
+        };
 
         let id = incus::new_env_id(name)?;
         let expires_at = incus::now() + u64::from(ttl) * 60;
@@ -1136,7 +1147,9 @@ impl Sandbox {
             expires_at,
             task: request.task.as_deref(),
             origin: &self.origin,
+            reads_https: certificate.is_some(),
         };
+        let (id_ref, certificate) = (&id, certificate.as_deref());
         launch_and_wait_with_cancel(
             cancel,
             || async {
@@ -1152,7 +1165,12 @@ impl Sandbox {
                     launching.await
                 }
             },
-            || incus::wait_ready(&id, template, network.of_incus()),
+            move || {
+                ready_and_trusted(
+                    incus::wait_ready(id_ref, template, network.of_incus()),
+                    certificate.map(|certificate| incus::trust_site_filter(id_ref, certificate)),
+                )
+            },
             || incus::delete(&id),
         )
         .await?;
@@ -1434,6 +1452,29 @@ where
     Ok(())
 }
 
+/// Waits until a new sandbox is `ready` and then, when its HTTPS is to be read, has it `trust`
+/// the site filter's authority. Either failing fails the spawn, and the sandbox is deleted: one
+/// whose HTTPS is to be read never runs with it passing unread.
+async fn ready_and_trusted(
+    ready: impl Future<Output = Result<()>>,
+    trust: Option<impl Future<Output = Result<()>>>,
+) -> Result<()> {
+    ready.await?;
+    if let Some(trust) = trust {
+        trust
+            .await
+            .context("could not put Heron's site filter certificate into the new sandbox, so it is deleted")?;
+    }
+    Ok(())
+}
+
+/// Whether the site filter is to read a new sandbox's HTTPS: one with network "sites" whose guest
+/// Heron can make trust its certificate authority (a Linux one, whose commands run in a POSIX
+/// shell; not Windows), while the rules say so (`[sites].read_tls`).
+fn reads_https(network: Network, template: &Template, rules: &Rules) -> bool {
+    network == Network::Sites && template.command_as == CommandAs::Plain && rules.sites.read_tls
+}
+
 fn validate_exec(request: &Exec) -> Result<u32> {
     check_env_id(&request.env_id)?;
     ensure!(!request.command.trim().is_empty(), "command is empty");
@@ -1551,6 +1592,64 @@ mod tests {
         );
         assert_eq!(with("Stopped", None), "stopped");
         assert_eq!(with("Running", Some("you")), "running");
+    }
+
+    /// A new sandbox that cannot be made to trust the site filter is deleted and the spawn fails:
+    /// it never runs with its HTTPS passing unread.
+    #[tokio::test]
+    async fn a_sandbox_that_cannot_be_made_to_trust_the_site_filter_is_deleted() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let spawned = async |trusted: Result<()>| {
+            let deleted = Arc::new(AtomicBool::new(false));
+            let gone = deleted.clone();
+            let made = launch_and_wait_with_cancel(
+                std::future::pending::<()>(),
+                || async { Ok(()) },
+                |()| async { Ok(()) },
+                || ready_and_trusted(async { Ok(()) }, Some(async { trusted })),
+                || async move {
+                    gone.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await;
+            (
+                made.map_err(|error| format!("{error:#}")),
+                deleted.load(Ordering::SeqCst),
+            )
+        };
+        let refused = Err(anyhow::anyhow!("it did not take Heron's certificate: refused"));
+        assert_eq!(
+            spawned(refused).await,
+            (
+                Err(
+                    "could not put Heron's site filter certificate into the new sandbox, so it is deleted: it did \
+                     not take Heron's certificate: refused"
+                        .to_owned()
+                ),
+                true
+            )
+        );
+        assert_eq!(spawned(Ok(())).await, (Ok(()), false));
+    }
+
+    #[test]
+    fn https_is_read_in_a_new_linux_sites_sandbox_only_while_the_rules_say_so() {
+        let config = Config::load().unwrap();
+        let (defaults, mut off) = (Rules::defaults(), Rules::defaults());
+        off.sites.read_tls = false;
+        let reads =
+            |network, template: &str, rules: &Rules| reads_https(network, config.template(template).unwrap(), rules);
+        assert!(reads(Network::Sites, "debian-13", &defaults));
+        assert!(reads(Network::Sites, "debian-13-vm", &defaults));
+        assert!(
+            !reads(Network::Sites, "windows-11", &defaults),
+            "Windows is passed unread"
+        );
+        assert!(!reads(Network::Sites, "debian-13", &off), "the switch is off");
+        assert!(!reads(Network::Internet, "debian-13", &defaults));
+        assert!(!reads(Network::None, "debian-13", &defaults));
     }
 
     /// A folder of its own in the temporary one.

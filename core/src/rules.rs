@@ -119,6 +119,16 @@ pub struct Sites {
     /// a request is for, and a server that many sites share answers for any of them.
     #[serde(default)]
     pub http_only: Vec<String>,
+    /// Whether a "sites" sandbox made from now on has its HTTPS read: it is made to trust
+    /// Heron's own certificate authority, and the filter checks that each request inside is for
+    /// the site its connection was opened for. Off, its HTTPS passes unread. A file from before
+    /// the key was known reads it.
+    #[serde(default = "reads_tls")]
+    pub read_tls: bool,
+}
+
+fn reads_tls() -> bool {
+    true
 }
 
 /// One site, as a rules file names it: a host, or every host under a domain.
@@ -791,6 +801,26 @@ mod tests {
         assert!(wrong.unwrap_err().what.contains("\"nolist\" in [sites] http_only"));
     }
 
+    /// A file from before the key was known must load, and the defaults must not carry it: an
+    /// older heron-server still running refuses a file with a key it does not know.
+    #[test]
+    fn https_is_read_unless_the_rules_turn_it_off() {
+        assert!(Rules::defaults().sites.read_tls);
+        assert!(
+            !DEFAULTS.lines().any(|line| line.trim_start().starts_with("read_tls")),
+            "the defaults carry the key in a comment only"
+        );
+        let off = parse(&DEFAULTS.replace("# read_tls    = false", "read_tls = false"), "a file").unwrap();
+        assert!(!off.sites.read_tls, "the commented line, taken in, turns it off");
+        let on = parse(&DEFAULTS.replace("# read_tls    = false", "read_tls = true"), "a file").unwrap();
+        assert!(on.sites.read_tls);
+        let wrong = parse(
+            &DEFAULTS.replace("# read_tls    = false", "read_tls = \"no\""),
+            "a file",
+        );
+        assert!(wrong.is_err());
+    }
+
     #[test]
     fn a_file_with_a_mistake_says_which_line() {
         let file = "~/.config/heron/rules.toml";
@@ -802,7 +832,7 @@ mod tests {
         ));
         let bad_site = DEFAULTS.replace("\"registry.npmjs.org\"", "\"1.2.3.4\"");
         let mistake = parse(&bad_site, file).unwrap_err();
-        assert_eq!(mistake.line, Some(45));
+        assert_eq!(mistake.line, Some(47));
         assert_eq!(
             mistake.what,
             "\"1.2.3.4\" in list node is not a host name like pypi.org or *.github.com"

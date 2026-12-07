@@ -58,7 +58,7 @@ max_ttl_minutes = 240
 boot_timeout_secs = 120
 
 [templates.windows-11]
-description = "Windows 11 Pro, PowerShell 5.1 with full rights (the SYSTEM account). For Windows builds and tests. Starts in about 30 seconds."
+description = "Windows 11 Pro, PowerShell 5.1 with full rights (the SYSTEM account). For Windows builds and tests. Starts in about 30 seconds. With network \"sites\", Heron's site filter passes its https:// unread, seeing only the site each connection opens with: a server that many sites share answers for the others too."
 kind = "vm"
 # Not downloaded: built on this machine by windows/build-image.sh from Microsoft's ISO.
 image = "heron-win11"

@@ -45,6 +45,41 @@ const KEY_STARTED_BY: &str = "user.heron.started_by";
 const KEY_TERN_PANE: &str = "user.heron.tern_pane";
 const KEY_USED_AT: &str = "user.heron.used_at";
 const KEY_REST: &str = "user.heron.rest";
+/// Whether the site filter reads the sandbox's HTTPS: see [`Https`]. A guest cannot write a
+/// `user.*` key of its own instance (and `security.guestapi` is off).
+const KEY_HTTPS: &str = "user.heron.tls";
+/// Where a Linux guest keeps Heron's certificate authority among those it trusts, and the
+/// bundle of all of them that Debian's `update-ca-certificates` writes from that folder.
+const GUEST_AUTHORITY: &str = "/usr/local/share/ca-certificates/heron-site-filter.crt";
+const GUEST_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+/// What points the tools of the lists Heron offers at that bundle, in each command Heron runs in
+/// the guest (Incus sets `environment.*` for `incus exec`): those that carry a list of their own
+/// would else not trust Heron's authority. OpenSSL and so Python's `ssl`, uv, rustup and Go
+/// read `SSL_CERT_FILE`; requests (and Poetry) `REQUESTS_CA_BUNDLE`; pip `PIP_CERT`; curl
+/// `CURL_CA_BUNDLE`; git `GIT_SSL_CAINFO`; Node, and so npm, pnpm, yarn and bun,
+/// `NODE_EXTRA_CA_CERTS`; cargo `CARGO_HTTP_CAINFO`.
+const BUNDLE_VARIABLES: [&str; 7] = [
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "PIP_CERT",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+    "NODE_EXTRA_CA_CERTS",
+    "CARGO_HTTP_CAINFO",
+];
+/// Run in the guest once Heron's certificate is in `$1`: adds it to the bundle `$2`, by
+/// `update-ca-certificates` or, in an image without the `ca-certificates` package, by hand
+/// (nothing is fetched). Every program by its full path, under `GUEST_PATH`: whatever else is
+/// on the guest's own path (`/usr/local/bin`) does not take part. Whether the bundle then holds
+/// the certificate is checked from this PC, not by the guest's own tools.
+const TRUST_SCRIPT: &str = r#"set -e
+if [ -x /usr/sbin/update-ca-certificates ]; then
+    /usr/sbin/update-ca-certificates >/dev/null
+else
+    /bin/mkdir -p "${2%/*}"
+    /bin/cat "$1" >> "$2"
+fi"#;
+const GUEST_PATH: &str = "PATH=/usr/sbin:/usr/bin:/sbin:/bin";
 /// What the action log calls the reap timer's stop of a sandbox nothing used.
 pub const IDLE_STOP: &str = "idle_stop";
 
@@ -161,6 +196,31 @@ impl Network {
     }
 }
 
+/// What the site filter does with a "sites" sandbox's HTTPS.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Https {
+    /// Passed through unread, deciding by the name the connection opens with: a sandbox made
+    /// before Heron read HTTPS, one running Windows, or one made while the rules said not to.
+    #[default]
+    Passed,
+    /// Refused, while Heron's certificate authority is put into the new sandbox: a connection
+    /// then must not pass unread for want of the filter having heard that it is done.
+    Pending,
+    /// Read: the sandbox trusts Heron's authority, and each request must be for the site its
+    /// connection was opened for.
+    Read,
+}
+
+impl Https {
+    fn parse(value: &str) -> Self {
+        match value {
+            "pending" => Self::Pending,
+            "read" => Self::Read,
+            _ => Self::Passed,
+        }
+    }
+}
+
 const SHORT: Duration = Duration::from_secs(60);
 /// The first launch of a template downloads its image.
 const LAUNCH: Duration = Duration::from_secs(600);
@@ -205,6 +265,12 @@ const EXEC: Limits = Limits {
     head: 16 * 1024,
     tail: 48 * 1024,
     stop_when_full: false,
+};
+/// Making a guest trust Heron's authority reads its whole bundle back, about 220 KB in Debian.
+const TRUST: Limits = Limits {
+    head: 4 * 1024 * 1024,
+    tail: 0,
+    stop_when_full: true,
 };
 
 /// Output of a command with a size cap: the first `head` bytes and the last `tail` bytes.
@@ -713,6 +779,13 @@ impl Instance {
     /// Its image says it runs Windows.
     pub fn is_windows(&self) -> bool {
         self.config.get("image.os").is_some_and(|os| is_windows(os))
+    }
+
+    /// What the site filter does with its HTTPS.
+    pub fn https(&self) -> Https {
+        self.config
+            .get(KEY_HTTPS)
+            .map_or(Https::Passed, |value| Https::parse(value))
     }
 
     pub fn snapshots(&self) -> impl Iterator<Item = &str> {
@@ -1350,6 +1423,9 @@ pub struct Making<'a> {
     pub expires_at: u64,
     pub task: Option<&'a str>,
     pub origin: &'a Origin,
+    /// For a "sites" sandbox: its HTTPS is to be read. It is made `Https::Pending`, and
+    /// `trust_site_filter` makes it `Https::Read` once it trusts Heron's authority.
+    pub reads_https: bool,
 }
 
 pub async fn launch(id: &str, making: &Making<'_>) -> Result<()> {
@@ -1401,6 +1477,10 @@ fn launch_args(id: &str, making: &Making<'_>, now: u64) -> Vec<String> {
         (KEY_TERN_PANE, origin.tern_pane.as_deref()),
         (KEY_TASK, making.task),
         (KEY_SITES, (making.network == Network::Sites).then_some(sites.as_str())),
+        (
+            KEY_HTTPS,
+            (making.network == Network::Sites && making.reads_https).then_some("pending"),
+        ),
     ];
     let config = config.iter().map(|(key, value)| (*key, value.as_str()));
     for (key, value) in config.chain(optional.into_iter().filter_map(|(key, value)| Some((key, value?)))) {
@@ -1506,6 +1586,92 @@ pub async fn file_push(id: &str, path: &str, content: &[u8]) -> Result<()> {
     let target = file_target(id, path)?;
     let args = ["file", "push", "--quiet", "--create-dirs", "-", &target];
     admin(&args, Some(content), SHORT, "could not write the file").await?;
+    Ok(())
+}
+
+/// The whole `incus` command lines that make the Linux sandbox `id` trust Heron's certificate
+/// authority, in the order they run: the certificate goes in; the guest adds it to its bundle;
+/// the bundle is read back; and, once it holds the certificate, the guest's commands are
+/// pointed at the bundle and the sandbox marked `Https::Read`, in one step.
+fn trust_lines(id: &str) -> [Vec<String>; 4] {
+    let push = ["file", "push", "--quiet", "--create-dirs", "--mode", "0644", "-"];
+    let push = push
+        .map(String::from)
+        .into_iter()
+        .chain([format!("{id}{GUEST_AUTHORITY}")]);
+    let exec = [
+        "exec",
+        id,
+        "--force-noninteractive",
+        "--disable-stdin",
+        "--env",
+        GUEST_PATH,
+        "--",
+        "/bin/sh",
+        "-c",
+        TRUST_SCRIPT,
+        "heron",
+        GUEST_AUTHORITY,
+        GUEST_BUNDLE,
+    ];
+    let pull = ["file", "pull", "--quiet"].map(String::from).into_iter();
+    let pull = pull.chain([format!("{id}{GUEST_BUNDLE}"), "-".to_owned()]);
+    let variables: Vec<String> = BUNDLE_VARIABLES.map(|name| format!("environment.{name}")).to_vec();
+    let mut settings: Vec<(&str, String)> = variables
+        .iter()
+        .map(|key| (key.as_str(), GUEST_BUNDLE.to_owned()))
+        .collect();
+    settings.push((KEY_HTTPS, "read".to_owned()));
+    [
+        scoped(push),
+        scoped(exec.map(String::from)),
+        scoped(pull),
+        set_line(id, &settings),
+    ]
+}
+
+/// Makes the Linux sandbox `id`, made `Https::Pending`, trust Heron's certificate authority
+/// `certificate` (PEM), and marks it `Https::Read`: from then on the site filter reads its
+/// HTTPS. When that fails it stays pending, its HTTPS refused, and the caller deletes it: one
+/// whose HTTPS is to be read is never left with it passing unread.
+pub async fn trust_site_filter(id: &str, certificate: &str) -> Result<()> {
+    check_env_id(id)?;
+    let run = async |line: &[String], stdin: Option<&[u8]>, what: &str| {
+        let out = run_in(&[], line, stdin, SHORT, TRUST).await?;
+        if out.code != Some(0) || out.deadline_hit || out.stdout.omitted() > 0 {
+            return Err(failure(out, what));
+        }
+        Ok(out.stdout.into_text())
+    };
+    trust_with(id, certificate, run).await
+}
+
+/// What `trust_site_filter` does, with `run`, which runs one whole `incus` command line, fed
+/// what it is given, and gives back what it printed, or says `what` when Incus refuses it.
+async fn trust_with(
+    id: &str,
+    certificate: &str,
+    mut run: impl AsyncFnMut(&[String], Option<&[u8]>, &str) -> Result<String>,
+) -> Result<()> {
+    let whole = certificate.trim();
+    ensure!(
+        whole.starts_with("-----BEGIN CERTIFICATE-----") && whole.ends_with("-----END CERTIFICATE-----"),
+        "Heron's certificate is not in PEM"
+    );
+    let [push, exec, pull, mark] = trust_lines(id);
+    run(
+        &push,
+        Some(certificate.as_bytes()),
+        "could not put Heron's certificate into it",
+    )
+    .await?;
+    run(&exec, None, "it did not take Heron's certificate").await?;
+    let bundle = run(&pull, None, "could not read back its list of trusted authorities").await?;
+    ensure!(
+        bundle.replace('\r', "").contains(whole),
+        "its list of trusted authorities ({GUEST_BUNDLE}) does not hold Heron's certificate"
+    );
+    run(&mark, None, "could not mark it").await?;
     Ok(())
 }
 
@@ -2120,6 +2286,7 @@ mod tests {
                 expires_at: 1_795_400_000,
                 task: None,
                 origin: &origin,
+                reads_https: false,
             };
             let args = launch_args("debian-13-ab12cd", &making, 1_795_399_000);
             let named = args.windows(2).filter(|pair| pair[0] == "--profile");
@@ -2148,6 +2315,7 @@ mod tests {
                 expires_at: 1_795_400_000,
                 task: None,
                 origin: &origin,
+                reads_https: false,
             };
             launch_args("debian-13-ab12cd", &making, 1_795_399_000).join(" ")
         };
@@ -2169,6 +2337,126 @@ mod tests {
             sandbox(serde_json::json!({"user.heron.network": "internet"}))
                 .sites()
                 .is_empty()
+        );
+    }
+
+    /// A "sites" sandbox whose HTTPS is to be read is made pending: until it trusts Heron's
+    /// authority the filter refuses its HTTPS rather than pass it unread.
+    #[test]
+    fn a_sites_sandbox_whose_https_is_read_is_made_pending_and_no_other() {
+        let config = crate::config::Config::load().unwrap();
+        let origin = Origin {
+            ancestors: String::new(),
+            tern_pane: None,
+        };
+        let args = |network, reads_https| {
+            let making = Making {
+                template_name: "debian-13",
+                template: config.template("debian-13").unwrap(),
+                network,
+                sites: &[],
+                expires_at: 1_795_400_000,
+                task: None,
+                origin: &origin,
+                reads_https,
+            };
+            launch_args("debian-13-ab12cd", &making, 1_795_399_000).join(" ")
+        };
+        assert!(args(Network::Sites, true).contains("--config user.heron.tls=pending"));
+        assert!(!args(Network::Sites, false).contains("user.heron.tls"));
+        assert!(!args(Network::Internet, true).contains("user.heron.tls"));
+        assert!(!args(Network::None, true).contains("user.heron.tls"));
+        let https = |value: serde_json::Value| sandbox(serde_json::json!({ "user.heron.tls": value })).https();
+        assert_eq!(https("read".into()), Https::Read);
+        assert_eq!(https("pending".into()), Https::Pending);
+        assert_eq!(https("".into()), Https::Passed);
+        assert_eq!(https("READ".into()), Https::Passed);
+        assert_eq!(sandbox(serde_json::json!({})).https(), Https::Passed);
+    }
+
+    /// The certificate goes in, and the guest's bundle is read back here and must hold it,
+    /// before the sandbox is marked. Whatever fails, nothing unmarks it: it stays pending, its
+    /// HTTPS refused, for the caller to delete; never passing unread.
+    #[test]
+    fn heron_s_authority_goes_into_the_guest_before_the_mark_and_a_failure_leaves_it_pending() {
+        let certificate = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUQ2Vy\nAbC=\n-----END CERTIFICATE-----\n";
+        let others = "-----BEGIN CERTIFICATE-----\nMIIFsomeoneelse\n-----END CERTIFICATE-----\n";
+        // `refused`: Incus refuses a line with a word that starts with one of them; `bundle`:
+        // what the guest's bundle holds when it is read back.
+        let made = |refused: &[&str], bundle: &str| {
+            let mut ran: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+            let run = async |line: &[String], stdin: Option<&[u8]>, what: &str| {
+                ran.push((line.join(" "), stdin.map(<[u8]>::to_vec)));
+                match line
+                    .iter()
+                    .any(|word| refused.iter().any(|start| word.starts_with(start)))
+                {
+                    true => Err(anyhow::anyhow!("{what}: refused")),
+                    false => Ok(bundle.to_owned()),
+                }
+            };
+            let outcome = at_once(trust_with("debian-13-ab12cd", certificate, run));
+            let lines: Vec<String> = ran.iter().map(|(line, _)| line.clone()).collect();
+            (outcome.map_err(|error| format!("{error:#}")), lines, ran)
+        };
+        let push = "--project ai-sandbox file push --quiet --create-dirs --mode 0644 - \
+                    debian-13-ab12cd/usr/local/share/ca-certificates/heron-site-filter.crt";
+        let exec = format!(
+            "--project ai-sandbox exec debian-13-ab12cd --force-noninteractive --disable-stdin \
+             --env PATH=/usr/sbin:/usr/bin:/sbin:/bin -- /bin/sh -c {TRUST_SCRIPT} heron \
+             /usr/local/share/ca-certificates/heron-site-filter.crt /etc/ssl/certs/ca-certificates.crt"
+        );
+        let pull = "--project ai-sandbox file pull --quiet debian-13-ab12cd/etc/ssl/certs/ca-certificates.crt -";
+        let bundle = "/etc/ssl/certs/ca-certificates.crt";
+        let mark = format!(
+            "--project ai-sandbox config set debian-13-ab12cd environment.SSL_CERT_FILE={bundle} \
+             environment.REQUESTS_CA_BUNDLE={bundle} environment.PIP_CERT={bundle} \
+             environment.CURL_CA_BUNDLE={bundle} environment.GIT_SSL_CAINFO={bundle} \
+             environment.NODE_EXTRA_CA_CERTS={bundle} environment.CARGO_HTTP_CAINFO={bundle} user.heron.tls=read"
+        );
+        let holding = format!("{others}{}", certificate.replace('\n', "\r\n"));
+
+        let (outcome, lines, ran) = made(&[], &holding);
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(lines, [push.to_owned(), exec.clone(), pull.to_owned(), mark.clone()]);
+        assert_eq!(
+            ran[0].1.as_deref(),
+            Some(certificate.as_bytes()),
+            "the certificate is fed to the push"
+        );
+        assert!(ran[1..].iter().all(|(_, stdin)| stdin.is_none()));
+
+        // The guest says it took it, but its bundle does not hold it (a planted tool, or an odd
+        // image): never marked.
+        let (outcome, lines, _) = made(&[], others);
+        assert_eq!(
+            outcome,
+            Err(
+                "its list of trusted authorities (/etc/ssl/certs/ca-certificates.crt) does not hold Heron's \
+                 certificate"
+                    .to_owned()
+            )
+        );
+        assert_eq!(lines, [push.to_owned(), exec.clone(), pull.to_owned()]);
+        let (outcome, lines, _) = made(&["/bin/sh"], &holding);
+        assert_eq!(outcome, Err("it did not take Heron's certificate: refused".to_owned()));
+        assert_eq!(lines, [push.to_owned(), exec.clone()]);
+        let (outcome, lines, _) = made(&["file"], &holding);
+        assert_eq!(
+            outcome,
+            Err("could not put Heron's certificate into it: refused".to_owned())
+        );
+        assert_eq!(lines, [push.to_owned()]);
+        let (outcome, lines, _) = made(&["environment."], &holding);
+        assert_eq!(outcome, Err("could not mark it: refused".to_owned()));
+        assert_eq!(lines, [push.to_owned(), exec, pull.to_owned(), mark]);
+        assert!(
+            at_once(trust_with(
+                "debian-13-ab12cd",
+                "not a certificate",
+                async |_: &[String], _: Option<&[u8]>, _: &str| { Ok(String::new()) }
+            ))
+            .is_err()
         );
     }
 

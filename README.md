@@ -29,7 +29,11 @@ something, Heron turns its card yellow and tells your desktop.
   only the web sites you allow, or, after asking you, the whole internet. A container sandbox
   (`debian-13`) shares this PC's kernel: given a network, its root can hold up this PC's own
   network settings for minutes. For code you do not trust at all, use the virtual machine,
-  `debian-13-vm`.
+  `debian-13-vm`. A Linux sandbox with only the sites you allow trusts a certificate authority
+  Heron makes for that alone (in `~/.local/state/heron/site-filter`, never added to this PC's own
+  list), so that Heron reads each https:// request and lets it reach only the site it was opened
+  for. A Windows sandbox's https:// passes unread: Heron sees only the site's name, and a server
+  that many sites share answers for the others too.
 
 | Dark mode | A sandbox asks to reach a web site |
 | --- | --- |

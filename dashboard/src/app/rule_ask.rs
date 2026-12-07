@@ -135,6 +135,8 @@ pub(super) fn site_words(host: &str, port: u16, allowed: bool, why: Option<&str>
         Some("private-address") => "it points at this PC or the local network",
         Some("quiet") => "not on its list, asked about quietly",
         Some("http-only") => "it passes over http:// only",
+        Some("other-site") => "asked for inside an https:// connection opened for another site",
+        Some("bad-certificate") => "its certificate did not pass Heron's check",
         _ => "blocked",
     };
     match host {
@@ -353,6 +355,14 @@ mod tests {
         assert_eq!(
             site_words("deb.debian.org", 443, false, Some("http-only")),
             "blocked deb.debian.org (https): it passes over http:// only"
+        );
+        assert_eq!(
+            site_words("www.python.org", 443, false, Some("other-site")),
+            "blocked www.python.org (https): asked for inside an https:// connection opened for another site"
+        );
+        assert_eq!(
+            site_words("pypi.org", 443, false, Some("bad-certificate")),
+            "blocked pypi.org (https): its certificate did not pass Heron's check"
         );
     }
 }
