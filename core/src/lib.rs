@@ -35,3 +35,14 @@ pub fn random_hex(len: usize) -> Result<String> {
         .context("could not get random bytes from the kernel")?;
     Ok(uuid.chars().filter(char::is_ascii_hexdigit).take(len).collect())
 }
+
+/// Where tests make their folders and files: the user's own runtime folder (`$XDG_RUNTIME_DIR`),
+/// which no other user can write to, or the temporary folder where there is none. Tests run git
+/// hooks and stand-in programs from these folders, and a program started from `/tmp` is what a
+/// security monitor reports. A test about the shared temporary folder itself asks for that one.
+pub fn test_tmp() -> PathBuf {
+    match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        Some(dir) if dir.is_dir() => dir,
+        _ => std::env::temp_dir(),
+    }
+}

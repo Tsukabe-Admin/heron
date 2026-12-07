@@ -2449,7 +2449,7 @@ mod tests {
 
     /// A folder of its own in the temporary one.
     fn folder() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("heron-server-test-{}", heron_core::random_hex(12).unwrap()));
+        let dir = heron_core::test_tmp().join(format!("heron-server-test-{}", heron_core::random_hex(12).unwrap()));
         std::fs::create_dir(&dir).unwrap();
         dir
     }

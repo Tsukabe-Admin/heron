@@ -470,7 +470,7 @@ mod tests {
 
     #[test]
     fn the_list_goes_back_past_the_start_of_the_month() {
-        let dir = std::env::temp_dir().join(format!("heron-history-test-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-history-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let line = |time: &str, mut event: Value| {
             event["time"] = json!(time);

@@ -339,7 +339,7 @@ mod tests {
     use super::*;
 
     fn folder() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("heron-authority-test-{}", heron_core::random_hex(12).unwrap()));
+        let dir = heron_core::test_tmp().join(format!("heron-authority-test-{}", heron_core::random_hex(12).unwrap()));
         std::fs::create_dir(&dir).unwrap();
         dir
     }

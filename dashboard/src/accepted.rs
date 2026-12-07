@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn what_is_accepted_is_kept_in_its_file_and_read_back() {
-        let folder = std::env::temp_dir().join(format!("heron-accepted-{}", std::process::id()));
+        let folder = heron_core::test_tmp().join(format!("heron-accepted-{}", std::process::id()));
         let file = folder.join("heron").join("accepted");
         let mut accepted = Accepted::at(file.clone());
         accepted.accept("ollama", "bge-m3", 93).unwrap();

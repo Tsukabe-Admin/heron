@@ -357,7 +357,7 @@ mod tests {
 
     /// A fresh folder for one test, as it really is: the keys are spelled from it.
     fn scratch(name: &str) -> PathBuf {
-        let root = env::temp_dir().join(format!("heron-trust-{name}-{}", std::process::id()));
+        let root = heron_core::test_tmp().join(format!("heron-trust-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         fs::canonicalize(root).unwrap()

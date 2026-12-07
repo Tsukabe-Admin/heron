@@ -274,7 +274,7 @@ mod tests {
     /// An OMP agent is typed to only when its session can be read, and shows no question.
     #[test]
     fn omp_is_typed_to_only_while_it_asks_nothing() {
-        let file = std::env::temp_dir().join(format!("heron-omp-session-{}.jsonl", std::process::id()));
+        let file = heron_core::test_tmp().join(format!("heron-omp-session-{}.jsonl", std::process::id()));
         let agent = |session_file: Option<&Path>| Agent {
             pane: 7,
             harness: "omp".to_owned(),
@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn a_reply_is_pasted_and_sent_only_when_no_question_shows() {
         use Typing::{Asks, Free, Unknown};
-        let log = std::env::temp_dir().join(format!("heron-tern-send-{}.log", std::process::id()));
+        let log = heron_core::test_tmp().join(format!("heron-tern-send-{}.log", std::process::id()));
         let tern = || {
             let mut command = Command::new("sh");
             command

@@ -399,7 +399,7 @@ mod tests {
     /// `.mcp.json` servers the user has not approved.
     #[test]
     fn a_launch_restricts_what_the_harness_does_not_trust_yet() {
-        let root = env::temp_dir().join(format!("heron-launch-{}", std::process::id()));
+        let root = heron_core::test_tmp().join(format!("heron-launch-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("repo/.git")).unwrap();
         fs::write(root.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -465,7 +465,7 @@ mod tests {
     /// The picker offers a harness only when its program can be run from a folder of `PATH`.
     #[test]
     fn only_the_programs_that_are_installed_are_offered() {
-        let root = env::temp_dir().join(format!("heron-path-{}", std::process::id()));
+        let root = heron_core::test_tmp().join(format!("heron-path-{}", std::process::id()));
         let (bin, other) = (root.join("bin"), root.join("other"));
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&other).unwrap();

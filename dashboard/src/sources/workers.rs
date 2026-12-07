@@ -338,7 +338,7 @@ mod tests {
     /// folder git does not hold, says nothing.
     #[test]
     fn a_start_that_cannot_be_marked_in_a_git_project_says_so() {
-        let base = std::env::temp_dir().join(format!("heron-mark-start-{}", std::process::id()));
+        let base = heron_core::test_tmp().join(format!("heron-mark-start-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let alone = [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_SYSTEM", "/dev/null")];
         let (marked, unmarkable, plain) = (base.join("marked"), base.join("unmarkable"), base.join("plain"));

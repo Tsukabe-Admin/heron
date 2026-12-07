@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn the_first_file_holds_the_user_s_answer() {
-        let folder = std::env::temp_dir().join(format!("heron-plans-{}", heron_core::random_hex(12).unwrap()));
+        let folder = heron_core::test_tmp().join(format!("heron-plans-{}", heron_core::random_hex(12).unwrap()));
         let file = folder.join("plans");
         let plans = Plans::load(&file).unwrap();
         assert_eq!(
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn a_dial_is_the_newest_reading_of_its_limit() {
-        let folder = std::env::temp_dir().join(format!("heron-dials-{}", heron_core::random_hex(12).unwrap()));
+        let folder = heron_core::test_tmp().join(format!("heron-dials-{}", heron_core::random_hex(12).unwrap()));
         fs::create_dir_all(&folder).unwrap();
         let file = folder.join("agent.db");
         let db = Connection::open(&file).unwrap();
@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn concurrent_first_load_writes_atomically_without_leaving_temp_files() {
-        let folder = std::env::temp_dir().join(format!("heron-plans-race-{}", heron_core::random_hex(12).unwrap()));
+        let folder = heron_core::test_tmp().join(format!("heron-plans-race-{}", heron_core::random_hex(12).unwrap()));
         let file = folder.join("plans");
         let handles: Vec<_> = (0..8)
             .map(|_| {

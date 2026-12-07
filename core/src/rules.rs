@@ -933,7 +933,7 @@ mod tests {
 
     /// A folder of its own in the temporary one.
     fn folder() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("heron-rules-test-{}", crate::random_hex(12).unwrap()));
+        let dir = crate::test_tmp().join(format!("heron-rules-test-{}", crate::random_hex(12).unwrap()));
         fs::create_dir(&dir).unwrap();
         dir
     }

@@ -693,7 +693,7 @@ mod tests {
             );
             return;
         }
-        let file = std::env::temp_dir().join(format!("heron-change-test-{}", std::process::id()));
+        let file = heron_core::test_tmp().join(format!("heron-change-test-{}", std::process::id()));
         std::fs::write(&file, "").unwrap();
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -758,7 +758,7 @@ mod tests {
     /// taken; nothing in the folder is ever written over, and a failed pull leaves nothing.
     #[test]
     fn a_copy_never_writes_over_a_file_and_takes_the_next_free_number() {
-        let folder = std::env::temp_dir().join(format!("heron-copy-test-{}", std::process::id()));
+        let folder = heron_core::test_tmp().join(format!("heron-copy-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         let pulled = |text: &'static str| move |to: &Path| Ok(fs::write(to, text)?);
         let first = copy_to(&folder, "/root/notes.txt", pulled("one")).unwrap();

@@ -80,7 +80,7 @@ pub fn claude_helper_lines() -> Vec<String> {
 
 impl Fixture {
     pub fn new() -> Fixture {
-        let root = std::env::temp_dir().join(format!("heron-past-{}", heron_core::random_hex(12).unwrap()));
+        let root = heron_core::test_tmp().join(format!("heron-past-{}", heron_core::random_hex(12).unwrap()));
         let omp = root.join("omp");
         let claude = root.join("claude");
         let omp_main = omp.join("-w/2026-11-23T07-00-00-000Z_s1.jsonl");

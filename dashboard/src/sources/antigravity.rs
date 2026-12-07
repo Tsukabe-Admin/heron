@@ -650,7 +650,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = env::temp_dir().join(format!("heron-antigravity-{tag}-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-antigravity-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

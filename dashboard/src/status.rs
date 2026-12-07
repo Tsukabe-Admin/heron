@@ -503,7 +503,7 @@ mod tests {
         assert_eq!(now.cards.len(), 1);
         assert!(now.cards[0].hot && now.cards[0].full);
 
-        let dir = std::env::temp_dir().join(format!("heron-status-test-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-status-test-{}", std::process::id()));
         let file = dir.join("now.json");
         write(&file, &now, turn()).unwrap();
         let text = fs::read_to_string(&file).unwrap();
@@ -769,7 +769,7 @@ mod tests {
 
     #[test]
     fn write_cleans_up_temp_file_when_rename_fails() {
-        let dir = std::env::temp_dir().join(format!("heron-status-cleanup-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-status-cleanup-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let target = dir.join("now.json");
         // Making target a directory guarantees fs::rename(&fresh, &target) fails.
@@ -797,7 +797,7 @@ mod tests {
     /// order is dropped.
     #[test]
     fn a_write_that_ends_after_a_newer_one_is_dropped() {
-        let dir = std::env::temp_dir().join(format!("heron-status-order-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-status-order-{}", std::process::id()));
         let file = dir.join("now.json");
         let (older, newer) = (turn(), turn());
         assert_ne!(fresh(&file, older), fresh(&file, newer));

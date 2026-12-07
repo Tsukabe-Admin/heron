@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn a_state_says_working_waiting_or_asking_and_only_of_its_own_process() {
-        let folder = std::env::temp_dir().join(format!("heron-claude-state-{}", std::process::id()));
+        let folder = heron_core::test_tmp().join(format!("heron-claude-state-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         let file = folder.join("4242.json");
         let state = |json: &str| {

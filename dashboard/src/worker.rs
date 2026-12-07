@@ -846,7 +846,7 @@ pub(crate) mod tests {
     /// A folder of the test's alone in the temporary folder, made anew under a name no one can
     /// guess, so that nothing planted there first is followed or used.
     pub(crate) fn private_folder(tag: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!("heron-{tag}-{}", heron_core::random_hex(12).unwrap()));
+        let folder = heron_core::test_tmp().join(format!("heron-{tag}-{}", heron_core::random_hex(12).unwrap()));
         DirBuilder::new().mode(0o700).create(&folder).unwrap();
         folder
     }
@@ -894,7 +894,7 @@ pub(crate) mod tests {
     /// snapshot, which the window can no longer drop once the report is gone.
     #[test]
     fn an_agent_ended_from_the_window_leaves_no_start_snapshot() {
-        let dir = std::env::temp_dir().join(format!("heron-worker-clear-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-worker-clear-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let alone = [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_SYSTEM", "/dev/null")];
@@ -979,7 +979,7 @@ pub(crate) mod tests {
 
     #[test]
     fn serve_times_out_listening_when_stdout_hangs_and_escalates_quit() {
-        let dir = std::env::temp_dir().join(format!("heron-worker-serve-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-worker-serve-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mut cmd = std::process::Command::new("sh");
@@ -1054,7 +1054,7 @@ pub(crate) mod tests {
 
     #[test]
     fn order_end_is_not_blocked_by_slow_in_flight_order() {
-        let dir = std::env::temp_dir().join(format!("heron-worker-end-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-worker-end-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let sock_path = socket_file(&dir, "ab12");

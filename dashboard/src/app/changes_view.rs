@@ -1108,7 +1108,7 @@ mod tests {
 
     impl TempRepo {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("heron-cv-{}", heron_core::random_hex(12).unwrap()));
+            let dir = heron_core::test_tmp().join(format!("heron-cv-{}", heron_core::random_hex(12).unwrap()));
             fs::create_dir_all(&dir).unwrap();
             let run = |args: &[&str]| {
                 let out = Command::new("git").args(args).current_dir(&dir).output().unwrap();

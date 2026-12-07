@@ -388,7 +388,7 @@ groups:
     #[test]
     fn a_config_that_never_ends_or_is_too_long_is_not_read_whole() {
         assert_eq!(config_text(Path::new("/dev/zero")), "");
-        let file = std::env::temp_dir().join(format!("heron-config-{}.yaml", std::process::id()));
+        let file = heron_core::test_tmp().join(format!("heron-config-{}.yaml", std::process::id()));
         fs::write(&file, vec![b'#'; MOST_CONFIG as usize + 5]).unwrap();
         assert_eq!(config_text(&file).len() as u64, MOST_CONFIG);
         fs::remove_file(&file).unwrap();
@@ -414,7 +414,7 @@ groups:
 
     #[test]
     fn a_model_split_in_parts_is_as_big_as_its_parts_together() {
-        let folder = std::env::temp_dir().join(format!("heron-split-{}", std::process::id()));
+        let folder = heron_core::test_tmp().join(format!("heron-split-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         for part in 1..=3 {
             let file = folder.join(format!("big-0000{part}-of-00003.gguf"));

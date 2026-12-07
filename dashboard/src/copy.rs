@@ -976,7 +976,7 @@ mod tests {
     use super::*;
 
     fn temp_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join(format!("heron-copy-{tag}-{}", std::process::id()));
+        let base = heron_core::test_tmp().join(format!("heron-copy-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let repo = base.join("repo");
         let rec = base.join("records");
@@ -1720,7 +1720,7 @@ mod tests {
     /// nested projects or submodules name, and still read the project's own files.
     #[test]
     fn looking_at_a_hostile_project_runs_none_of_its_programs() {
-        let base = std::env::temp_dir().join(format!("heron-canary-{}", heron_core::random_hex(8).unwrap()));
+        let base = heron_core::test_tmp().join(format!("heron-canary-{}", heron_core::random_hex(8).unwrap()));
         let marks = base.join("marks");
         fs::create_dir_all(&marks).unwrap();
         let looked = hostile_projects(&base);
@@ -1953,7 +1953,7 @@ mod tests {
             assert_eq!(added, ["HELLO THERE"]);
             return;
         }
-        let base = std::env::temp_dir().join(format!("heron-users-filter-{}", heron_core::random_hex(8).unwrap()));
+        let base = heron_core::test_tmp().join(format!("heron-users-filter-{}", heron_core::random_hex(8).unwrap()));
         fs::create_dir_all(&base).unwrap();
         let global = base.join("gitconfig");
         fs::write(

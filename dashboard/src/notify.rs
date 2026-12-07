@@ -1045,7 +1045,7 @@ mod tests {
             assert!(second.join().unwrap().is_err());
             return;
         }
-        let dir = std::env::temp_dir().join(format!("heron-notify-test-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-notify-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let stand_in = dir.join("notify-send");
         std::fs::write(&stand_in, "#!/bin/sh\necho 7\nexec sleep 600\n").unwrap();

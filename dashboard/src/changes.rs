@@ -993,7 +993,7 @@ mod tests {
     use super::*;
 
     fn init_repo(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("heron-changes-{tag}-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-changes-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let env = [

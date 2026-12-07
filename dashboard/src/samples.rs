@@ -608,7 +608,7 @@ mod tests {
 
     /// A store in a folder of its own, empty.
     fn store(name: &str) -> Store {
-        let dir = std::env::temp_dir().join(format!("heron-samples-{name}-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-samples-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         Store { dir }
     }

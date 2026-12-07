@@ -1837,7 +1837,7 @@ mod tests {
     /// Creates a minimal hermetic git repo in a temp dir with one commit.
     pub fn init_repo(tag: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("heron-git-test-{tag}-{}-{n}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-git-test-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let env = [

@@ -931,7 +931,7 @@ mod tests {
 
     #[test]
     fn studio_preferences_round_trip_to_config_file() {
-        let dir = std::env::temp_dir().join(format!("heron-studio-cfg-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-studio-cfg-{}", std::process::id()));
         let file = dir.join("studio");
         let _ = fs::remove_dir_all(&dir);
         let mut state = State::at(file.clone());

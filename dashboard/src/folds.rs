@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn two_windows_keep_each_others_folds() {
-        let folder = std::env::temp_dir().join(format!("heron-folds-two-{}", std::process::id()));
+        let folder = heron_core::test_tmp().join(format!("heron-folds-two-{}", std::process::id()));
         let file = folder.join("folded");
         let mut first = Folds::at(file.clone());
         let mut second = Folds::at(file.clone());
@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn folds_are_kept_in_their_file_and_read_back() {
-        let folder = std::env::temp_dir().join(format!("heron-folds-{}", std::process::id()));
+        let folder = heron_core::test_tmp().join(format!("heron-folds-{}", std::process::id()));
         let file = folder.join("heron").join("folded");
         let mut folds = Folds::at(file.clone());
         folds.toggle("docker:ollama").unwrap();

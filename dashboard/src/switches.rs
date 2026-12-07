@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn a_switch_is_on_until_it_is_switched_off_and_stays_so() {
-        let folder = std::env::temp_dir().join(format!("heron-switches-{}", std::process::id()));
+        let folder = heron_core::test_tmp().join(format!("heron-switches-{}", std::process::id()));
         let file = folder.join("heron").join("switched-off");
         let mut switches = Switches::at(file.clone());
         assert!(switches.is_on(Switch::Notify) && switches.is_on(Switch::Awake));
@@ -111,7 +111,7 @@ mod tests {
     /// Two windows: what one switches off, the other's flip of the other switch keeps.
     #[test]
     fn two_windows_keep_each_others_switches() {
-        let folder = std::env::temp_dir().join(format!("heron-switches-two-{}", std::process::id()));
+        let folder = heron_core::test_tmp().join(format!("heron-switches-two-{}", std::process::id()));
         let file = folder.join("switched-off");
         let mut one = Switches::at(file.clone());
         let mut two = Switches::at(file.clone());

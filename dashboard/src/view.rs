@@ -1081,7 +1081,7 @@ f\t12\t1795480000\tNotes with\ttab.txt\0d\t4096\t1795480285\tBuild\0f\tx\ty\tbro
     #[test]
     fn a_copy_whose_changes_cannot_be_read_can_still_be_finished() {
         use std::os::unix::fs::PermissionsExt;
-        let base = std::env::temp_dir().join(format!("heron-view-unreadable-{}", std::process::id()));
+        let base = heron_core::test_tmp().join(format!("heron-view-unreadable-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let (repo, records, copies) = (base.join("repo"), base.join("records"), base.join("copies"));
         fs::create_dir_all(&repo).unwrap();
@@ -1159,7 +1159,7 @@ f\t12\t1795480000\tNotes with\ttab.txt\0d\t4096\t1795480285\tBuild\0f\tx\ty\tbro
             .to_string();
         assert!(error.contains("output too long"), "{error}");
         // Printing for ever: it is killed, not left running.
-        let pid_file = std::env::temp_dir().join(format!("heron-view-yes-{}", std::process::id()));
+        let pid_file = heron_core::test_tmp().join(format!("heron-view-yes-{}", std::process::id()));
         let (result, took) = run(&format!("echo $$ > {}; exec yes", pid_file.display()));
         let pid = fs::read_to_string(&pid_file).unwrap();
         let _ = fs::remove_file(&pid_file);
@@ -1181,7 +1181,7 @@ f\t12\t1795480000\tNotes with\ttab.txt\0d\t4096\t1795480285\tBuild\0f\tx\ty\tbro
 
     #[test]
     fn session_want_reads_antigravity_transcripts_and_tracks_file_size() {
-        let base = std::env::temp_dir().join(format!("heron-view-agy-{}", std::process::id()));
+        let base = heron_core::test_tmp().join(format!("heron-view-agy-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let file = base.join("conv/.system_generated/logs/transcript.jsonl");
         fs::create_dir_all(file.parent().unwrap()).unwrap();

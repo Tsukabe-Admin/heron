@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn a_question_is_open_until_its_answer_is_written() {
-        let dir = std::env::temp_dir().join(format!("heron-question-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-question-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let session = dir.join("session.jsonl");
         let user =
@@ -398,7 +398,7 @@ mod tests {
 
     #[test]
     fn a_question_asked_after_another_tool_is_open_while_only_that_tools_result_is_written() {
-        let dir = std::env::temp_dir().join(format!("heron-question-after-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-question-after-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let session = dir.join("session.jsonl");
         let user = r#"{"type":"message","message":{"role":"user","content":"plan it, then ask me"}}"#;
@@ -492,7 +492,7 @@ mod tests {
 
     #[test]
     fn the_model_is_found_as_far_back_as_the_words() {
-        let dir = std::env::temp_dir().join(format!("heron-words-{}", std::process::id()));
+        let dir = heron_core::test_tmp().join(format!("heron-words-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let session = dir.join("session.jsonl");
         let said = r#"{"type":"message","message":{"role":"assistant","provider":"anthropic","model":"claude-opus-5-5","content":[{"type":"text","text":"Reading the log."},{"type":"toolCall","id":"t1","name":"bash","arguments":{}}]}}"#;
@@ -540,7 +540,7 @@ mod tests {
     fn only_the_end_of_a_plain_file_is_read() {
         assert_eq!(tail(Path::new("/dev/zero"), TAIL_BYTES), "");
         assert_eq!(last_words("/dev/zero"), Words::default());
-        let file = std::env::temp_dir().join(format!("heron-tail-{}.jsonl", std::process::id()));
+        let file = heron_core::test_tmp().join(format!("heron-tail-{}.jsonl", std::process::id()));
         std::fs::write(&file, "first\nsecond\nthird\n").unwrap();
         assert_eq!(tail(&file, 8), "third\n");
         std::fs::remove_file(&file).unwrap();

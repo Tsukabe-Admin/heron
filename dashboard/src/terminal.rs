@@ -124,7 +124,7 @@ mod tests {
 
     /// A folder of programs that do nothing, named `names`, as a `PATH` of one folder.
     fn programs(names: &[&str]) -> (PathBuf, OsString) {
-        let folder = env::temp_dir().join(format!("heron-terminals-{}-{}", std::process::id(), names.join("-")));
+        let folder = heron_core::test_tmp().join(format!("heron-terminals-{}-{}", std::process::id(), names.join("-")));
         fs::create_dir_all(&folder).unwrap();
         for name in names {
             let file = folder.join(name);
@@ -188,7 +188,7 @@ mod tests {
     /// folder's name holds.
     #[test]
     fn the_command_runs_in_its_folder() {
-        let folder = env::temp_dir().join(format!("heron term's $folder {}", std::process::id()));
+        let folder = heron_core::test_tmp().join(format!("heron term's $folder {}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         let words = line(&("true".to_owned(), Vec::new()), &folder, &["pwd".to_owned()]);
         let out = Command::new(&words[1])

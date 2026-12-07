@@ -395,7 +395,7 @@ llamacpp:requests_deferred 2
 
     #[test]
     fn a_server_told_to_keep_layers_off_the_card_has_that_share_in_the_pcs_memory() {
-        let folder = std::env::temp_dir().join(format!("heron-gguf-{}", std::process::id()));
+        let folder = heron_core::test_tmp().join(format!("heron-gguf-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("qwen3-8b.gguf");
         std::fs::write(&file, gguf(36)).unwrap();
