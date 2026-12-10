@@ -322,7 +322,12 @@ impl App {
             ]
             .spacing(look::S16)
             .align_y(Center);
-            rows = rows.push(card(column![line], square, Message::Open(Open::Thing(item.id.clone()))));
+            rows = rows.push(crate::wall_clay::monitor_card(
+                column![line],
+                square,
+                self.mode,
+                Message::Open(Open::Thing(item.id.clone())),
+            ));
         }
         if questions.len() > shown {
             let more = questions.len() - shown;

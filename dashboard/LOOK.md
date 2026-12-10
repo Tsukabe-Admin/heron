@@ -18,13 +18,15 @@ Heron's own.
 
 ## Rules
 
-1. **A thing is a raised hardware card, standing off the wall.** It has tight hardware corners
-   (`4 px`), a crisp `1 px` chassis bevel edge, two shadows under it (a wide soft one and a tight
-   one), and a line of light along its top. Active (`at work`) and asking (`asks you`) cards wear
-   crisp `8 px` CCTV corner reticle ticks echoing Heron Studio, and agent/local-model cards show
-   their Heron Studio mascot (3D clay by default, or `20×16` pixel in Pixel style) in a small
-   recessed portrait beside their dash. Space
-   groove above the key at the foot, where the cards scroll away under it.
+1. **A thing on the wall is a sculpted 3D-clay security-cam monitor, standing off the wall.**
+   Each card uses a Blender Cycles 9-slice matte polymer-clay monitor housing (`12 px` rounded
+   corners, warm top-left studio bevel light, shaded bottom-right shoulder, and soft drop shadow)
+   tinted in its status colour of rule 2, holding a recessed dark phosphor CRT viewport (`#121823`)
+   with live sanitized agent activity and a tactile bottom status strip. Active (`at work`) and
+   asking (`asks you`) monitors wear crisp `7 px` CCTV corner reticle ticks inside the CRT glass
+   echoing Heron Studio, and agent/local-model monitors show their 3D clay (or pixel) Studio mascot
+   in a recessed portrait beside their dash. Keep grain and wobbles on the sculpted clay shoulders,
+   never behind small lettering.
 2. **A colour says one thing, everywhere on the wall.** The key at the foot of the wall says it
    in words, always, so that nobody has to remember it. The one place where colours name
    something else is the panel (rule 13), with its readout in the bar of the tabs: it names its
@@ -41,12 +43,12 @@ Heron's own.
    | red `#e2452b` | ended by itself. Only ever the dash before a name, never a ground for words |
    | the wall and its ink | nothing: the wall, and what is written on it (rule 16) |
 
-3. **One ink on each card.** Paper-coloured on the dark ones (green, navy), ink on the light
-   ones (yellow, pink, mint). The card of what is not running is written in the wall's
-   softer ink when its thing is stopped, in its full ink when it ended by itself. The wall
-   and a view each have two strengths: one for what is read first, a softer one for facts.
-   On a card, and at the top of a view, what is read first is set apart by weight, typeface
-   and place instead.
+3. **One ink on each clay housing; up to three high-contrast phosphor inks inside the CRT.**
+   On the status-coloured clay housing itself: paper-coloured (`#eeefec`) on the dark ones (green,
+   navy), ink (`#1f2421`) on the light ones (yellow, pink, mint), and the wall's softer or full
+   ink on what is not running. Inside the recessed dark phosphor CRT viewport (`#121823`): primary
+   paper (`#eeefec`), muted slate (`#b9c3dc`), and the card's status accent (`#58bfae`, `#f5b61a`,
+   or `#f3a0b6`) — every ink exceeding `8 : 1` contrast on `#121823`.
 4. **Every text can be read.** Each ink has a contrast of at least 4.5 to 1 against what it
    stands on, as it is drawn, also under the pointer. That is why red carries no words:
    neither ink reaches that on it.
@@ -72,19 +74,13 @@ Heron's own.
    A card keeps its colour through this: the colour is what the thing is doing. A dial of the
    panel has no face at rest; under the pointer a lighter navy lies behind it, and while it is
    pressed the navy is pressed in, as deep as a hollow.
-10. **Nothing moves by itself, but for the panel and what is in use.** The window is still
-    until something on this PC changes or the pointer comes. The waves of the panel move on by
-    one step every two seconds, and the numbers of its readout with them; the text cursor blinks
-    in a field. While something is really
-    in use, a small round light beside the name "Heron" fades slowly out and back, and so does
-    the dash before the name of each thing in use: a glance tells that work is going on, and
-    where. In use is measured, never guessed: an agent at work; a sandbox with a command
-    running in it (from the action log); a Docker container or another Incus machine that used
-    5 % of a processor or more over the last two seconds. One fade takes 1.6 seconds, in eight
-    steps of 200 ms, far under the three flashes a second that can hurt. Nothing ticks while
-    nothing is in use, and the window draws only at those steps, never on every frame of the
-    screen. The light is the green of rule 2 lit 30 % towards white, inside a two-pixel rim of
-    the green, so that it shows on both walls.
+10. **Nothing moves by itself when unfocused or idle.** While the window is focused on the Agents
+    wall, visible active monitor cards stream throttled, sanitized live activity (`Want::Session`
+    thoughts/replies and round-robin `tern capture` pane tails, max 1 capture in flight, skipped
+    when a pane's output has not moved, and paused completely the instant the window loses focus).
+    The panel waves step every two seconds, and while something is really in use, the small round
+    light beside "Heron" and the dash before each active thing fade slowly out and back (1.6 s in
+    eight 200 ms steps). Nothing polls or animates while unfocused and idle.
 11. **What does something is a button.** In a view one button is yellow and raised: the one
     thing to do next ("Answer", "Start"). The others lie flat in the view. Words that only
     lead to another view are yellow words. Whatever ends, stops or deletes something, or changes
@@ -108,13 +104,12 @@ Heron's own.
     and presses Enter only when still no question shows; else it leaves them there and says to
     answer in Tern, then press Enter there. A program is called by its own name: "OMP", "Claude
     Code", "Codex", "opencode", "Antigravity", "Antigravity CLI".
-12. **A field is a hollow, and so are a card's facts.** A field lies a step darker than its
-    view, with round corners and no frame; the text cursor says which field is being typed
-    into. Under a card's name its facts lie in a hollow pressed into the card: the card's
-    colour a step darker, a shade under its upper lip and light along its lower lip. In it,
-    first what the thing is doing, in the heavier weight; then the last thing it did, typed;
-    then who started it; then what it uses, each number on a small plate of the card's own
-    colour that stands up off the floor of the hollow.
+12. **A field is a hollow; a wall monitor holds a recessed CRT viewport.** A field lies a step
+    darker than its view, with round corners and no frame. Inside each wall monitor card, live
+    facts and sanitized terminal/session lines sit in a recessed dark phosphor CRT viewport
+    (`#121823`) framed by a light-catching clay lip; beneath the CRT sits a compact strip on the
+    clay housing with who started it and raised tactile plates for what it uses. History session
+    cards and views keep their card-tinted hollows (`11%` darker than the card or navy).
 
     **A view is made of hollows too**, pressed into the navy, so that its parts never run
     together. First the thing's facts: what it is doing, in the heavier weight, then each fact
@@ -381,18 +376,17 @@ Heron's own.
 
 ## Not allowed
 
-- A colour that is not in rule 2 or one of the tones named in `src/look.rs`, or one of them
-  used for anything but what rule 2 says. No colour for decoration or for emphasis.
+- A colour that is not in rule 2 or one of the tones named in `src/look.rs` / `src/wall_clay.rs`,
+  or one of them used for anything but what rule 2 says. No colour for decoration or for emphasis.
 - Words on red.
 - A coloured shadow; a glow anywhere; a shadow under something that cannot be clicked, other
-  than the view, the card over the window, the panel and the plates in a card's hollow and on a
-  tab; a gradient but in a wave's body or a day's bar of Usage; a frame around a card.
+  than the view, the card over the window, the panel and the plates in a card's hollow/strip and
+  on a tab; grain or wobble behind readable text.
 - The logo's lettering in the window. (Skerrie Caps, which sets the product's name, is not that
   lettering: rule 6.) Skerrie Caps anywhere but on the product's name.
 - Kanji or kana as decoration; sun, wave or blossom motifs; brush typefaces.
 - ASCII boxes, brackets as buttons, meters drawn with characters.
-- Icons that only decorate. The one picture is the app's own, at the top of the wall.
-
+- Decorative icons unrelated to Heron Studio's mascots or the app icon.
 ## The look that was chosen: "Raised"
 
 Picked by the user from three studies on 2026-11-22 (`pictures/studies/finish-*.png`), with

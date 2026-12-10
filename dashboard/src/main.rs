@@ -48,6 +48,8 @@ mod studio;
 mod switches;
 mod terminal;
 mod view;
+mod wall_clay;
+mod wall_feed;
 mod worker;
 
 use anyhow::Context;

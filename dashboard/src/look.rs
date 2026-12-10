@@ -633,6 +633,13 @@ pub fn typed<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Te
     toned(typed_linked(text), tone.into())
 }
 
+/// Terminal output or command line drawn in strict execution order (`in_order`, which also applies
+/// `drawable`) in `MONO` at `SMALL`: used inside the Monitor Wall's recessed dark CRT screens so
+/// bidi spoofing and hidden control characters can never mislead the reader.
+pub fn ordered_typed<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
+    toned(set(in_order(text), SMALL, SMALL_LINE, MONO), tone.into())
+}
+
 /// A path or a command that can be clicked. Takes its colour from `link`, like `linked`.
 pub fn typed_linked<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
     words(text, SMALL, SMALL_LINE, MONO)
@@ -769,6 +776,27 @@ pub fn card(of: Square) -> impl Fn(&Theme, button::Status) -> button::Style {
                 width: 1.0,
                 radius: ROUND_CARD.into(),
             },
+            shadow,
+            snap: true,
+        }
+    }
+}
+
+/// Button shell for a Direction B 3D-clay monitor card: rounded shadow following the Blender Cycles
+/// 9-slice sculpted polymer-clay silhouette, lifting gently on hover and pressing down on click.
+pub fn clay_card(of: Square) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let palette = palette(theme);
+        let face = of.ground(palette);
+        let shadow = match status {
+            button::Status::Hovered => shade(palette, 0.36, 7.0, 18.0),
+            button::Status::Pressed => shade(palette, 0.26, 1.0, 3.0),
+            _ => shade(palette, 0.24, 4.0, 12.0),
+        };
+        button::Style {
+            background: Some(face.into()),
+            text_color: of.ink(palette),
+            border: border::rounded(12.0),
             shadow,
             snap: true,
         }

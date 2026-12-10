@@ -60,6 +60,8 @@ PALETTE = {
     # Night workstation: midnight studio slate wall and elevated hardware card.
     "night": (0x16, 0x1A, 0x20),
     "dark card": (0x24, 0x29, 0x33),
+    # Recessed dark phosphor CRT viewport inside Direction B 3D-clay monitor cards (`src/wall_clay.rs`).
+    "crt": (0x12, 0x18, 0x23),
 }
 # A card's facts lie in a hollow: the card's colour mixed with this share of black.
 HOLLOW_FLOOR = 0.11
@@ -82,6 +84,7 @@ MOST_INKS = {
     "deep": 2,
     "rise": 1,
     "dial lit": 2,
+    "crt": 3,
 }
 MOST_INKS_ELSEWHERE = 1
 SHADES = [(0x10, 0x15, 0x12), (0x00, 0x00, 0x00)]  # what shadows are made of, in each mode
@@ -304,6 +307,15 @@ def measure(path, screen):
         if bottom - top >= PICTURE_SIDE and right - left >= PICTURE_SIDE and filled >= 0.5:
             pictures[top : bottom + 1, left : right + 1] = True
             continue
+        # Small multi-colour 3D clay mascot portrait wells (`26×22 px`) on cards: unlike monochrome
+        # text glyphs, a portrait box holds both saturated colour and dark outline pixels.
+        w_box, h_box = right - left + 1, bottom - top + 1
+        if 18 <= w_box <= 36 and 14 <= h_box <= 30 and filled >= 0.45:
+            patch = picture[top : bottom + 1, left : right + 1]
+            spread = patch.max(axis=-1) - patch.min(axis=-1)
+            if (spread > TINT).sum() >= 20 and (patch.mean(axis=-1) < 60).sum() >= 20:
+                pictures[top : bottom + 1, left : right + 1] = True
+                continue
         if bottom - top >= RING_SIDE and right - left >= PICTURE_SIDE:
             continue
         # The scroller of a scroll bar: a line this tall and thinner than a sample is no letter.
