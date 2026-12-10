@@ -78,6 +78,42 @@ impl TrackingMode {
     }
 }
 
+/// Visual style of Heron Studio and mascot portraits.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum StudioStyle {
+    /// Sculpted 3D matte polymer-clay diorama & 12 clay mascots rendered in Blender Cycles.
+    #[default]
+    Clay3d,
+    /// Classic 320×180 hand-crafted pixel-art office and pixel sprites.
+    Pixel,
+}
+
+impl StudioStyle {
+    pub const ALL: [Self; 2] = [Self::Clay3d, Self::Pixel];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clay3d => "3D Clay",
+            Self::Pixel => "Pixel",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Clay3d => "clay",
+            Self::Pixel => "pixel",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        match key.trim() {
+            "clay" => Some(Self::Clay3d),
+            "pixel" => Some(Self::Pixel),
+            _ => None,
+        }
+    }
+}
+
 /// What a real agent on the wall is doing right now.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Activity {
@@ -250,6 +286,7 @@ pub struct State {
     /// User-pinned subject (`item.id`), or `None` for automatic focus tracking.
     pub locked: Option<String>,
     pub tracking: TrackingMode,
+    pub style: StudioStyle,
     pub yolo_props: bool,
     pub scanlines: bool,
     pub tick: u64,
@@ -270,6 +307,7 @@ impl Default for State {
             actors: Vec::new(),
             locked: None,
             tracking: TrackingMode::ActiveOnly,
+            style: StudioStyle::Clay3d,
             yolo_props: true,
             scanlines: true,
             tick: 0,
@@ -314,6 +352,11 @@ impl State {
                         self.tracking = mode;
                     }
                 }
+                "style" => {
+                    if let Some(style) = StudioStyle::from_key(value) {
+                        self.style = style;
+                    }
+                }
                 "yolo_props" => self.yolo_props = value.trim() == "true",
                 "scanlines" => self.scanlines = value.trim() == "true",
                 _ => {}
@@ -326,8 +369,9 @@ impl State {
             return;
         };
         let body = format!(
-            "tracking={}\nyolo_props={}\nscanlines={}\n",
+            "tracking={}\nstyle={}\nyolo_props={}\nscanlines={}\n",
             self.tracking.key(),
+            self.style.key(),
             self.yolo_props,
             self.scanlines
         );
@@ -336,6 +380,11 @@ impl State {
 
     pub fn set_tracking(&mut self, mode: TrackingMode) {
         self.tracking = mode;
+        self.save();
+    }
+
+    pub fn set_style(&mut self, style: StudioStyle) {
+        self.style = style;
         self.save();
     }
 
@@ -935,12 +984,15 @@ mod tests {
         let file = dir.join("studio");
         let _ = fs::remove_dir_all(&dir);
         let mut state = State::at(file.clone());
+        assert_eq!(state.style, StudioStyle::Clay3d);
         state.set_tracking(TrackingMode::All);
+        state.set_style(StudioStyle::Pixel);
         state.toggle_yolo_props();
         state.toggle_scanlines();
 
         let reloaded = State::at(file);
         assert_eq!(reloaded.tracking, TrackingMode::All);
+        assert_eq!(reloaded.style, StudioStyle::Pixel);
         assert!(!reloaded.yolo_props);
         assert!(!reloaded.scanlines);
         let _ = fs::remove_dir_all(&dir);

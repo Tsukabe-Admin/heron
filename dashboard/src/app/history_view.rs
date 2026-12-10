@@ -1693,7 +1693,18 @@ impl App {
             session.harness.key(),
             session.models.first().map(String::as_str),
         );
-        let named = card_name(&session_title(session), square, width, 1.0, None, Some(sprite));
+        let named = card_name(
+            &session_title(session),
+            square,
+            width,
+            1.0,
+            None,
+            Some((
+                sprite,
+                self.mode,
+                self.studio.style == crate::studio::sim::StudioStyle::Clay3d,
+            )),
+        );
         card(
             column![named, look::sunk(facts, square)],
             square,

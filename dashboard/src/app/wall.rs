@@ -306,7 +306,13 @@ impl App {
                 asker + 2.0 * PAD,
                 1.0,
                 None,
-                self.sprite_for(item).map(|(kind, _)| kind),
+                self.sprite_for(item).map(|(kind, _)| {
+                    (
+                        kind,
+                        self.mode,
+                        self.studio.style == crate::studio::sim::StudioStyle::Clay3d,
+                    )
+                }),
             );
             let line = row![
                 container(named).width(asker),

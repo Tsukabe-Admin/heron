@@ -2684,7 +2684,8 @@ impl App {
             column_width,
             lit,
             Some((folds::key(item), folded)),
-            self.sprite_for(item).map(|(kind, _)| kind),
+            self.sprite_for(item)
+                .map(|(kind, _)| (kind, self.mode, self.studio.style == studio::sim::StudioStyle::Clay3d)),
         );
         // A folded card shows only its dash and its name.
         let lines = if folded {
@@ -2868,6 +2869,7 @@ impl App {
                 self.sync_studio();
             }
             studio::Act::Tracking(mode) => self.studio.set_tracking(mode),
+            studio::Act::Style(style) => self.studio.set_style(style),
             studio::Act::ToggleYoloProps => self.studio.toggle_yolo_props(),
             studio::Act::ToggleScanlines => self.studio.toggle_scanlines(),
             studio::Act::SetLighting(mode) => match self.day_night.scope {
@@ -3017,7 +3019,11 @@ impl App {
         };
         let mut head = Row::new().spacing(BETWEEN).align_y(Center);
         if let Some((kind, _)) = portrait {
-            head = head.push(view_portrait(kind));
+            head = head.push(view_portrait(
+                kind,
+                self.mode,
+                self.studio.style == studio::sim::StudioStyle::Clay3d,
+            ));
         }
         let head = head
             .push(title(heading, ON_VIEW).wrapping(Wrapping::WordOrGlyph).width(Fill))
@@ -5453,9 +5459,11 @@ fn size(bytes: u64) -> String {
 }
 
 /// Mini `26×22 px` pixel mascot portrait set into a recessed hardware well on a wall or History card.
-fn card_portrait<'a>(kind: studio::sprites::SpriteKind) -> Element<'a, Message> {
+fn card_portrait<'a>(kind: studio::sprites::SpriteKind, mode: Mode, clay: bool) -> Element<'a, Message> {
     let sprite = canvas(studio::scene::Portrait {
         kind,
+        mode,
+        clay,
         tick: 0,
         pose: studio::sprites::Pose::Waiting,
         carry: studio::sprites::Carry::None,
@@ -5477,10 +5485,12 @@ fn card_portrait<'a>(kind: studio::sprites::SpriteKind) -> Element<'a, Message> 
         .into()
 }
 
-/// Framed `50×44 px` (2× pixel scale) mascot portrait at the top of an agent or local-model detail view.
-fn view_portrait<'a>(kind: studio::sprites::SpriteKind) -> Element<'a, Message> {
+/// Framed `50×44 px` mascot portrait at the top of an agent or local-model detail view.
+fn view_portrait<'a>(kind: studio::sprites::SpriteKind, mode: Mode, clay: bool) -> Element<'a, Message> {
     let sprite = canvas(studio::scene::Portrait {
         kind,
+        mode,
+        clay,
         tick: 0,
         pose: studio::sprites::Pose::Waiting,
         carry: studio::sprites::Carry::None,
@@ -5502,23 +5512,23 @@ fn view_portrait<'a>(kind: studio::sprites::SpriteKind) -> Element<'a, Message> 
         .into()
 }
 
-/// The first line of a card: the dash of what the thing is doing, an optional pixel mascot
-/// badge matching Heron Studio, its name, and the control that folds the card (`fold`: its key,
-/// and whether it is folded). `lit` is how far the dash shows: it blinks while in use.
+/// The first line of a card: the dash of what the thing is doing, an optional mascot badge
+/// matching Heron Studio, its name, and the control that folds the card (`fold`: its key, and
+/// whether it is folded). `lit` is how far the dash shows: it blinks while in use.
 fn card_name<'a>(
     name_of: &str,
     of: Square,
     column_width: f32,
     lit: f32,
     fold: Option<(String, bool)>,
-    sprite: Option<studio::sprites::SpriteKind>,
+    sprite: Option<(studio::sprites::SpriteKind, Mode, bool)>,
 ) -> Element<'a, Message> {
     let control = fold.map(|(key, folded)| fold_control(key, folded, of));
     let badge_room = if sprite.is_some() { 26.0 + look::S8 } else { 0.0 };
     let room = column_width - 2.0 * PAD - INDENT - badge_room - if control.is_some() { FOLD + look::S8 } else { 0.0 };
     let mut line = row![container(of.dash(lit)).width(INDENT).height(24).align_y(Center)].align_y(Center);
-    if let Some(kind) = sprite {
-        line = line.push(card_portrait(kind)).push(space().width(look::S8));
+    if let Some((kind, mode, clay)) = sprite {
+        line = line.push(card_portrait(kind, mode, clay)).push(space().width(look::S8));
     }
     line.push(
         container(name(cut(name_of, look::fits(room, look::BODY)), Tone::Card(of)))
@@ -10181,5 +10191,28 @@ mod resting_tests {
         let scan = clicks(&app, "CRT scanlines");
         feed(&mut app, scan);
         assert!(!app.studio.scanlines);
+    }
+
+    #[test]
+    fn studio_visual_style_defaults_to_3d_clay_and_switches_from_settings() {
+        let mut app = App::new(Some(Open::Settings), Mode::Dark);
+        assert_eq!(app.studio.style, studio::sim::StudioStyle::Clay3d);
+
+        let to_pixel = clicks(&app, "Pixel");
+        assert!(matches!(
+            &to_pixel[..],
+            [Message::Studio(studio::Act::Style(studio::sim::StudioStyle::Pixel))]
+        ));
+        feed(&mut app, to_pixel);
+        assert_eq!(app.studio.style, studio::sim::StudioStyle::Pixel);
+
+        let to_clay = clicks(&app, "3D Clay");
+        feed(&mut app, to_clay);
+        assert_eq!(app.studio.style, studio::sim::StudioStyle::Clay3d);
+
+        // Rendering Studio in 3D Clay mode draws cleanly without panicking.
+        let _ = app.update(Message::Open(Open::Studio));
+        assert!(shows(&app, "Studio"));
+        assert!(shows(&app, "Auto"));
     }
 }

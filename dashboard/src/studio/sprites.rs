@@ -403,7 +403,25 @@ pub fn draw_sprite(
             col += run;
         }
     }
+    draw_decor(frame, origin, vx, vy, tick, scale, pose, carry, flip, bob_y);
+}
 
+/// Draws handheld items (phone, soda can, cup, bento) and overhead status emblems (`?`, thought
+/// dots, chat bubble, music note) at `(vx, vy)` — shared by both Pixel Retro and 3D Clay modes.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_decor(
+    frame: &mut Frame,
+    origin: Point,
+    vx: f32,
+    vy: f32,
+    tick: u64,
+    scale: f32,
+    pose: Pose,
+    carry: Carry,
+    flip: bool,
+    bob_y: f32,
+) {
+    let across = |x: f32, wide: f32| vx + if flip { SPRITE_W as f32 - x - wide } else { x };
     // Holding glowing smartphone while scrolling on break
     if pose == Pose::Phone {
         px(

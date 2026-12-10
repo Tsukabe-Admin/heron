@@ -22,8 +22,8 @@ Heron's own.
    (`4 px`), a crisp `1 px` chassis bevel edge, two shadows under it (a wide soft one and a tight
    one), and a line of light along its top. Active (`at work`) and asking (`asks you`) cards wear
    crisp `8 px` CCTV corner reticle ticks echoing Heron Studio, and agent/local-model cards show
-   their `20×16` Studio pixel mascot in a small recessed portrait beside their dash. Space
-   separates cards; there are no dividers between them, and one hairline in the colour of a
+   their Heron Studio mascot (3D clay by default, or `20×16` pixel in Pixel style) in a small
+   recessed portrait beside their dash. Space
    groove above the key at the foot, where the cards scroll away under it.
 2. **A colour says one thing, everywhere on the wall.** The key at the foot of the wall says it
    in words, always, so that nobody has to remember it. The one place where colours name

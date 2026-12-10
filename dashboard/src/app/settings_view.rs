@@ -10,7 +10,10 @@ use super::{App, Message, part};
 use crate::{
     look::{self, Mode, ON_VIEW, ON_VIEW_SOFT, Press, fact, typed},
     settings::{Act, STEP_MINUTES, SyncScope, SyncSource, format_minutes},
-    studio::{self, sim::TrackingMode},
+    studio::{
+        self,
+        sim::{StudioStyle, TrackingMode},
+    },
     switches::Switch,
 };
 
@@ -82,12 +85,16 @@ impl App {
                 .map(|scope| view_pill(scope.label(), s.scope == scope, Message::Settings(Act::SetScope(scope)))),
         )
         .spacing(look::S4);
-        sync_body = sync_body.push(column![fact("Applies to", ON_VIEW_SOFT), scope_row].spacing(look::S4));
+        sync_body = sync_body.push(
+            row![fact("Applies to", ON_VIEW_SOFT).width(Fill), scope_row]
+                .spacing(look::S8)
+                .align_y(Center),
+        );
 
         // Manual palette selector (stops whole-window sync if active, or picks wall look under Studio-only).
         let look_heading = match (s.enabled, s.scope) {
-            (true, SyncScope::Studio) => "Wall look (manual)",
-            (true, SyncScope::Window) => "Pick manually (stops sync)",
+            (true, SyncScope::Studio) => "Wall look",
+            (true, SyncScope::Window) => "Manual look",
             (false, _) => "Window look",
         };
         let look_row = Row::with_children(
@@ -96,7 +103,11 @@ impl App {
                 .map(|(mode, words)| view_pill(words, self.mode == mode, Message::Look(mode))),
         )
         .spacing(look::S4);
-        sync_body = sync_body.push(column![fact(look_heading, ON_VIEW_SOFT), look_row].spacing(look::S4));
+        sync_body = sync_body.push(
+            row![fact(look_heading, ON_VIEW_SOFT).width(Fill), look_row]
+                .spacing(look::S8)
+                .align_y(Center),
+        );
 
         // ---- 2. Alerts & power ----
         let alerts_body = column![
@@ -120,6 +131,14 @@ impl App {
         .spacing(look::S8);
 
         // ---- 3. Heron Studio ----
+        let style_row = Row::with_children(StudioStyle::ALL.into_iter().map(|style| {
+            view_pill(
+                style.label(),
+                self.studio.style == style,
+                Message::Studio(studio::Act::Style(style)),
+            )
+        }))
+        .spacing(look::S4);
         let tracking_row = Row::with_children(TrackingMode::ALL.into_iter().map(|mode| {
             view_pill(
                 mode.label(),
@@ -129,6 +148,9 @@ impl App {
         }))
         .spacing(look::S4);
         let studio_body = column![
+            row![fact("Style", ON_VIEW_SOFT).width(Fill), style_row]
+                .spacing(look::S8)
+                .align_y(Center),
             column![fact("CCTV tracking boxes", ON_VIEW_SOFT), tracking_row].spacing(look::S4),
             checkbox(self.studio.yolo_props)
                 .label("Show YOLO prop tags (in All mode)")

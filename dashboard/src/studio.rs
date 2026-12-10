@@ -3,6 +3,7 @@
 //! agent the camera follows), living idle breakroom routines, 12 mascot- and
 //! element-inspired pixel sprites, and a retro RPG typewriter dialogue box.
 
+pub mod clay;
 mod overlay;
 #[cfg(test)]
 pub(crate) mod pictures;
@@ -10,7 +11,6 @@ pub mod room;
 pub mod scene;
 pub mod sim;
 pub mod sprites;
-
 use std::collections::HashMap;
 
 use iced::{
@@ -26,8 +26,8 @@ use crate::{
     sources::omp::Words,
     studio::{
         room::DESKS,
-        scene::{AgentView, HardwareView, Portrait, Scene},
-        sim::{Activity, State, TrackingMode, display_folder, short_id},
+        scene::{AgentView, HardwareView, Portrait, Scene, clay_stage},
+        sim::{Activity, State, StudioStyle, TrackingMode, display_folder, short_id},
         sprites::{Carry, Pose, SpriteKind},
     },
     view::{Seen, Want},
@@ -48,6 +48,8 @@ pub enum Act {
     CycleFocus,
     /// User switched the CCTV tracking overlay mode.
     Tracking(TrackingMode),
+    /// User switched between 3D Clay and Pixel visual styles.
+    Style(sim::StudioStyle),
     /// User toggled the YOLO prop Easter-egg tags (shown in `TrackingMode::All`).
     ToggleYoloProps,
     /// User toggled CRT scanlines.
@@ -335,9 +337,11 @@ pub fn view<'a>(
     .spacing(look::S12)
     .align_y(Center);
 
-    // ---- Center CCTV Canvas ----
-    let stage_canvas: Element<'a, Message> = Element::from(canvas(scene).width(Fill).height(Fill)).map(Message::Studio);
-
+    // ---- Center CCTV Canvas (layered 3D Clay stack or classic 320x180 Pixel canvas) ----
+    let stage_canvas: Element<'a, Message> = match state.style {
+        StudioStyle::Clay3d => clay_stage(scene).map(Message::Studio),
+        StudioStyle::Pixel => Element::from(canvas(scene).width(Fill).height(Fill)).map(Message::Studio),
+    };
     let stage_box = container(stage_canvas)
         .width(Fill)
         .height(Fill)
@@ -355,13 +359,13 @@ pub fn view<'a>(
     // ---- Bottom Retro RPG Dialogue Box ----
     let dialogue_box = rpg_dialogue(
         state,
+        mode,
         primary_agent.as_ref(),
         primary_item,
         primary_item.and_then(|item| words_of(seen, item)),
         &headline,
         size.width,
     );
-
     let inner = column![top_bar, stage_box, dialogue_box]
         .spacing(look::S12)
         .padding(look::S16)
@@ -378,15 +382,19 @@ pub fn view<'a>(
 
 fn rpg_dialogue<'a>(
     state: &'a State,
+    mode: Mode,
     agent: Option<&AgentView>,
     item: Option<&'a Item>,
     words: Option<&Words>,
     headline: &impl Fn(&Item, &crate::model::Ask) -> String,
     width: f32,
 ) -> Element<'a, Message> {
+    let clay = state.style == StudioStyle::Clay3d;
     let Some((agent, item)) = agent.zip(item) else {
         let empty_portrait = canvas(Portrait {
             kind: SpriteKind::Neon,
+            mode,
+            clay,
             tick: state.tick,
             pose: Pose::Waiting,
             carry: Carry::None,
@@ -416,6 +424,8 @@ fn rpg_dialogue<'a>(
     let border_colour = overlay::accent(agent.activity);
     let portrait = canvas(Portrait {
         kind: agent.sprite,
+        mode,
+        clay,
         tick: state.tick,
         pose: agent.pose,
         carry: agent.carry,

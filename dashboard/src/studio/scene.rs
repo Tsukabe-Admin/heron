@@ -5,22 +5,29 @@
 //!   labels and lines are `overlay`'s.
 //! - `Portrait`: the animated 4× mascot portrait inside the retro RPG dialogue box.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use iced::{
-    Color, Point, Rectangle, Renderer, Size, Theme, color, mouse,
-    widget::canvas::{self, Action, Event, Frame, Geometry, Path, Stroke, Text},
+    Color, Element, Fill, Point, Rectangle, Renderer, Size, Theme, color, mouse,
+    widget::{
+        canvas::{self, Action, Event, Frame, Geometry, Image as CanvasImage, Path, Stroke, Text},
+        image::FilterMethod,
+        stack,
+    },
 };
 
 use crate::{
     look::{self, Mode},
     studio::{
-        Act, overlay,
+        Act, clay, overlay,
         room::{
             self, COOLER, COOLER_SPOT, DESKS, DOOR, DOOR_SPOT, PLANT, RACK, STATION, VENDING, VENDING_SPOT, VH, VW,
         },
         sim::{Activity, Routine, TrackingMode},
-        sprites::{Carry, Pose, SpriteKind, draw_sprite, px},
+        sprites::{Carry, Pose, SpriteKind, draw_decor, draw_sprite, px},
     },
 };
 
@@ -71,14 +78,15 @@ pub struct Scene {
     pub hardware: HardwareView,
 }
 
-/// Animated 4× pixel portrait for the RPG dialogue box.
+/// Animated mascot portrait for the RPG dialogue box, Wall cards, and Agent detail sheet.
 pub struct Portrait {
     pub kind: SpriteKind,
+    pub mode: Mode,
+    pub clay: bool,
     pub tick: u64,
     pub pose: Pose,
     pub carry: Carry,
 }
-
 struct RoomPalette {
     wall: Color,
     wall_shade: Color,
@@ -1017,11 +1025,504 @@ impl Scene {
     }
 }
 
+// =============================================================================
+// Layered 3D Blender Clay Studio Renderer (true Iced 0.14 wgpu z-ordering via stack!)
+// =============================================================================
+
+#[derive(Clone, Copy, Debug)]
+enum ClayPass {
+    Backdrop,
+    BackFx,
+    BackCast,
+    FrontFx,
+    FrontCast,
+    Overlay,
+    LensImages,
+    Chrome,
+}
+
+struct ClayLayer {
+    scene: Arc<Scene>,
+    pass: ClayPass,
+}
+
+/// Builds the multi-layer 3D Clay Heron Studio stage using `iced::widget::stack` so every
+/// raster layer (3D room, back sprites, transparent front-desk cutout, front sprites, 2x Focus
+/// Lock lens) interleaves cleanly with live vector CRT screens, shadows, CCTV boxes, and chrome.
+pub fn clay_stage<'a>(scene: Scene) -> Element<'a, Act> {
+    let shared = Arc::new(scene);
+    let layer = |pass: ClayPass| -> Element<'a, Act> {
+        canvas::Canvas::new(ClayLayer {
+            scene: Arc::clone(&shared),
+            pass,
+        })
+        .width(Fill)
+        .height(Fill)
+        .into()
+    };
+    stack![
+        layer(ClayPass::Backdrop),
+        layer(ClayPass::BackFx),
+        layer(ClayPass::BackCast),
+        layer(ClayPass::FrontFx),
+        layer(ClayPass::FrontCast),
+        layer(ClayPass::Overlay),
+        layer(ClayPass::LensImages),
+        layer(ClayPass::Chrome),
+    ]
+    .width(Fill)
+    .height(Fill)
+    .into()
+}
+
+fn agent_feet_depth(agent: &AgentView) -> f32 {
+    let own = room::desk_box(agent.desk);
+    let mut feet = agent.y + room::SPRITE_H;
+    if room::sprite_box(agent.x, agent.y).overlaps(own) {
+        feet = feet.max(own.bottom() + 0.5);
+    }
+    feet
+}
+
+fn agent_clay_foot(agent: &AgentView) -> (f32, f32) {
+    let cx = agent.x + room::SPRITE_W * 0.5;
+    let fy = if agent.at_desk {
+        agent.y + 14.5
+    } else {
+        agent.y + room::SPRITE_H
+    };
+    (cx, fy)
+}
+
+fn draw_clay_image(frame: &mut Frame, bounds: Rectangle, handle: iced::widget::image::Handle, rotation: iced::Radians) {
+    frame.draw_image(
+        bounds,
+        CanvasImage::new(handle)
+            .filter_method(FilterMethod::Linear)
+            .rotation(rotation),
+    );
+}
+
+fn draw_clay_shadow(
+    frame: &mut Frame,
+    origin: Point,
+    scale: f32,
+    cx_vx: f32,
+    fy_vx: f32,
+    kind: SpriteKind,
+    night: bool,
+) {
+    let w_vx = clay::height_vx(kind) * 0.62;
+    let h_vx = 2.6;
+    let alpha = if night { 0.42 } else { 0.24 };
+    let col = if night {
+        color!(0x070b14).scale_alpha(alpha)
+    } else {
+        color!(0x181410).scale_alpha(alpha)
+    };
+    let rect = Rectangle::new(
+        Point::new(
+            origin.x + (cx_vx - w_vx * 0.5) * scale,
+            origin.y + (fy_vx - 1.4) * scale,
+        ),
+        Size::new(w_vx * scale, h_vx * scale),
+    );
+    let oval = Path::rounded_rectangle(rect.position(), rect.size(), (h_vx * 0.5 * scale).into());
+    frame.fill(&oval, col);
+}
+
+fn draw_clay_crt(frame: &mut Frame, desk_idx: usize, agent: Option<&AgentView>, tick: u64, origin: Point, scale: f32) {
+    let (sx, sy, sw, sh) = clay::CRT_SCREENS[desk_idx % clay::CRT_SCREENS.len()];
+    let active = agent.is_some_and(|a| matches!(a.activity, Activity::Working | Activity::Thinking));
+    let watching_yt =
+        agent.is_some_and(|a| a.activity == Activity::Waiting && a.routine == Routine::YouTube && a.at_desk);
+
+    match agent {
+        None => {}
+        Some(a) if a.activity == Activity::Asking => {
+            px(frame, origin, sx, sy, sw, sh, scale, color!(0x3b3010));
+            let cx = sx + sw * 0.5 - 1.0;
+            px(frame, origin, cx, sy + 0.8, 2.0, 2.4, scale, color!(0xf5b61a));
+            px(frame, origin, cx, sy + 3.8, 2.0, 1.0, scale, color!(0xf5b61a));
+        }
+        Some(_) if active => {
+            px(frame, origin, sx, sy, sw, sh, scale, color!(0x0f2a1f));
+            let shift = tick % 3;
+            px(
+                frame,
+                origin,
+                sx + 1.0,
+                sy + 0.9,
+                5.2 + if shift == 0 { 2.8 } else { 0.0 },
+                0.9,
+                scale,
+                color!(0x38d97c),
+            );
+            px(
+                frame,
+                origin,
+                sx + 1.0,
+                sy + 2.3,
+                3.8 + if shift == 1 { 4.2 } else { 1.6 },
+                0.9,
+                scale,
+                color!(0x58bfae),
+            );
+            px(
+                frame,
+                origin,
+                sx + 1.0,
+                sy + 3.7,
+                4.4 + if shift == 2 { 3.6 } else { 1.0 },
+                0.9,
+                scale,
+                color!(0x9df9ec),
+            );
+        }
+        Some(_) if watching_yt => {
+            px(frame, origin, sx, sy, sw, sh, scale, color!(0x18181f));
+            px(frame, origin, sx, sy, sw, 0.9, scale, color!(0xe2452b));
+            let vid = if tick.is_multiple_of(2) {
+                color!(0x2e4783)
+            } else {
+                color!(0x4d6bfe)
+            };
+            px(frame, origin, sx + 0.9, sy + 1.3, sw - 1.8, 2.9, scale, vid);
+            px(
+                frame,
+                origin,
+                sx + sw * 0.5 - 0.8,
+                sy + 2.1,
+                1.6,
+                1.4,
+                scale,
+                color!(0xfafbf8),
+            );
+            px(
+                frame,
+                origin,
+                sx + 0.9,
+                sy + sh - 0.9,
+                sw - 1.8,
+                0.7,
+                scale,
+                color!(0x444444),
+            );
+            px(
+                frame,
+                origin,
+                sx + 0.9,
+                sy + sh - 0.9,
+                1.8 + (tick % 7) as f32 * 1.1,
+                0.7,
+                scale,
+                color!(0xe2452b),
+            );
+        }
+        Some(_) => {
+            px(frame, origin, sx, sy, sw, sh, scale, color!(0x16243d));
+            px(
+                frame,
+                origin,
+                sx + 1.4 + (tick % 7) as f32 * 1.1,
+                sy + sh * 0.45,
+                1.8,
+                0.9,
+                scale,
+                color!(0xf3a0b6),
+            );
+        }
+    }
+
+    // Sticky note on lower monitor bezel when agent stepped out on break
+    if agent.is_some_and(|a| a.stepped_out) {
+        px(
+            frame,
+            origin,
+            sx + sw - 3.6,
+            sy + sh - 2.6,
+            3.2,
+            2.2,
+            scale,
+            color!(0xf5b61a),
+        );
+    }
+}
+
+fn draw_clay_rack_leds(frame: &mut Frame, hardware: &HardwareView, tick: u64, origin: Point, scale: f32) {
+    if hardware.sandbox_label.is_none() {
+        return;
+    }
+    for (i, &(lx, ly)) in clay::RACK_LEDS.iter().enumerate() {
+        let on = if hardware.sandbox_active {
+            (tick + i as u64).is_multiple_of(2)
+        } else {
+            i % 3 == 0
+        };
+        if on {
+            let col = if i % 3 == 2 { color!(0x58f0ff) } else { color!(0x38e88a) };
+            let pos = Point::new(origin.x + lx * scale, origin.y + ly * scale);
+            frame.fill(&Path::circle(pos, (0.7 * scale).max(1.5)), col);
+        }
+    }
+}
+
+impl ClayLayer {
+    fn draw_sprites_slice(&self, frame: &mut Frame, origin: Point, scale: f32, front_only: bool) {
+        let pack = clay::assets();
+        let mut visible: Vec<(f32, &AgentView)> = self
+            .scene
+            .agents
+            .iter()
+            .filter(|a| !a.stepped_out)
+            .map(|a| (agent_feet_depth(a), a))
+            .filter(|(feet, _)| {
+                if front_only {
+                    *feet >= clay::FRONT_DEPTH_CUTOFF
+                } else {
+                    *feet < clay::FRONT_DEPTH_CUTOFF
+                }
+            })
+            .collect();
+        visible.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, agent) in visible {
+            let (cx, fy) = agent_clay_foot(agent);
+            let (bob, rot) = clay::motion(agent.pose, agent.clock);
+            let rect = clay::sprite_rect(agent.sprite, self.scene.mode, origin, scale, cx, fy, bob);
+            let handle = pack.sprite(agent.sprite, self.scene.mode).handle(agent.flip);
+            draw_clay_image(frame, rect, handle, rot);
+        }
+    }
+
+    fn draw_llama(&self, frame: &mut Frame, origin: Point, scale: f32) {
+        if self.scene.hardware.local_label.is_none() {
+            return;
+        }
+        let pack = clay::assets();
+        let (bob, rot) = clay::motion(Pose::Working, self.scene.tick);
+        let rect = clay::sprite_rect(
+            SpriteKind::Local,
+            self.scene.mode,
+            origin,
+            scale,
+            clay::LLAMA_FOOT.0,
+            clay::LLAMA_FOOT.1,
+            bob,
+        );
+        let handle = pack.sprite(SpriteKind::Local, self.scene.mode).handle(false);
+        draw_clay_image(frame, rect, handle, rot);
+    }
+
+    fn draw_crts_range(&self, frame: &mut Frame, desks: std::ops::Range<usize>, origin: Point, scale: f32) {
+        for desk in desks {
+            let occupant = self.scene.agents.iter().find(|a| a.desk == desk);
+            draw_clay_crt(frame, desk, occupant, self.scene.tick, origin, scale);
+        }
+    }
+}
+
+impl canvas::Program<Act> for ClayLayer {
+    type State = ();
+
+    fn update(
+        &self,
+        _: &mut Self::State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<Act>> {
+        if !matches!(self.pass, ClayPass::Chrome) {
+            return None;
+        }
+        let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event else {
+            return None;
+        };
+        let pos = cursor.position_in(bounds)?;
+        let id = self.scene.hit_test(bounds.size(), pos)?;
+        Some(Action::publish(Act::Lock(id)).and_capture())
+    }
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+        let p = RoomPalette::of(self.scene.mode);
+        let view = viewport(bounds.size());
+        let hud = self.scene.hud(&view);
+        let lens = self
+            .scene
+            .focused()
+            .map(|agent| (agent, overlay::Lens::of(agent, &view)));
+        let room_bounds = Rectangle::new(view.origin, Size::new(VW * view.scale, VH * view.scale));
+        let pack = clay::assets();
+
+        match self.pass {
+            ClayPass::Backdrop => {
+                let mut bg = Frame::new(renderer, bounds.size());
+                let matte = if p.night { color!(0x0d121d) } else { color!(0xcbc6ba) };
+                bg.fill_rectangle(Point::ORIGIN, bounds.size(), matte);
+                let mut room_f = Frame::new(renderer, bounds.size());
+                room_f.with_clip(view.rect, |f| {
+                    draw_clay_image(f, room_bounds, pack.room(self.scene.mode), iced::Radians(0.0));
+                });
+                vec![bg.into_geometry(), room_f.into_geometry()]
+            }
+            ClayPass::BackFx => {
+                let mut fx = Frame::new(renderer, bounds.size());
+                fx.with_clip(view.rect, |f| {
+                    self.draw_crts_range(f, 0..3, view.origin, view.scale);
+                    draw_clay_rack_leds(f, &self.scene.hardware, self.scene.tick, view.origin, view.scale);
+                    for agent in self.scene.agents.iter().filter(|a| !a.stepped_out) {
+                        if agent_feet_depth(agent) < clay::FRONT_DEPTH_CUTOFF {
+                            let (cx, fy) = agent_clay_foot(agent);
+                            draw_clay_shadow(f, view.origin, view.scale, cx, fy, agent.sprite, p.night);
+                        }
+                    }
+                });
+                vec![fx.into_geometry()]
+            }
+            ClayPass::BackCast => {
+                let mut cast = Frame::new(renderer, bounds.size());
+                cast.with_clip(view.rect, |f| {
+                    self.draw_sprites_slice(f, view.origin, view.scale, false);
+                    draw_clay_image(f, room_bounds, pack.desks_front(self.scene.mode), iced::Radians(0.0));
+                });
+                vec![cast.into_geometry()]
+            }
+            ClayPass::FrontFx => {
+                let mut fx = Frame::new(renderer, bounds.size());
+                fx.with_clip(view.rect, |f| {
+                    self.draw_crts_range(f, 3..6, view.origin, view.scale);
+                    for agent in self.scene.agents.iter().filter(|a| !a.stepped_out) {
+                        if agent_feet_depth(agent) >= clay::FRONT_DEPTH_CUTOFF {
+                            let (cx, fy) = agent_clay_foot(agent);
+                            draw_clay_shadow(f, view.origin, view.scale, cx, fy, agent.sprite, p.night);
+                        }
+                    }
+                    if self.scene.hardware.local_label.is_some() {
+                        draw_clay_shadow(
+                            f,
+                            view.origin,
+                            view.scale,
+                            clay::LLAMA_FOOT.0,
+                            clay::LLAMA_FOOT.1,
+                            SpriteKind::Local,
+                            p.night,
+                        );
+                    }
+                });
+                vec![fx.into_geometry()]
+            }
+            ClayPass::FrontCast => {
+                let mut cast = Frame::new(renderer, bounds.size());
+                cast.with_clip(view.rect, |f| {
+                    self.draw_sprites_slice(f, view.origin, view.scale, true);
+                    self.draw_llama(f, view.origin, view.scale);
+                });
+                vec![cast.into_geometry()]
+            }
+            ClayPass::Overlay => {
+                let mut layers = Vec::with_capacity(2);
+                let mut ov = Frame::new(renderer, bounds.size());
+                ov.with_clip(view.rect, |f| {
+                    for agent in self.scene.agents.iter().filter(|a| !a.stepped_out) {
+                        let (bob, _) = clay::motion(agent.pose, agent.clock);
+                        draw_decor(
+                            f,
+                            view.origin,
+                            agent.x,
+                            agent.y,
+                            agent.clock,
+                            view.scale,
+                            agent.pose,
+                            agent.carry,
+                            agent.flip,
+                            bob,
+                        );
+                    }
+                    if self.scene.tracking != TrackingMode::Off {
+                        overlay::draw(&self.scene, f, &view, lens.as_ref().map(|(_, l)| l), &hud);
+                    }
+                });
+                layers.push(ov.into_geometry());
+                if let Some((_, lens)) = &lens {
+                    let mut plate = Frame::new(renderer, bounds.size());
+                    plate.with_clip(view.rect, |f| lens.draw_plate(f));
+                    layers.push(plate.into_geometry());
+                }
+                layers
+            }
+            ClayPass::LensImages => {
+                let Some((_, lens)) = &lens else {
+                    return Vec::new();
+                };
+                let mut pic = Frame::new(renderer, bounds.size());
+                pic.with_clip(lens.body, |f| {
+                    let origin = lens.origin();
+                    let z_bounds = Rectangle::new(origin, Size::new(VW * lens.zoom, VH * lens.zoom));
+                    draw_clay_image(f, z_bounds, pack.room(self.scene.mode), iced::Radians(0.0));
+                    self.draw_sprites_slice(f, origin, lens.zoom, false);
+                    draw_clay_image(f, z_bounds, pack.desks_front(self.scene.mode), iced::Radians(0.0));
+                    self.draw_sprites_slice(f, origin, lens.zoom, true);
+                    self.draw_llama(f, origin, lens.zoom);
+                });
+                vec![pic.into_geometry()]
+            }
+            ClayPass::Chrome => {
+                let mut layers = Vec::with_capacity(3);
+                if let Some((agent, lens)) = &lens {
+                    let mut inside = Frame::new(renderer, bounds.size());
+                    inside.with_clip(lens.body, |f| {
+                        let origin = lens.origin();
+                        self.draw_crts_range(f, 0..6, origin, lens.zoom);
+                        draw_clay_rack_leds(f, &self.scene.hardware, self.scene.tick, origin, lens.zoom);
+                        for a in self.scene.agents.iter().filter(|a| !a.stepped_out) {
+                            let (bob, _) = clay::motion(a.pose, a.clock);
+                            draw_decor(f, origin, a.x, a.y, a.clock, lens.zoom, a.pose, a.carry, a.flip, bob);
+                        }
+                        lens.draw_sight(f, self.scene.scanlines.then_some(p.scanline));
+                    });
+                    layers.push(inside.into_geometry());
+
+                    let mut chrome = Frame::new(renderer, bounds.size());
+                    chrome.with_clip(view.rect, |f| lens.draw_chrome(f, &view, agent));
+                    layers.push(chrome.into_geometry());
+                }
+                let mut top = Frame::new(renderer, bounds.size());
+                top.with_clip(view.rect, |f| self.scene.draw_cctv_chrome(f, &p, &view, &hud));
+                layers.push(top.into_geometry());
+                layers
+            }
+        }
+    }
+}
+
 impl<Message> canvas::Program<Message> for Portrait {
     type State = ();
 
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
+        if self.clay {
+            let spr = clay::assets().sprite(self.kind, self.mode);
+            let (bob_vx, rot) = if self.tick > 0 {
+                clay::motion(self.pose, self.tick)
+            } else {
+                (0.0, iced::Radians(0.0))
+            };
+            let pad = (bounds.width.min(bounds.height) * 0.06).max(1.0);
+            let avail_w = (bounds.width - 2.0 * pad).max(4.0);
+            let avail_h = (bounds.height - 2.0 * pad).max(4.0);
+            let aspect = spr.aspect();
+            let (w, h) = if avail_w / avail_h > aspect {
+                (avail_h * aspect, avail_h)
+            } else {
+                (avail_w, avail_w / aspect)
+            };
+            let bob_px = bob_vx * (h / 18.0);
+            let rect = Rectangle::new(
+                Point::new((bounds.width - w) * 0.5, (bounds.height - h) * 0.5 + bob_px),
+                Size::new(w, h),
+            );
+            draw_clay_image(&mut frame, rect, spr.handle(false), rot);
+            return vec![frame.into_geometry()];
+        }
         let (scale, oy) = if self.pose.overhead() {
             // Reserve 11 virtual px above the sprite so overhead status badges stay inside bounds.
             let s = (bounds.width / 22.0).min(bounds.height / 28.0).floor().max(1.0);
@@ -1046,7 +1547,6 @@ impl<Message> canvas::Program<Message> for Portrait {
         vec![frame.into_geometry()]
     }
 }
-
 /// Formats local wall-clock time as `YYYY-MM-DD HH:MM:SS` for the CCTV HUD using libc.
 fn local_timestamp() -> String {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
