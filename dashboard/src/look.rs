@@ -189,7 +189,7 @@ pub fn config_dir() -> Option<PathBuf> {
 
 /// What the desktop prefers, as it tells every program through its settings portal. It is
 /// asked once, as the window opens, and not waited on for more than a second.
-fn desktop() -> Option<Mode> {
+pub fn desktop() -> Option<Mode> {
     let out = Command::new("busctl")
         .args([
             "--user",
@@ -1144,6 +1144,25 @@ pub fn switch(is_on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     }
 }
 
+/// One part of a segmented switch inside a navy view or its hollows: filled with the view's
+/// ink when picked (mirroring `switch` on the wall), and lit with `GHOST` under the pointer.
+pub fn view_switch(is_on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (background, text_color) = match (is_on, status) {
+            (true, _) => (Some(ON_VIEW), NAVY),
+            (false, button::Status::Hovered | button::Status::Pressed) => (Some(GHOST), ON_VIEW),
+            (false, _) => (Some(WELL), ON_VIEW_SOFT),
+        };
+        button::Style {
+            background: background.map(Background::Color),
+            text_color,
+            border: border::rounded(ROUND_BUTTON),
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
 /// The foot of the wall, where the key is: the wall itself, under a hairline in the colour of
 /// a groove, which sets it apart from the cards that scroll away under it.
 pub fn foot_rim(theme: &Theme) -> container::Style {
@@ -1527,6 +1546,8 @@ pub(crate) mod tests {
                 (ON_VIEW, WELL),
                 (ON_VIEW_SOFT, WELL),
                 // A dial of the panel, which can be clicked.
+                // A segmented switch inside a view.
+                (NAVY, ON_VIEW),
                 (ON_VIEW, DIAL_LIT),
                 (ON_VIEW_SOFT, DIAL_LIT),
                 (ON_VIEW, dial_pressed()),

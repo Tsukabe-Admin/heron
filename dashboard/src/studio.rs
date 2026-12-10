@@ -52,6 +52,8 @@ pub enum Act {
     ToggleYoloProps,
     /// User toggled CRT scanlines.
     ToggleScanlines,
+    /// User explicitly switched Day/Night lighting from Studio's top bar (stops auto-sync).
+    SetLighting(Mode),
 }
 
 /// Strips Markdown syntax, collapses newlines/whitespace, and truncates cleanly to `limit` chars.
@@ -250,6 +252,7 @@ fn scene(state: &State, mode: Mode, items: &[Item], seen: &HashMap<Want, Seen>) 
 pub fn view<'a>(
     state: &'a State,
     mode: Mode,
+    auto_sync: bool,
     items: &'a [Item],
     seen: &'a HashMap<Want, Seen>,
     headline: impl Fn(&Item, &crate::model::Ask) -> String,
@@ -302,6 +305,11 @@ pub fn view<'a>(
         state.scanlines,
         Message::Studio(Act::ToggleScanlines),
     ));
+    toggles = toggles.push(choice_pill(
+        "Auto",
+        auto_sync,
+        Message::Settings(crate::settings::Act::ToggleSync),
+    ));
     let next_mode = match mode {
         Mode::LightGrey => Mode::Dark,
         Mode::Dark => Mode::LightGrey,
@@ -310,7 +318,11 @@ pub fn view<'a>(
         Mode::LightGrey => "Night",
         Mode::Dark => "Day",
     };
-    toggles = toggles.push(choice_pill(mode_label, false, Message::Look(next_mode)));
+    toggles = toggles.push(choice_pill(
+        mode_label,
+        false,
+        Message::Studio(Act::SetLighting(next_mode)),
+    ));
 
     let top_bar = row![
         container(column![title("Studio", ON_VIEW), fact(subtitle, ON_VIEW_SOFT)])

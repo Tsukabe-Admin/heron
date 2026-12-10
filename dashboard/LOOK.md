@@ -434,17 +434,19 @@ uses": the views of rule 12 and the Markdown of rule 20.
   Docker did not answer · keeping the PC awake · press n for next": how many agents there
   are, what is there and did not answer (rule 25), that Heron holds the PC from sleeping while
   it does, rule 10's "in use", and the key to what needs you), and the ways to
-  other views: "Give an agent a task", "Studio" and "History". Then, when something asks, a
-  row for each question. Then the bar of the tabs with the panel's readout at its right, and
-  under it the cards of the open tab in a grid (rule 25). The panel itself, the waves taking
+  other views: "Give an agent a task", "Studio", "History" and "Settings". Then, when something
+  asks, a row for each question. Then the bar of the tabs with the panel's readout at its right,
+  and under it the cards of the open tab in a grid (rule 25). The panel itself, the waves taking
   about three fifths of its width and the dials the rest, and under both, at the left, the
   four choices of the span, is on "This PC", with the model runtimes under it. Until
   2026-12-03 the wall was the panel and under it three columns, one for each way a thing can
   be kept apart from the rest of the PC; measured, the first card started 59 % of the way
   down the window, and two thirds of the room under the panel went to things that were not
   running (`pictures/wall-before-*.png`, `pictures/studies/wall-*.png`).
-  At the foot, the key. The view of a clicked thing is a navy sheet at the right, standing
-  higher than the cards; in a window narrower than 1150 pixels it takes the place of the wall.
+  At the foot, the key, the switches ("Notify me", "Keep awake"), and the look switch ("Light
+  grey", "Dark", and "Auto" for Day & Night sync). The view of a clicked thing — or Settings — is
+  a navy sheet at the right, standing higher than the cards; in a window narrower than 1150 pixels
+  it takes the place of the wall.
   The view of a sandbox or a Docker container lists what it may use as fields, with "Save
   changes" under them, and "Delete it" beside its other buttons ("Open a shell" for a running
   Incus machine: in a new Tern tab, or on a PC without Tern in a window of the desktop's

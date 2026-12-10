@@ -140,7 +140,15 @@ impl Camera {
     /// The whole Studio view, as the window shows it.
     fn window(&mut self, name: &str, mode: Mode, size: Size, stage: &Stage) {
         let seen = HashMap::new();
-        let view = studio::view(&stage.state, mode, &stage.items, &seen, |_, _| String::new(), size);
+        let view = studio::view(
+            &stage.state,
+            mode,
+            false,
+            &stage.items,
+            &seen,
+            |_, _| String::new(),
+            size,
+        );
         self.shoot(name, mode, size, view);
     }
 

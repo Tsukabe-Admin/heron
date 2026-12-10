@@ -11,9 +11,10 @@
 //!
 //! `--json` prints what it sees, and `--view <name>` what the view of one thing shows, both
 //! from the same code the window uses. `<name>` alone opens the window with that thing's
-//! view open, `--task` with the view where a task for a new agent is written, and `--history`
-//! with History: `--history usage` and `--history sandboxes` on those tabs (`--log` is the
-//! second), `--history search <words>` with what the words find, and `--history <file>` with
+//! view open, `--task` with the view where a task for a new agent is written, `--studio` with
+//! Heron Studio, `--settings` with Settings (Day & Night sync, alerts, keep-awake and Studio),
+//! and `--history` with History: `--history usage` and `--history sandboxes` on those tabs (`--log`
+//! is the second), `--history search <words>` with what the words find, and `--history <file>` with
 //! the session kept in that file open. `--sample` writes down how busy and how full this PC was
 //! over the last minute, for the panel's longer spans, unless the window does that itself: the
 //! user timer `heron-sample.timer` runs it each minute.
@@ -39,6 +40,7 @@ mod notify;
 mod past;
 mod prose;
 mod samples;
+mod settings;
 mod sight;
 mod sources;
 mod status;
@@ -81,16 +83,28 @@ fn main() -> iced::Result {
         }
         ["--history", file] => (Some(app::Open::History), Some(app::Start::Session(file.into()))),
         ["--studio"] => (Some(app::Open::Studio), None),
+        ["--settings"] => (Some(app::Open::Settings), None),
         ["--task"] => (Some(app::Open::NewTask), None),
         [name, ..] => (Some(app::Open::Thing(name.to_owned())), None),
         [] => (None, None),
     };
-    let mode = look::Mode::at_start();
+    let day_night = settings::DayNight::load();
+    let desktop_pref = if day_night.is_desktop_sync() {
+        look::desktop()
+    } else {
+        None
+    };
+    let mode = day_night.initial_window_mode(
+        look::Mode::at_start(),
+        settings::local_minutes(std::time::SystemTime::now()),
+        desktop_pref,
+    );
     iced::application(
         move || {
             let app = app::App::new(open.clone(), mode).remembering(folds::Folds::load(), accepted::Accepted::load());
             let mut app = app
                 .acting(switches::Switches::load())
+                .with_day_night(day_night.clone(), desktop_pref)
                 .reading_history(app::Sources::of_this_pc());
             if let Some(start) = history.clone() {
                 app = app.starting_history(start);

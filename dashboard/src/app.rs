@@ -14,6 +14,7 @@ mod next_key;
 #[cfg(test)]
 mod pictures;
 mod rule_ask;
+mod settings_view;
 mod tell_view;
 mod wall;
 
@@ -123,6 +124,10 @@ const DEFAULT_MODEL: &str = "Its own choice";
 const NEW_TASK: &str = "Give an agent a task";
 const STUDIO: &str = "Studio";
 const HISTORY: &str = "History";
+const SETTINGS: &str = "Settings";
+/// How often active Day & Night sync checks the local clock (15 s) or desktop portal (10 s).
+const SYNC_CLOCK_MS: u64 = 15_000;
+const SYNC_DESKTOP_MS: u64 = 10_000;
 /// Studio's living-office step (~3.3 fps), its frames while a sprite walks (~17 fps), and the
 /// RPG typewriter tick (~28 fps, only while typing).
 const STUDIO_STEP_MS: u64 = 300;
@@ -167,6 +172,8 @@ pub enum Open {
     Changes(String),
     /// A task for a new agent, being written.
     NewTask,
+    /// User settings: Day & Night sync, alerts & keep-awake, and Heron Studio options.
+    Settings,
 }
 
 /// One of the limits of a sandbox or a Docker container that its view can change.
@@ -283,8 +290,14 @@ pub enum Message {
     KeepIt,
     /// How something done from an item's view went, in words.
     Done(String, Result<String, String>),
-    /// Puts the window in another mode, and remembers it.
+    /// Puts the window in another mode, and remembers it (stopping whole-window sync if active).
     Look(Mode),
+    /// Changes Day & Night sync or another preference in Settings.
+    Settings(crate::settings::Act),
+    /// Periodic wake-up while Day & Night sync is running.
+    DaySyncTick,
+    /// Latest answer from the desktop's light/dark settings portal.
+    DesktopMode(Option<Mode>),
     /// Turns a switch at the foot of the wall on or off, and remembers it.
     Switch(Switch),
     /// The window came to the front, or went behind another.
@@ -559,6 +572,16 @@ pub struct App {
     programs: Vec<Harness>,
     /// Full-window Studio view state (living office actors, tracking mode, RPG typewriter).
     studio: studio::sim::State,
+    /// Day & Night sync preferences (`~/.config/heron/settings`; in-memory only in tests).
+    day_night: crate::settings::DayNight,
+    /// Last light/dark preference reported by the desktop portal.
+    desktop_last: Option<Mode>,
+    /// Whether `Mode::save()` writes `~/.config/heron/look` (`false` in tests).
+    save_look: bool,
+    /// Reads the desktop's light/dark preference (`look::desktop` in production; stub in tests).
+    desktop_probe: fn() -> Option<Mode>,
+    /// Converts `SystemTime` to local minutes since midnight (swappable in tests).
+    clock_minutes: fn(SystemTime) -> u16,
 }
 
 /// Function that starts an agent: its id, and a note when its changes count since the last commit.
@@ -723,6 +746,11 @@ impl App {
             visitor: spawn_xdg_open,
             programs: Harness::installed(),
             studio: studio::sim::State::default(),
+            day_night: crate::settings::DayNight::default(),
+            desktop_last: None,
+            save_look: false,
+            desktop_probe: || None,
+            clock_minutes: crate::settings::local_minutes,
         }
     }
 
@@ -755,17 +783,43 @@ impl App {
             .and_then(|lock| heron_core::asks::hold_window(&lock))
             .ok();
         self.studio = studio::sim::State::load();
+        self.save_look = true;
+        self.desktop_probe = look::desktop;
         self
     }
 
+    /// Attaches loaded Day & Night sync settings and any startup desktop-portal reading.
+    pub fn with_day_night(mut self, day_night: crate::settings::DayNight, desktop_last: Option<Mode>) -> Self {
+        self.day_night = day_night;
+        self.desktop_last = desktop_last;
+        self
+    }
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = match message {
             Message::Look(mode) => {
                 self.mode = mode;
-                // The window is in the mode either way; only the next start would not be.
-                if let Err(error) = mode.save() {
-                    eprintln!("heron: could not remember the mode: {error}");
+                self.persist_look();
+                if self.day_night.enabled && self.day_night.scope == crate::settings::SyncScope::Window {
+                    self.day_night.enabled = false;
+                    self.persist_day_night();
                 }
+                Task::none()
+            }
+            Message::Settings(act) => self.settings_act(act),
+            Message::DaySyncTick => {
+                self.now = SystemTime::now();
+                if self.day_night.is_clock_sync() {
+                    self.apply_day_night();
+                    Task::none()
+                } else if self.day_night.is_desktop_sync() {
+                    self.probe_desktop_mode()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::DesktopMode(pref) => {
+                self.desktop_last = pref;
+                self.apply_day_night();
                 Task::none()
             }
             Message::Switch(switch) => {
@@ -780,7 +834,11 @@ impl App {
                 if focused && let Some(Open::Thing(id)) = &self.open {
                     self.unseen.remove(id);
                 }
-                Task::none()
+                if focused && self.day_night.is_desktop_sync() {
+                    self.probe_desktop_mode()
+                } else {
+                    Task::none()
+                }
             }
             Message::Raise(item) => {
                 let open = if let Some(index) = item.strip_prefix("card:").and_then(|n| n.parse::<u32>().ok()) {
@@ -933,7 +991,13 @@ impl App {
                 }
                 Task::none()
             }
-            Message::Tick => Task::none(),
+            Message::Tick => {
+                if self.day_night.is_clock_sync() {
+                    self.now = SystemTime::now();
+                    self.apply_day_night();
+                }
+                Task::none()
+            }
             Message::Inspect(gauge) => {
                 // What it showed the last time it was open is old news.
                 self.seen.remove(&Want::Holders(gauge));
@@ -943,7 +1007,7 @@ impl App {
             Message::Uninspect => {
                 if let Some(gauge) = self.inspecting.take() {
                     self.seen.remove(&Want::Holders(gauge));
-                } else if self.open == Some(Open::Studio) {
+                } else if matches!(self.open, Some(Open::Studio | Open::Settings)) {
                     self.open = None;
                     self.leave_view();
                 }
@@ -1133,7 +1197,7 @@ impl App {
                         self.show_tab_of(id);
                     }
                     Open::Changes(id) => self.changes_page.enter(id),
-                    Open::NewTask | Open::History | Open::Studio => {}
+                    Open::NewTask | Open::History | Open::Studio | Open::Settings => {}
                 }
                 self.open = Some(open);
                 if self.open == Some(Open::Studio) {
@@ -1837,12 +1901,20 @@ impl App {
     /// one open from the start, needs its list of models and folders; History asks its index;
     /// an open agent view refreshes its typing state.
     pub fn first_task(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
         match self.open {
-            Some(Open::NewTask) => Task::batch([self.want_models(self.draft.harness), self.load_folders()]),
-            Some(Open::History) => self.enter_history(),
-            Some(Open::Thing(_)) => self.refresh_tern_typing(),
-            _ => Task::none(),
+            Some(Open::NewTask) => {
+                tasks.push(self.want_models(self.draft.harness));
+                tasks.push(self.load_folders());
+            }
+            Some(Open::History) => tasks.push(self.enter_history()),
+            Some(Open::Thing(_)) => tasks.push(self.refresh_tern_typing()),
+            _ => {}
         }
+        if self.day_night.is_desktop_sync() && self.desktop_last.is_none() {
+            tasks.push(self.probe_desktop_mode());
+        }
+        Task::batch(tasks)
     }
 
     /// Where the model of a new agent is picked: a list to search, once it has been read.
@@ -1924,20 +1996,27 @@ impl App {
             self.clock_period()
                 .map(|millis| Subscription::run_with(millis, every).map(|()| Message::Tick)),
         );
+        if self.day_night.is_clock_sync() {
+            all.push(Subscription::run_with(SYNC_CLOCK_MS, every).map(|()| Message::DaySyncTick));
+        } else if self.day_night.is_desktop_sync() {
+            all.push(Subscription::run_with(SYNC_DESKTOP_MS, every).map(|()| Message::DaySyncTick));
+        }
         // Only while something is in use: the window is still otherwise.
         if self.blinking() {
             all.push(Subscription::run_with(BLINK_MILLIS, every).map(|()| Message::Blink));
         }
         // What holds a memory is read only while its card is open. Keys listen whenever Escape
-        // can close that card or Studio, or `n` can jump to an agent that needs you; Alt+N is
-        // caught by the window itself (`view`), before a text field can type it.
+        // can close that card, Studio or Settings, or `n` can jump to an agent that needs you;
+        // Alt+N is caught by the window itself (`view`), before a text field can type it.
         if let Some(gauge) = self.inspecting {
             all.push(Subscription::run_with(Want::Holders(gauge), view::watch).map(Message::View));
         }
-        if self.inspecting.is_some() || self.open == Some(Open::Studio) || !self.needs_you().is_empty() {
+        if self.inspecting.is_some()
+            || matches!(self.open, Some(Open::Studio | Open::Settings))
+            || !self.needs_you().is_empty()
+        {
             all.push(keyboard::listen().filter_map(keys));
         }
-        // History's index is written, and its open session followed, only while it is open.
         all.extend(self.history_subscriptions());
         Subscription::batch(all)
     }
@@ -2246,8 +2325,11 @@ impl App {
     /// The first line of the wall: the app, what is going on in one line, and the ways to
     /// other views.
     fn top_line(&self, width: f32) -> Element<'_, Message> {
-        let buttons = look::takes(NEW_TASK.len() + STUDIO.len() + HISTORY.len(), look::SMALL) + 6.0 * BUTTON_PAD;
-        let room = width - 2.0 * MARGIN - ICON - buttons - 4.0 * BETWEEN;
+        let buttons = look::takes(
+            NEW_TASK.len() + STUDIO.len() + HISTORY.len() + SETTINGS.len(),
+            look::SMALL,
+        ) + 8.0 * BUTTON_PAD;
+        let room = width - 2.0 * MARGIN - ICON - buttons - 5.0 * BETWEEN;
         let subtitle = self.subtitle();
         row![
             image(self.icon.clone()).width(ICON).height(ICON),
@@ -2259,6 +2341,7 @@ impl App {
             press(NEW_TASK, Press::Main, Message::Open(Open::NewTask)),
             press(STUDIO, Press::Second, Message::Open(Open::Studio)),
             press(HISTORY, Press::Second, Message::Open(Open::History)),
+            press(SETTINGS, Press::Second, Message::Open(Open::Settings)),
         ]
         .spacing(BETWEEN)
         .align_y(Center)
@@ -2787,13 +2870,112 @@ impl App {
             studio::Act::Tracking(mode) => self.studio.set_tracking(mode),
             studio::Act::ToggleYoloProps => self.studio.toggle_yolo_props(),
             studio::Act::ToggleScanlines => self.studio.toggle_scanlines(),
+            studio::Act::SetLighting(mode) => match self.day_night.scope {
+                crate::settings::SyncScope::Window => {
+                    self.mode = mode;
+                    self.persist_look();
+                    if self.day_night.enabled {
+                        self.day_night.enabled = false;
+                        self.persist_day_night();
+                    }
+                }
+                crate::settings::SyncScope::Studio => {
+                    self.day_night.enabled = false;
+                    self.day_night.studio_manual = Some(mode);
+                    self.persist_day_night();
+                }
+            },
+        }
+    }
+
+    /// Current lighting mode for Heron Studio (equals `self.mode` unless Studio-only sync is active).
+    fn studio_mode(&self) -> Mode {
+        self.day_night
+            .studio_mode(self.mode, (self.clock_minutes)(self.now), self.desktop_last)
+    }
+
+    fn persist_look(&self) {
+        if self.save_look
+            && let Err(error) = self.mode.save()
+        {
+            eprintln!("heron: could not remember the mode: {error}");
+        }
+    }
+
+    fn persist_day_night(&self) {
+        if let Err(error) = self.day_night.save() {
+            eprintln!("heron: could not remember settings: {error}");
+        }
+    }
+
+    fn probe_desktop_mode(&self) -> Task<Message> {
+        Task::perform(background(self.desktop_probe), Message::DesktopMode)
+    }
+
+    fn apply_day_night(&mut self) {
+        if self.day_night.enabled && self.day_night.scope == crate::settings::SyncScope::Window {
+            self.mode = self
+                .day_night
+                .synced_mode((self.clock_minutes)(self.now), self.desktop_last, self.mode);
+        }
+    }
+
+    fn settings_act(&mut self, act: crate::settings::Act) -> Task<Message> {
+        use crate::settings::{Act, SyncScope, SyncSource};
+        let mut probe_desktop = false;
+        match act {
+            Act::ToggleSync => {
+                let next = !self.day_night.enabled;
+                return self.settings_act(Act::SetEnabled(next));
+            }
+            Act::SetEnabled(on) => {
+                if on {
+                    self.day_night.enabled = true;
+                    self.day_night.studio_manual = None;
+                    self.apply_day_night();
+                    probe_desktop = self.day_night.source == SyncSource::Desktop;
+                } else {
+                    if self.day_night.scope == SyncScope::Studio {
+                        self.day_night.studio_manual = Some(self.studio_mode());
+                    }
+                    self.day_night.enabled = false;
+                }
+            }
+            Act::SetSource(source) => {
+                self.day_night.source = source;
+                self.day_night.enabled = true;
+                self.day_night.studio_manual = None;
+                self.apply_day_night();
+                probe_desktop = source == SyncSource::Desktop;
+            }
+            Act::SetScope(scope) => {
+                self.day_night.scope = scope;
+                self.day_night.studio_manual = None;
+                self.apply_day_night();
+                probe_desktop = self.day_night.is_desktop_sync();
+            }
+            Act::StepDay(delta) => {
+                self.day_night.step_day(delta);
+                self.apply_day_night();
+            }
+            Act::StepNight(delta) => {
+                self.day_night.step_night(delta);
+                self.apply_day_night();
+            }
+        }
+        self.persist_day_night();
+        if probe_desktop {
+            self.probe_desktop_mode()
+        } else {
+            Task::none()
         }
     }
 
     fn studio_page(&self, size: Size) -> Element<'_, Message> {
         studio::view(
             &self.studio,
-            self.mode,
+            self.studio_mode(),
+            self.day_night.enabled,
             self.things(),
             &self.seen,
             |item, ask| self.headline(item, ask),
@@ -2811,6 +2993,7 @@ impl App {
             Open::Studio => return self.studio_page(Size::new(width, 800.0)),
             Open::Changes(item_id) => return self.changes_view(item_id, width),
             Open::NewTask => (NEW_TASK.to_owned(), None, self.new_task()),
+            Open::Settings => (SETTINGS.to_owned(), None, self.settings_view()),
             Open::Thing(key) => match self.find(key) {
                 Some(item) => (item.name.clone(), self.sprite_for(item), self.about(item, room)),
                 None if self.starting.as_ref() == Some(key) => {
@@ -4863,10 +5046,18 @@ impl App {
         });
         let switches =
             Switch::BOTH.map(|(switch, words)| toggle(words, self.switches.is_on(switch), Message::Switch(switch)));
-        let modes = Mode::BOTH.map(|(mode, words)| toggle(words, mode == self.mode, Message::Look(mode)));
+        let mut mode_buttons: Vec<Element<'_, Message>> = Mode::BOTH
+            .into_iter()
+            .map(|(mode, words)| toggle(words, mode == self.mode, Message::Look(mode)))
+            .collect();
+        mode_buttons.push(toggle(
+            "Auto",
+            self.day_night.enabled,
+            Message::Settings(crate::settings::Act::ToggleSync),
+        ));
         let controls = row![
             Row::with_children(switches).spacing(look::S8),
-            Row::with_children(modes).spacing(look::S4)
+            Row::with_children(mode_buttons).spacing(look::S4)
         ]
         .spacing(look::S20)
         .align_y(Center);
@@ -4876,13 +5067,15 @@ impl App {
             .map(|(_, says)| look::S12 + look::S8 + look::takes(says.len(), look::SMALL) + look::S20)
             .sum::<f32>();
         let words = Switch::BOTH.iter().map(|(_, words)| words.len());
-        let words = words.chain(Mode::BOTH.iter().map(|(_, words)| words.len()));
+        let words = words
+            .chain(Mode::BOTH.iter().map(|(_, words)| words.len()))
+            .chain(std::iter::once("Auto".len()));
         let controls_width = words
             .map(|letters| look::takes(letters, look::SMALL) + 2.0 * look::S12)
             .sum::<f32>()
             + look::S8
             + look::S20
-            + look::S4;
+            + 2.0 * look::S4;
         let key = Row::with_children(entries).spacing(look::S20);
         let line: Element<'_, Message> = match key_width + controls_width <= width - 2.0 * MARGIN {
             true => row![key.width(Fill), controls].align_y(Center).into(),
@@ -9839,5 +10032,154 @@ mod resting_tests {
         // Transitioning back Thing(s6) -> Studio must also retain s6's cached Seen::Session.
         let _ = app.update(Message::Open(Open::Studio));
         assert!(app.seen.contains_key(&session_want));
+    }
+
+    #[test]
+    fn day_night_clock_sync_switches_automatically_and_can_be_stopped() {
+        let mut app = App::new(None, Mode::LightGrey);
+        // Start at 22:00 (Night under default 07:00..19:00 schedule).
+        app.clock_minutes = |_| 22 * 60;
+
+        // Open Settings via the top-line button.
+        let open = clicks(&app, "Settings");
+        assert!(matches!(&open[..], [Message::Open(Open::Settings)]));
+        feed(&mut app, open);
+        assert_eq!(app.open, Some(Open::Settings));
+        assert!(shows(&app, "Sync is stopped · staying on Light grey."));
+
+        // Turn on Time of day sync -> immediately switches window to Dark (Night).
+        let enable = clicks(&app, "Time of day");
+        feed(&mut app, enable);
+        assert!(app.day_night.enabled);
+        assert_eq!(app.mode, Mode::Dark);
+        assert!(shows(&app, "Local time 22:00 · Night now · switches to Day at 07:00."));
+
+        // Advance clock to 07:00 and send a sync tick -> switches automatically to LightGrey.
+        app.clock_minutes = |_| 7 * 60;
+        let _ = app.update(Message::DaySyncTick);
+        assert_eq!(app.mode, Mode::LightGrey);
+        assert_eq!(app.studio_mode(), Mode::LightGrey);
+
+        // Stop sync via the "Stop sync" button -> clock advancing to 21:00 must NOT flip the mode.
+        let stop = clicks(&app, "Stop sync");
+        feed(&mut app, stop);
+        assert!(!app.day_night.enabled);
+        app.clock_minutes = |_| 21 * 60;
+        let _ = app.update(Message::DaySyncTick);
+        assert_eq!(app.mode, Mode::LightGrey);
+
+        // Escape closes Settings cleanly, returning to the Wall.
+        let _ = app.update(Message::Uninspect);
+        assert_eq!(app.open, None);
+
+        // Re-enable via footer "Auto" pill -> snaps immediately to Dark (21:00).
+        let resume = clicks(&app, "Auto");
+        assert!(matches!(
+            &resume[..],
+            [Message::Settings(crate::settings::Act::ToggleSync)]
+        ));
+        feed(&mut app, resume);
+        assert!(app.day_night.enabled);
+        assert_eq!(app.mode, Mode::Dark);
+
+        // Manually picking "Light grey" stops whole-window sync so it won't fight the user.
+        let _ = app.update(Message::Look(Mode::LightGrey));
+        assert_eq!(app.mode, Mode::LightGrey);
+        assert!(!app.day_night.enabled);
+    }
+
+    #[test]
+    fn desktop_sync_follows_portal_on_enable_focus_and_tick() {
+        let mut app = App::new(Some(Open::Settings), Mode::LightGrey);
+        app.desktop_probe = || Some(Mode::Dark);
+
+        // Enable Follow desktop theme -> triggers async probe and switches to Dark.
+        let task = app.update(Message::Settings(crate::settings::Act::SetSource(
+            crate::settings::SyncSource::Desktop,
+        )));
+        let msgs = outputs(task);
+        assert!(matches!(&msgs[..], [Message::DesktopMode(Some(Mode::Dark))]));
+        feed(&mut app, msgs);
+        assert_eq!(app.mode, Mode::Dark);
+        assert!(shows(&app, "Following desktop · desktop prefers Dark."));
+
+        // Desktop flips to Light grey -> regaining window focus updates Heron.
+        app.desktop_probe = || Some(Mode::LightGrey);
+        let focus_msgs = outputs(app.update(Message::Focus(true)));
+        feed(&mut app, focus_msgs);
+        assert_eq!(app.mode, Mode::LightGrey);
+
+        // Stopping sync prevents Focus / DaySyncTick from querying the desktop again.
+        let _ = app.update(Message::Settings(crate::settings::Act::SetEnabled(false)));
+        assert_eq!(app.update(Message::Focus(true)).units(), 0);
+        assert_eq!(app.update(Message::DaySyncTick).units(), 0);
+    }
+
+    #[test]
+    fn studio_only_sync_keeps_wall_manual_and_lets_studio_override_without_changing_wall() {
+        let mut app = App::new(Some(Open::Settings), Mode::Dark);
+        // Noon -> Day (LightGrey) for synced surface.
+        app.clock_minutes = |_| 12 * 60;
+        let _ = app.update(Message::Settings(crate::settings::Act::SetScope(
+            crate::settings::SyncScope::Studio,
+        )));
+        let _ = app.update(Message::Settings(crate::settings::Act::SetEnabled(true)));
+
+        // Wall stays Dark; Studio switches to Day (LightGrey).
+        assert_eq!(app.mode, Mode::Dark);
+        assert_eq!(app.studio_mode(), Mode::LightGrey);
+
+        // Manually toggling wall to LightGrey keeps Studio-only sync running.
+        let _ = app.update(Message::Look(Mode::LightGrey));
+        assert!(app.day_night.enabled);
+        app.clock_minutes = |_| 23 * 60;
+        let _ = app.update(Message::DaySyncTick);
+        assert_eq!(app.mode, Mode::LightGrey);
+        assert_eq!(app.studio_mode(), Mode::Dark);
+
+        // Inside Studio, clicking "Day" stops Studio sync and switches Studio to Day, leaving Wall untouched.
+        let _ = app.update(Message::Open(Open::Studio));
+        let to_day = clicks(&app, "Day");
+        assert!(matches!(
+            &to_day[..],
+            [Message::Studio(studio::Act::SetLighting(Mode::LightGrey))]
+        ));
+        feed(&mut app, to_day);
+        assert!(!app.day_night.enabled);
+        assert_eq!(app.studio_mode(), Mode::LightGrey);
+        assert_eq!(app.mode, Mode::LightGrey);
+
+        // Clicking "Auto" in Studio resumes sync immediately -> snaps Studio back to Night (23:00).
+        let auto = clicks(&app, "Auto");
+        feed(&mut app, auto);
+        assert!(app.day_night.enabled);
+        assert_eq!(app.studio_mode(), Mode::Dark);
+    }
+
+    #[test]
+    fn settings_view_wires_schedule_steppers_alerts_and_studio_toggles() {
+        let mut app = App::new(Some(Open::Settings), Mode::Dark);
+        app.clock_minutes = |_| 19 * 60;
+        let _ = app.update(Message::Settings(crate::settings::Act::SetEnabled(true)));
+        assert_eq!(app.mode, Mode::Dark);
+
+        // Moving Night start later (19:00 -> 19:30) turns 19:00 into Day immediately.
+        let _ = app.update(Message::Settings(crate::settings::Act::StepNight(
+            crate::settings::STEP_MINUTES,
+        )));
+        assert_eq!(app.day_night.night_start, 19 * 60 + 30);
+        assert_eq!(app.mode, Mode::LightGrey);
+        assert!(shows(&app, "19:30"));
+
+        // Alerts & Studio checkboxes in Settings update the shared state.
+        assert!(app.switches.is_on(Switch::Notify));
+        let notify = clicks(&app, "Notify me when an agent waits");
+        feed(&mut app, notify);
+        assert!(!app.switches.is_on(Switch::Notify));
+
+        assert!(app.studio.scanlines);
+        let scan = clicks(&app, "CRT scanlines");
+        feed(&mut app, scan);
+        assert!(!app.studio.scanlines);
     }
 }
