@@ -11,9 +11,9 @@ use iced::{Radians, Rectangle, widget::image};
 
 use crate::{
     look::Mode,
+    settings::SkyPhase,
     studio::sprites::{Pose, SpriteKind},
 };
-
 /// Exact CRT screen glass rectangles `(vx, vy, vw, vh)` in the 320×180 virtual room, projected
 /// from `studio_room_16x9.blend` (`room_16x9_layout.json`).
 pub const CRT_SCREENS: [(f32, f32, f32, f32); 6] = [
@@ -73,8 +73,10 @@ impl ClaySprite {
 /// both Day and Night lighting).
 pub struct ClayAssets {
     pub room_day: image::Handle,
+    pub room_sunset: image::Handle,
     pub room_night: image::Handle,
     pub desks_front_day: image::Handle,
+    pub desks_front_sunset: image::Handle,
     pub desks_front_night: image::Handle,
     day_sprites: [ClaySprite; 12],
     night_sprites: [ClaySprite; 12],
@@ -88,17 +90,19 @@ pub fn assets() -> &'static ClayAssets {
 }
 
 impl ClayAssets {
-    pub fn room(&self, mode: Mode) -> image::Handle {
-        match mode {
-            Mode::LightGrey => self.room_day.clone(),
-            Mode::Dark => self.room_night.clone(),
+    pub fn room(&self, phase: SkyPhase) -> image::Handle {
+        match phase {
+            SkyPhase::Day => self.room_day.clone(),
+            SkyPhase::Sunset => self.room_sunset.clone(),
+            SkyPhase::Night => self.room_night.clone(),
         }
     }
 
-    pub fn desks_front(&self, mode: Mode) -> image::Handle {
-        match mode {
-            Mode::LightGrey => self.desks_front_day.clone(),
-            Mode::Dark => self.desks_front_night.clone(),
+    pub fn desks_front(&self, phase: SkyPhase) -> image::Handle {
+        match phase {
+            SkyPhase::Day => self.desks_front_day.clone(),
+            SkyPhase::Sunset => self.desks_front_sunset.clone(),
+            SkyPhase::Night => self.desks_front_night.clone(),
         }
     }
 
@@ -113,8 +117,10 @@ impl ClayAssets {
     fn decode_all() -> Self {
         Self {
             room_day: decode_handle(include_bytes!("../../assets/studio/room_day.png")),
+            room_sunset: decode_handle(include_bytes!("../../assets/studio/room_sunset.png")),
             room_night: decode_handle(include_bytes!("../../assets/studio/room_night.png")),
             desks_front_day: decode_handle(include_bytes!("../../assets/studio/desks_front_day.png")),
+            desks_front_sunset: decode_handle(include_bytes!("../../assets/studio/desks_front_sunset.png")),
             desks_front_night: decode_handle(include_bytes!("../../assets/studio/desks_front_night.png")),
             day_sprites: [
                 decode_sprite(include_bytes!("../../assets/studio/sprites/hydrogen_day.png")),
@@ -275,10 +281,10 @@ mod tests {
     #[test]
     fn all_bundled_3d_clay_rooms_and_24_mascots_decode_cleanly() {
         let pack = assets();
-        let _ = pack.room(Mode::LightGrey);
-        let _ = pack.room(Mode::Dark);
-        let _ = pack.desks_front(Mode::LightGrey);
-        let _ = pack.desks_front(Mode::Dark);
+        for phase in SkyPhase::ALL {
+            let _ = pack.room(phase);
+            let _ = pack.desks_front(phase);
+        }
         for kind in SpriteKind::ALL {
             for mode in [Mode::LightGrey, Mode::Dark] {
                 let s = pack.sprite(kind, mode);

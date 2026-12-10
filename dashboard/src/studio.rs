@@ -23,6 +23,7 @@ use crate::{
     look::{self, Mode, ON_VIEW, ON_VIEW_SOFT, Press, cut, fact, title, typed},
     model::{Detail, Item},
     prose,
+    settings::{SkyPhase, SolarBlend},
     sources::omp::Words,
     studio::{
         room::DESKS,
@@ -54,8 +55,8 @@ pub enum Act {
     ToggleYoloProps,
     /// User toggled CRT scanlines.
     ToggleScanlines,
-    /// User explicitly switched Day/Night lighting from Studio's top bar (stops auto-sync).
-    SetLighting(Mode),
+    /// User explicitly pinned Studio's sky phase (`Day` / `Sunset` / `Night`), stopping Studio sky auto-sync.
+    SetSky(SkyPhase),
 }
 
 /// Strips Markdown syntax, collapses newlines/whitespace, and truncates cleanly to `limit` chars.
@@ -169,7 +170,7 @@ fn model_of<'a>(seen: &'a HashMap<Want, Seen>, item: &'a Item) -> Option<&'a str
 
 /// One frame of the living office for the CCTV canvas: every seated or roaming agent, the
 /// hardware corner, and who the camera follows.
-fn scene(state: &State, mode: Mode, items: &[Item], seen: &HashMap<Want, Seen>) -> Scene {
+fn scene(state: &State, solar: SolarBlend, items: &[Item], seen: &HashMap<Want, Seen>) -> Scene {
     // Detect real running sandboxes & local model runtimes for the right-side hardware corner.
     let sandbox_item = items
         .iter()
@@ -239,7 +240,7 @@ fn scene(state: &State, mode: Mode, items: &[Item], seen: &HashMap<Want, Seen>) 
         .collect();
 
     Scene {
-        mode,
+        solar,
         tracking: state.tracking,
         yolo_props: state.yolo_props,
         scanlines: state.scanlines,
@@ -253,14 +254,14 @@ fn scene(state: &State, mode: Mode, items: &[Item], seen: &HashMap<Want, Seen>) 
 /// Renders the full-window Studio view: top controls, live 1980s CCTV canvas, and RPG dialogue box.
 pub fn view<'a>(
     state: &'a State,
-    mode: Mode,
-    auto_sync: bool,
+    solar: SolarBlend,
+    sky_auto: bool,
     items: &'a [Item],
     seen: &'a HashMap<Want, Seen>,
     headline: impl Fn(&Item, &crate::model::Ask) -> String,
     size: Size,
 ) -> Element<'a, Message> {
-    let scene = scene(state, mode, items, seen);
+    let scene = scene(state, solar, items, seen);
     let primary_item = scene
         .primary_id
         .as_deref()
@@ -309,23 +310,15 @@ pub fn view<'a>(
     ));
     toggles = toggles.push(choice_pill(
         "Auto",
-        auto_sync,
-        Message::Settings(crate::settings::Act::ToggleSync),
+        sky_auto,
+        Message::Settings(crate::settings::Act::ToggleStudioSky),
     ));
-    let next_mode = match mode {
-        Mode::LightGrey => Mode::Dark,
-        Mode::Dark => Mode::LightGrey,
-    };
-    let mode_label = match mode {
-        Mode::LightGrey => "Night",
-        Mode::Dark => "Day",
-    };
+    let next_sky = solar.nearest_phase().next();
     toggles = toggles.push(choice_pill(
-        mode_label,
-        false,
-        Message::Studio(Act::SetLighting(next_mode)),
+        solar.phase_label(),
+        !sky_auto,
+        Message::Studio(Act::SetSky(next_sky)),
     ));
-
     let top_bar = row![
         container(column![title("Studio", ON_VIEW), fact(subtitle, ON_VIEW_SOFT)])
             .width(Fill)
@@ -359,7 +352,7 @@ pub fn view<'a>(
     // ---- Bottom Retro RPG Dialogue Box ----
     let dialogue_box = rpg_dialogue(
         state,
-        mode,
+        solar.pixel_mode(),
         primary_agent.as_ref(),
         primary_item,
         primary_item.and_then(|item| words_of(seen, item)),

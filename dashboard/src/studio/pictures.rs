@@ -142,7 +142,7 @@ impl Camera {
         let seen = HashMap::new();
         let view = studio::view(
             &stage.state,
-            mode,
+            crate::settings::SolarBlend::from_mode(mode),
             false,
             &stage.items,
             &seen,
@@ -155,7 +155,12 @@ impl Camera {
     /// Only the CCTV canvas, `size` large, and a line in `frames.jsonl` saying where things are.
     fn stage(&mut self, name: &str, mode: Mode, size: Size, stage: &Stage) {
         let seen = HashMap::new();
-        let scene = studio::scene(&stage.state, mode, &stage.items, &seen);
+        let scene = studio::scene(
+            &stage.state,
+            crate::settings::SolarBlend::from_mode(mode),
+            &stage.items,
+            &seen,
+        );
         let view = viewport(size);
         let agents: Vec<_> = scene
             .agents

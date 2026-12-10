@@ -1,13 +1,18 @@
-//! User settings and the Day & Night sync system.
+//! User settings, Studio's smooth natural Day → Sunset → Night solar lighting, and opt-in
+//! whole-window Light/Dark theme sync.
 //!
-//! Heron can switch automatically between Light grey (Day) and Dark (Night) by the local clock
-//! or by following the desktop's light/dark preference, for either the whole window or Heron
-//! Studio alone. Turning sync off — or picking Day/Night manually — stops automatic switching
-//! immediately while remembering the user's schedule and source so one click resumes it.
+//! Studio's sky and lighting are decoupled from the main window's Light grey / Dark theme:
+//! - By default, **Heron Studio** smoothly cross-fades Day → Golden Hour / Sunset → Dusk → Night
+//!   (and Dawn → Day) following the local clock, without abruptly snapping the main UI theme.
+//! - **Whole-window Light/Dark theme sync** is strictly opt-in (`Off` by default), so the wall
+//!   and side views stay on whichever Light grey / Dark theme you picked unless you explicitly
+//!   turn on `Time of day` or `Desktop` window sync.
+//! - Both can be stopped or overridden in one click from Settings, Studio's top bar, or the wall
+//!   footer.
 //!
-//! Persisted atomically in `~/.config/heron/settings` as simple `key=value` lines (matching
-//! `~/.config/heron/studio`). Default instances constructed without `load()` or `at()` keep
-//! changes in memory only so tests never touch the user's config folder.
+//! Persisted atomically in `~/.config/heron/settings` as simple `key=value` lines. Default
+//! instances constructed without `load()` or `at()` keep changes in memory only so tests never
+//! touch the user's config folder.
 
 use std::{
     fs, io,
@@ -25,10 +30,131 @@ pub const DEFAULT_NIGHT_START: u16 = 19 * 60;
 pub const STEP_MINUTES: i16 = 30;
 const MINUTES_PER_DAY: u16 = 24 * 60;
 
-/// How Day & Night sync chooses between Light grey (Day) and Dark (Night).
+/// One rendered lighting state of the 3D Blender Clay Studio room.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SkyPhase {
+    #[default]
+    Day,
+    Sunset,
+    Night,
+}
+
+impl SkyPhase {
+    pub const ALL: [Self; 3] = [Self::Day, Self::Sunset, Self::Night];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Day => "Day",
+            Self::Sunset => "Sunset",
+            Self::Night => "Night",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Day => Self::Sunset,
+            Self::Sunset => Self::Night,
+            Self::Night => Self::Day,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Sunset => "sunset",
+            Self::Night => "night",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "day" | "light grey" => Some(Self::Day),
+            "sunset" | "golden" | "dusk" => Some(Self::Sunset),
+            "night" | "dark" => Some(Self::Night),
+            _ => None,
+        }
+    }
+
+    pub fn nightness(self) -> f32 {
+        match self {
+            Self::Day => 0.0,
+            Self::Sunset => 0.35,
+            Self::Night => 1.0,
+        }
+    }
+}
+
+/// Smoothly blended Studio sky/lighting frame computed from local time of day or a pinned phase.
+///
+/// The renderer draws `base` at full opacity (`1.0`), then (when `overlay` is `Some((next, a))`)
+/// cross-fades `next` right over it via `CanvasImage::opacity(a)`. At pure Day, Sunset, or Night
+/// `overlay` is `None`, avoiding extra GPU draw calls.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct SolarBlend {
+    pub base: SkyPhase,
+    pub overlay: Option<(SkyPhase, f32)>,
+    /// Continuous darkness factor `0.0` (bright Day) .. `1.0` (deep Night).
+    pub nightness: f32,
+}
+
+impl SolarBlend {
+    pub const fn fixed(phase: SkyPhase) -> Self {
+        let nightness = match phase {
+            SkyPhase::Day => 0.0,
+            SkyPhase::Sunset => 0.35,
+            SkyPhase::Night => 1.0,
+        };
+        Self {
+            base: phase,
+            overlay: None,
+            nightness,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_mode(mode: Mode) -> Self {
+        match mode {
+            Mode::LightGrey => Self::fixed(SkyPhase::Day),
+            Mode::Dark => Self::fixed(SkyPhase::Night),
+        }
+    }
+
+    /// Equivalent two-state palette for Pixel Retro mode and RPG portrait tinting.
+    pub fn pixel_mode(self) -> Mode {
+        if self.nightness >= 0.5 {
+            Mode::Dark
+        } else {
+            Mode::LightGrey
+        }
+    }
+
+    /// Nearest discrete phase (used when pinning/cycling manually from an auto-blended state).
+    pub fn nearest_phase(self) -> SkyPhase {
+        match self.overlay {
+            Some((over, alpha)) if alpha > 0.5 => over,
+            _ => self.base,
+        }
+    }
+
+    /// Plain-language sky name for Settings and Studio's top bar.
+    pub fn phase_label(self) -> &'static str {
+        match (self.base, self.overlay) {
+            (SkyPhase::Day, None) => "Day",
+            (SkyPhase::Sunset, None) => "Sunset",
+            (SkyPhase::Night, None) => "Night",
+            (SkyPhase::Day, Some((SkyPhase::Sunset, _))) => "Golden hour",
+            (SkyPhase::Sunset, Some((SkyPhase::Day, _))) => "Dawn",
+            (SkyPhase::Sunset, Some((SkyPhase::Night, _))) => "Dusk",
+            (SkyPhase::Night, Some((SkyPhase::Sunset, _))) => "Dawn",
+            (base, _) => base.label(),
+        }
+    }
+}
+
+/// How optional whole-window Light/Dark theme sync chooses between Light grey and Dark.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SyncSource {
-    /// Switch by local time of day (`day_start`..`night_start` is Day, rest is Night).
+    /// Switch by local time of day (`day_start`..`night_start` is Light grey, rest is Dark).
     #[default]
     Clock,
     /// Follow the desktop's `org.freedesktop.appearance` `color-scheme` portal setting.
@@ -59,74 +185,43 @@ impl SyncSource {
     }
 }
 
-/// Which surface(s) Day & Night sync drives.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum SyncScope {
-    /// Whole Heron window: wall, side views and Heron Studio switch together.
-    #[default]
-    Window,
-    /// Heron Studio only: the wall keeps its manual Light grey / Dark pick.
-    Studio,
-}
-
-impl SyncScope {
-    pub const ALL: [Self; 2] = [Self::Window, Self::Studio];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Window => "Whole window",
-            Self::Studio => "Studio only",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Self::Window => "window",
-            Self::Studio => "studio",
-        }
-    }
-
-    fn from_key(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "window" => Some(Self::Window),
-            "studio" => Some(Self::Studio),
-            _ => None,
-        }
-    }
-}
-
-/// User actions originating from the Settings view or quick Auto toggles.
+/// User actions originating from Settings, Wall footer Auto toggle, or Studio sky controls.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
-    /// Flip Day & Night sync on or off without losing the chosen source/schedule.
-    ToggleSync,
-    /// Explicitly stop (`false`) or start (`true`) Day & Night sync.
-    SetEnabled(bool),
-    /// Switch between `Time of day` and `Follow desktop theme`, enabling sync.
-    SetSource(SyncSource),
-    /// Choose whether sync drives the whole window or Heron Studio only.
-    SetScope(SyncScope),
+    /// Flip whole-window Light/Dark theme sync on or off (wall footer `Auto`).
+    ToggleWindowSync,
+    /// Explicitly stop (`false`) or start (`true`) whole-window Light/Dark theme sync.
+    SetWindowSync(bool),
+    /// Pick whole-window sync source (`Clock` or `Desktop`), enabling whole-window sync.
+    SetWindowSource(SyncSource),
+    /// Flip Studio's natural Day -> Sunset -> Night sky sync on or off (Studio top bar `Auto`).
+    ToggleStudioSky,
+    /// Explicitly enable (`true`) or stop (`false`) Studio's automatic time-of-day sky sync.
+    SetStudioSkyAuto(bool),
+    /// Pin Studio manually to `Day`, `Sunset`, or `Night` (stops Studio sky auto-sync).
+    SetStudioSkyManual(SkyPhase),
     /// Move Day start time by `delta` minutes (wrapping 00:00..23:30, never colliding with Night).
     StepDay(i16),
     /// Move Night start time by `delta` minutes (wrapping 00:00..23:30, never colliding with Day).
     StepNight(i16),
 }
 
-/// Day & Night sync configuration held on `App`.
+/// Decoupled Studio sky + whole-window Day/Night configuration held on `App`.
 #[derive(Clone, Debug)]
 pub struct DayNight {
-    /// Whether automatic Day/Night switching is currently running.
-    pub enabled: bool,
-    /// Which automatic source to use when `enabled` is true (remembered even when stopped).
+    /// Whether Heron Studio smoothly follows local time of day (Day -> Sunset -> Dusk -> Night).
+    /// Enabled by default without changing the main window's Light grey / Dark theme.
+    pub studio_sky_auto: bool,
+    /// Pinned Studio sky phase used when `studio_sky_auto == false`.
+    pub studio_manual: SkyPhase,
+    /// Whether the main Heron window's Light grey / Dark UI theme auto-switches (opt-in, off by default).
+    pub window_sync: bool,
+    /// Source used when `window_sync == true` (`Clock` or `Desktop`).
     pub source: SyncSource,
-    /// Whole window vs. Studio only.
-    pub scope: SyncScope,
     /// Local minutes since midnight (`0..1440`) when Day begins.
     pub day_start: u16,
     /// Local minutes since midnight (`0..1440`) when Night begins.
     pub night_start: u16,
-    /// Manual Studio lighting override used only when `scope == SyncScope::Studio` and sync is stopped.
-    pub studio_manual: Option<Mode>,
     /// Persistence path (`~/.config/heron/settings`); `None` keeps changes in memory (tests).
     file: Option<PathBuf>,
 }
@@ -134,19 +229,19 @@ pub struct DayNight {
 impl Default for DayNight {
     fn default() -> Self {
         Self {
-            enabled: false,
+            studio_sky_auto: true,
+            studio_manual: SkyPhase::Day,
+            window_sync: false,
             source: SyncSource::Clock,
-            scope: SyncScope::Window,
             day_start: DEFAULT_DAY_START,
             night_start: DEFAULT_NIGHT_START,
-            studio_manual: None,
             file: None,
         }
     }
 }
 
 impl DayNight {
-    /// Loads saved Day & Night sync settings from `~/.config/heron/settings`.
+    /// Loads saved Day & Night settings from `~/.config/heron/settings`.
     pub fn load() -> Self {
         look::config_dir().map_or_else(Self::default, |folder| Self::at(folder.join("settings")))
     }
@@ -160,20 +255,32 @@ impl DayNight {
     }
 
     fn apply_config(&mut self, text: &str) {
+        let mut legacy_enabled: Option<bool> = None;
+        let mut legacy_scope_window: Option<bool> = None;
+        let mut has_new_window_sync = false;
+        let mut has_new_studio_auto = false;
+
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
             match key.trim() {
-                "day_night_sync" => self.enabled = value.trim() == "true",
+                "studio_sky_auto" => {
+                    self.studio_sky_auto = value.trim() == "true";
+                    has_new_studio_auto = true;
+                }
+                "studio_sky" | "studio_manual" => {
+                    if let Some(phase) = SkyPhase::from_key(value) {
+                        self.studio_manual = phase;
+                    }
+                }
+                "window_sync" => {
+                    self.window_sync = value.trim() == "true";
+                    has_new_window_sync = true;
+                }
                 "sync_source" => {
                     if let Some(source) = SyncSource::from_key(value) {
                         self.source = source;
-                    }
-                }
-                "sync_scope" => {
-                    if let Some(scope) = SyncScope::from_key(value) {
-                        self.scope = scope;
                     }
                 }
                 "day_start" => {
@@ -186,14 +293,17 @@ impl DayNight {
                         self.night_start = mins;
                     }
                 }
-                "studio_manual" => {
-                    self.studio_manual = match value.trim() {
-                        "day" | "light grey" => Some(Mode::LightGrey),
-                        "night" | "dark" => Some(Mode::Dark),
-                        _ => None,
-                    };
-                }
+                // Backwards compatibility with earlier settings file format.
+                "day_night_sync" => legacy_enabled = Some(value.trim() == "true"),
+                "sync_scope" => legacy_scope_window = Some(value.trim() == "window"),
                 _ => {}
+            }
+        }
+        if !has_new_window_sync && let Some(on) = legacy_enabled {
+            let was_window = legacy_scope_window.unwrap_or(true);
+            self.window_sync = on && was_window;
+            if !has_new_studio_auto && !was_window {
+                self.studio_sky_auto = on;
             }
         }
         // Guard against a hand-edited file with identical day and night times.
@@ -208,35 +318,29 @@ impl DayNight {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        let studio_manual = match self.studio_manual {
-            Some(Mode::LightGrey) => "day",
-            Some(Mode::Dark) => "night",
-            None => "",
-        };
         let body = format!(
-            "day_night_sync={}\nsync_source={}\nsync_scope={}\nday_start={}\nnight_start={}\nstudio_manual={}\n",
-            self.enabled,
+            "studio_sky_auto={}\nstudio_sky={}\nwindow_sync={}\nsync_source={}\nday_start={}\nnight_start={}\n",
+            self.studio_sky_auto,
+            self.studio_manual.key(),
+            self.window_sync,
             self.source.key(),
-            self.scope.key(),
             format_minutes(self.day_start),
             format_minutes(self.night_start),
-            studio_manual,
         );
         folds::write_whole(file, &body)
     }
 
-    /// Whether the clock timer subscription should run.
-    pub fn is_clock_sync(&self) -> bool {
-        self.enabled && self.source == SyncSource::Clock
+    /// Whether the main window is actively syncing to the local clock.
+    pub fn is_window_clock_sync(&self) -> bool {
+        self.window_sync && self.source == SyncSource::Clock
     }
 
-    /// Whether the desktop portal watch should run.
-    pub fn is_desktop_sync(&self) -> bool {
-        self.enabled && self.source == SyncSource::Desktop
+    /// Whether the main window is actively watching the desktop light/dark portal.
+    pub fn is_window_desktop_sync(&self) -> bool {
+        self.window_sync && self.source == SyncSource::Desktop
     }
 
-    /// Mode for a given local minute of day (`0..1440`) under the configured schedule.
-    /// Supports both daytime spans (`07:00..19:00`) and overnight spans (`22:00..06:00`).
+    /// Discrete Light/Dark mode for the main UI under the configured local schedule.
     pub fn clock_mode_at(&self, now_min: u16) -> Mode {
         let now = now_min % MINUTES_PER_DAY;
         let is_day = if self.day_start < self.night_start {
@@ -249,9 +353,68 @@ impl DayNight {
         if is_day { Mode::LightGrey } else { Mode::Dark }
     }
 
-    /// Resolves the synced Day/Night mode given local minutes and the latest desktop portal answer.
-    /// Falls back to `fallback` when following the desktop and it states no preference.
-    pub fn synced_mode(&self, now_min: u16, desktop: Option<Mode>, fallback: Mode) -> Mode {
+    /// Smooth Day -> Golden Hour/Sunset -> Dusk -> Night -> Dawn cross-fade for `now_min` (`0..1440`).
+    ///
+    /// With default `07:00` / `19:00`:
+    /// - `08:00..17:30`: pure Day (`12:00` = 100% Day)
+    /// - `17:30..18:30`: smooth Day -> Sunset (`18:30` = 100% Golden Hour / Sunset)
+    /// - `18:30..20:00`: smooth Sunset -> Night (`19:15` = 50% Sunset / 50% Night Dusk)
+    /// - `20:00..05:30`: pure Night (`23:00` = 100% Night)
+    /// - `05:30..07:00`: smooth Night -> Dawn (`07:00` = peak Golden Dawn)
+    /// - `07:00..08:00`: smooth Dawn -> Day
+    pub fn solar_blend_at(&self, now_min: u16) -> SolarBlend {
+        let now = now_min % MINUTES_PER_DAY;
+        let day_len = cyclic_dist(self.day_start, self.night_start).max(1);
+        let night_len = (MINUTES_PER_DAY - day_len).max(1);
+
+        // Ramp spans shrink gracefully on very short custom schedules so Dawn and Sunset never overlap.
+        let dawn_out = 60u16.min(day_len / 4);
+        let sunset_offset = 30u16.min(day_len / 4);
+        let golden_in = 60u16.min(day_len.saturating_sub(dawn_out + sunset_offset) / 2);
+        let dusk_out = 90u16.min(night_len / 3);
+        let dawn_in = 90u16.min(night_len / 3);
+
+        // Position along the 24h cycle starting at `day_start` (`0..1440`).
+        let pos = cyclic_dist(self.day_start, now);
+        let sunset_peak = day_len.saturating_sub(sunset_offset);
+        let golden_start = sunset_peak.saturating_sub(golden_in);
+        let dusk_end = (sunset_peak + dusk_out).min(MINUTES_PER_DAY);
+        let dawn_start = MINUTES_PER_DAY.saturating_sub(dawn_in);
+
+        if pos < dawn_out && dawn_out > 0 {
+            let t = smoothstep(pos as f32 / dawn_out as f32);
+            blend_pair(SkyPhase::Sunset, SkyPhase::Day, t)
+        } else if pos < golden_start {
+            SolarBlend::fixed(SkyPhase::Day)
+        } else if pos < sunset_peak && golden_in > 0 {
+            let t = smoothstep((pos - golden_start) as f32 / golden_in as f32);
+            blend_pair(SkyPhase::Day, SkyPhase::Sunset, t)
+        } else if pos == sunset_peak {
+            SolarBlend::fixed(SkyPhase::Sunset)
+        } else if pos < dusk_end && dusk_out > 0 {
+            let t = smoothstep((pos - sunset_peak) as f32 / dusk_out as f32);
+            blend_pair(SkyPhase::Sunset, SkyPhase::Night, t)
+        } else if pos < dawn_start {
+            SolarBlend::fixed(SkyPhase::Night)
+        } else if dawn_in > 0 {
+            let t = smoothstep((pos - dawn_start) as f32 / dawn_in as f32);
+            blend_pair(SkyPhase::Night, SkyPhase::Sunset, t)
+        } else {
+            SolarBlend::fixed(SkyPhase::Night)
+        }
+    }
+
+    /// Resolves the Studio `SolarBlend` right now (smooth local sun when `studio_sky_auto`, else pinned).
+    pub fn studio_solar(&self, now_min: u16) -> SolarBlend {
+        if self.studio_sky_auto {
+            self.solar_blend_at(now_min)
+        } else {
+            SolarBlend::fixed(self.studio_manual)
+        }
+    }
+
+    /// Resolves the synced main-window `Mode` when whole-window sync is enabled.
+    pub fn synced_window_mode(&self, now_min: u16, desktop: Option<Mode>, fallback: Mode) -> Mode {
         match self.source {
             SyncSource::Clock => self.clock_mode_at(now_min),
             SyncSource::Desktop => desktop.unwrap_or(fallback),
@@ -260,24 +423,10 @@ impl DayNight {
 
     /// Resolves the initial window `Mode` at startup without flashing the wrong palette.
     pub fn initial_window_mode(&self, saved_or_desktop: Mode, now_min: u16, desktop: Option<Mode>) -> Mode {
-        if self.enabled && self.scope == SyncScope::Window {
-            self.synced_mode(now_min, desktop, saved_or_desktop)
+        if self.window_sync {
+            self.synced_window_mode(now_min, desktop, saved_or_desktop)
         } else {
             saved_or_desktop
-        }
-    }
-
-    /// Resolves the lighting `Mode` Heron Studio should render right now.
-    pub fn studio_mode(&self, window_mode: Mode, now_min: u16, desktop: Option<Mode>) -> Mode {
-        match self.scope {
-            SyncScope::Window => window_mode,
-            SyncScope::Studio => {
-                if self.enabled {
-                    self.synced_mode(now_min, desktop, window_mode)
-                } else {
-                    self.studio_manual.unwrap_or(window_mode)
-                }
-            }
         }
     }
 
@@ -291,41 +440,67 @@ impl DayNight {
         self.night_start = step_avoiding(self.night_start, delta, self.day_start);
     }
 
-    /// Plain-language status line shown at the top of the Day & Night sync section in Settings.
-    pub fn status_line(&self, window_mode: Mode, now_min: u16, desktop: Option<Mode>) -> String {
-        if !self.enabled {
-            return match self.scope {
-                SyncScope::Window => format!("Sync is stopped · staying on {}.", mode_words(window_mode)),
-                SyncScope::Studio => {
-                    let studio = self.studio_manual.unwrap_or(window_mode);
-                    format!(
-                        "Sync is stopped · wall on {}, Studio on {}.",
-                        mode_words(window_mode),
-                        day_night_words(studio)
-                    )
-                }
-            };
+    /// Plain-language status line for Studio's sky in Settings.
+    pub fn studio_status_line(&self, now_min: u16) -> String {
+        if !self.studio_sky_auto {
+            return format!("Studio sky stopped · pinned to {}.", self.studio_manual.label());
+        }
+        let blend = self.solar_blend_at(now_min);
+        format!(
+            "Local time {} · {} in Studio (smooth sun).",
+            format_minutes(now_min),
+            blend.phase_label()
+        )
+    }
+
+    /// Plain-language status line for optional whole-window Light/Dark theme sync.
+    pub fn window_status_line(&self, window_mode: Mode, now_min: u16, desktop: Option<Mode>) -> String {
+        if !self.window_sync {
+            return format!("Window theme stays on {} (manual).", mode_words(window_mode));
         }
         match self.source {
             SyncSource::Clock => {
                 let active = self.clock_mode_at(now_min);
                 let (now_label, next_label, next_at) = match active {
-                    Mode::LightGrey => ("Day", "Night", self.night_start),
-                    Mode::Dark => ("Night", "Day", self.day_start),
+                    Mode::LightGrey => ("Light grey", "Dark", self.night_start),
+                    Mode::Dark => ("Dark", "Light grey", self.day_start),
                 };
                 format!(
-                    "Local time {} · {now_label} now · switches to {next_label} at {}.",
-                    format_minutes(now_min),
+                    "Window follows clock · {now_label} now · {next_label} at {}.",
                     format_minutes(next_at)
                 )
             }
             SyncSource::Desktop => match desktop {
-                Some(pref) => format!("Following desktop · desktop prefers {}.", mode_words(pref)),
+                Some(pref) => format!("Window follows desktop · desktop prefers {}.", mode_words(pref)),
                 None => format!(
-                    "Following desktop · desktop states no preference (using {}).",
+                    "Window follows desktop · no preference set (staying on {}).",
                     mode_words(window_mode)
                 ),
             },
+        }
+    }
+}
+
+fn cyclic_dist(from: u16, to: u16) -> u16 {
+    (MINUTES_PER_DAY + (to % MINUTES_PER_DAY) - (from % MINUTES_PER_DAY)) % MINUTES_PER_DAY
+}
+
+fn smoothstep(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn blend_pair(base: SkyPhase, target: SkyPhase, alpha: f32) -> SolarBlend {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.005 {
+        SolarBlend::fixed(base)
+    } else if a >= 0.995 {
+        SolarBlend::fixed(target)
+    } else {
+        SolarBlend {
+            base,
+            overlay: Some((target, a)),
+            nightness: base.nightness() + (target.nightness() - base.nightness()) * a,
         }
     }
 }
@@ -337,6 +512,11 @@ fn step_avoiding(current: u16, delta: i16, avoid: u16) -> u16 {
     let step = |value: u16| (i32::from(value) + i32::from(delta)).rem_euclid(i32::from(MINUTES_PER_DAY)) as u16;
     let next = step(current);
     if next == avoid { step(next) } else { next }
+}
+
+/// Optional `HERON_STUDIO_TIME=HH:MM` override (for deterministic time-of-day verification shots).
+pub fn env_override_minutes() -> Option<u16> {
+    std::env::var("HERON_STUDIO_TIME").ok().and_then(|v| parse_hhmm(&v))
 }
 
 /// Minutes since local midnight (`0..1440`) for `time`, using the PC's local time zone.
@@ -359,7 +539,7 @@ pub fn format_minutes(minutes: u16) -> String {
     format!("{:02}:{:02}", m / 60, m % 60)
 }
 
-fn parse_hhmm(raw: &str) -> Option<u16> {
+pub fn parse_hhmm(raw: &str) -> Option<u16> {
     let (h, m) = raw.trim().split_once(':')?;
     let hour: u16 = h.parse().ok()?;
     let min: u16 = m.parse().ok()?;
@@ -377,21 +557,63 @@ fn mode_words(mode: Mode) -> &'static str {
     }
 }
 
-fn day_night_words(mode: Mode) -> &'static str {
-    match mode {
-        Mode::LightGrey => "Day",
-        Mode::Dark => "Night",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn solar_blend_transitions_smoothly_across_day_sunset_dusk_night_and_dawn() {
+        let s = DayNight::default(); // 07:00 Day .. 19:00 Night
+
+        // 12:00 -> pure Day
+        let noon = s.solar_blend_at(12 * 60);
+        assert_eq!(noon.base, SkyPhase::Day);
+        assert_eq!(noon.overlay, None);
+        assert_eq!(noon.nightness, 0.0);
+        assert_eq!(noon.phase_label(), "Day");
+
+        // 18:00 -> midway Day -> Sunset (Golden hour)
+        let golden = s.solar_blend_at(18 * 60);
+        assert_eq!(golden.base, SkyPhase::Day);
+        let Some((SkyPhase::Sunset, a_gold)) = golden.overlay else {
+            panic!("expected Day -> Sunset blend at 18:00, got {golden:?}");
+        };
+        assert!((a_gold - 0.5).abs() < 0.01, "18:00 alpha = {a_gold}");
+
+        // 18:30 -> peak Sunset
+        let sunset = s.solar_blend_at(18 * 60 + 30);
+        assert_eq!(sunset.base, SkyPhase::Sunset);
+        assert_eq!(sunset.overlay, None);
+        assert_eq!(sunset.phase_label(), "Sunset");
+
+        // 19:15 -> exact midpoint Dusk (50% Sunset / 50% Night)
+        let dusk = s.solar_blend_at(19 * 60 + 15);
+        assert_eq!(dusk.base, SkyPhase::Sunset);
+        let Some((SkyPhase::Night, a_dusk)) = dusk.overlay else {
+            panic!("expected Sunset -> Night blend at 19:15, got {dusk:?}");
+        };
+        assert!((a_dusk - 0.5).abs() < 0.01, "19:15 dusk alpha = {a_dusk}");
+        assert_eq!(dusk.phase_label(), "Dusk");
+
+        // 23:00 -> pure Night
+        let night = s.solar_blend_at(23 * 60);
+        assert_eq!(night.base, SkyPhase::Night);
+        assert_eq!(night.overlay, None);
+        assert_eq!(night.nightness, 1.0);
+        assert_eq!(night.phase_label(), "Night");
+
+        // 06:15 -> midpoint Dawn (50% Night -> Sunset)
+        let dawn = s.solar_blend_at(6 * 60 + 15);
+        assert_eq!(dawn.base, SkyPhase::Night);
+        let Some((SkyPhase::Sunset, a_dawn)) = dawn.overlay else {
+            panic!("expected Night -> Sunset dawn blend at 06:15, got {dawn:?}");
+        };
+        assert!((a_dawn - 0.5).abs() < 0.01, "06:15 dawn alpha = {a_dawn}");
+    }
+
+    #[test]
     fn clock_schedule_respects_exact_boundaries_and_overnight_windows() {
         let mut s = DayNight::default();
-        // Default: Day 07:00 (420) .. 19:00 (1140)
         assert_eq!(s.clock_mode_at(0), Mode::Dark);
         assert_eq!(s.clock_mode_at(6 * 60 + 59), Mode::Dark);
         assert_eq!(s.clock_mode_at(7 * 60), Mode::LightGrey);
@@ -418,16 +640,12 @@ mod tests {
             night_start: 30,
             ..DayNight::default()
         };
-        // Stepping day forward from 00:00 skips 00:30 (night_start) -> 01:00.
         s.step_day(STEP_MINUTES);
         assert_eq!(s.day_start, 60);
-        // Stepping day back from 01:00 skips 00:30 -> 00:00.
         s.step_day(-STEP_MINUTES);
         assert_eq!(s.day_start, 0);
-        // Stepping day back from 00:00 wraps to 23:30.
         s.step_day(-STEP_MINUTES);
         assert_eq!(s.day_start, 23 * 60 + 30);
-        // Stepping night back from 00:30 wraps to 00:00, then past 23:30 to 23:00.
         s.step_night(-STEP_MINUTES);
         assert_eq!(s.night_start, 0);
         s.step_night(-STEP_MINUTES);
@@ -436,90 +654,44 @@ mod tests {
     }
 
     #[test]
-    fn settings_persist_atomically_and_reject_corrupt_values() {
+    fn settings_persist_atomically_and_decouple_studio_sky_from_window_theme() {
         let folder = heron_core::test_tmp().join(format!("heron-settings-{}", std::process::id()));
         let file = folder.join("settings");
         let mut s = DayNight::at(file.clone());
-        assert!(!s.enabled);
-        assert_eq!(s.source, SyncSource::Clock);
-        assert_eq!(s.scope, SyncScope::Window);
-        assert_eq!(s.day_start, DEFAULT_DAY_START);
-        assert_eq!(s.night_start, DEFAULT_NIGHT_START);
+        // Default: Studio smoothly follows sun, main UI stays manual (never snaps unexpectedly).
+        assert!(s.studio_sky_auto);
+        assert!(!s.window_sync);
+        assert_eq!(s.initial_window_mode(Mode::Dark, 12 * 60, None), Mode::Dark);
+        assert_eq!(s.studio_solar(12 * 60).base, SkyPhase::Day);
 
-        s.enabled = true;
+        s.studio_sky_auto = false;
+        s.studio_manual = SkyPhase::Sunset;
+        s.window_sync = true;
         s.source = SyncSource::Desktop;
-        s.scope = SyncScope::Studio;
         s.day_start = 6 * 60 + 30;
         s.night_start = 20 * 60 + 30;
-        s.studio_manual = Some(Mode::LightGrey);
         s.save().unwrap();
 
         let reloaded = DayNight::at(file.clone());
-        assert!(reloaded.enabled);
+        assert!(!reloaded.studio_sky_auto);
+        assert_eq!(reloaded.studio_manual, SkyPhase::Sunset);
+        assert!(reloaded.window_sync);
         assert_eq!(reloaded.source, SyncSource::Desktop);
-        assert_eq!(reloaded.scope, SyncScope::Studio);
         assert_eq!(reloaded.day_start, 6 * 60 + 30);
         assert_eq!(reloaded.night_start, 20 * 60 + 30);
-        assert_eq!(reloaded.studio_manual, Some(Mode::LightGrey));
 
         // Corrupt / equal times fall back cleanly to valid defaults.
         fs::write(
             &file,
-            "day_night_sync=true\nsync_source=bogus\nday_start=99:99\nnight_start=07:00\n",
+            "window_sync=true\nsync_source=bogus\nday_start=99:99\nnight_start=07:00\n",
         )
         .unwrap();
         let bad = DayNight::at(file.clone());
-        assert!(bad.enabled);
+        assert!(bad.window_sync);
         assert_eq!(bad.source, SyncSource::Clock);
-        // day_start stayed 07:00 while night_start became 07:00 -> equal guard resets both.
         assert_eq!(bad.day_start, DEFAULT_DAY_START);
         assert_eq!(bad.night_start, DEFAULT_NIGHT_START);
 
         fs::remove_dir_all(folder).unwrap();
-    }
-
-    #[test]
-    fn studio_only_scope_leaves_window_mode_alone_and_drives_studio() {
-        let s = DayNight {
-            enabled: true,
-            source: SyncSource::Clock,
-            scope: SyncScope::Studio,
-            day_start: 7 * 60,
-            night_start: 19 * 60,
-            ..DayNight::default()
-        };
-        // At noon (720): window stays Dark, Studio switches to Day (LightGrey).
-        assert_eq!(s.initial_window_mode(Mode::Dark, 12 * 60, None), Mode::Dark);
-        assert_eq!(s.studio_mode(Mode::Dark, 12 * 60, None), Mode::LightGrey);
-        // At 22:00 (1320): window stays LightGrey, Studio switches to Night (Dark).
-        assert_eq!(s.initial_window_mode(Mode::LightGrey, 22 * 60, None), Mode::LightGrey);
-        assert_eq!(s.studio_mode(Mode::LightGrey, 22 * 60, None), Mode::Dark);
-    }
-
-    #[test]
-    fn status_line_describes_stopped_clock_and_desktop_states() {
-        let mut s = DayNight::default();
-        assert_eq!(
-            s.status_line(Mode::Dark, 10 * 60, None),
-            "Sync is stopped · staying on Dark."
-        );
-        s.enabled = true;
-        assert_eq!(
-            s.status_line(Mode::LightGrey, 10 * 60 + 15, None),
-            "Local time 10:15 · Day now · switches to Night at 19:00."
-        );
-        assert_eq!(
-            s.status_line(Mode::Dark, 22 * 60 + 5, None),
-            "Local time 22:05 · Night now · switches to Day at 07:00."
-        );
-        s.source = SyncSource::Desktop;
-        assert_eq!(
-            s.status_line(Mode::Dark, 22 * 60, Some(Mode::Dark)),
-            "Following desktop · desktop prefers Dark."
-        );
-        assert_eq!(
-            s.status_line(Mode::Dark, 22 * 60, None),
-            "Following desktop · desktop states no preference (using Dark)."
-        );
     }
 }

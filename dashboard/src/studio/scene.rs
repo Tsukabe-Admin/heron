@@ -21,6 +21,7 @@ use iced::{
 
 use crate::{
     look::{self, Mode},
+    settings::{SkyPhase, SolarBlend},
     studio::{
         Act, clay, overlay,
         room::{
@@ -68,7 +69,7 @@ pub struct HardwareView {
 
 /// Complete immutable frame data borrowed by the Studio `canvas::Program`.
 pub struct Scene {
-    pub mode: Mode,
+    pub solar: SolarBlend,
     pub tracking: TrackingMode,
     pub yolo_props: bool,
     pub scanlines: bool,
@@ -327,7 +328,7 @@ impl canvas::Program<Act> for Scene {
     }
 
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
-        let p = RoomPalette::of(self.mode);
+        let p = RoomPalette::of(self.solar.pixel_mode());
         let view = viewport(bounds.size());
         let hud = self.hud(&view);
         let lens = self.focused().map(|agent| (agent, overlay::Lens::of(agent, &view)));
@@ -1094,13 +1095,96 @@ fn agent_clay_foot(agent: &AgentView) -> (f32, f32) {
     (cx, fy)
 }
 
-fn draw_clay_image(frame: &mut Frame, bounds: Rectangle, handle: iced::widget::image::Handle, rotation: iced::Radians) {
+fn draw_clay_image(
+    frame: &mut Frame,
+    bounds: Rectangle,
+    handle: iced::widget::image::Handle,
+    rotation: iced::Radians,
+    opacity: f32,
+) {
     frame.draw_image(
         bounds,
         CanvasImage::new(handle)
             .filter_method(FilterMethod::Linear)
-            .rotation(rotation),
+            .rotation(rotation)
+            .opacity(opacity),
     );
+}
+
+fn draw_blended_room(frame: &mut Frame, bounds: Rectangle, solar: SolarBlend) {
+    let pack = clay::assets();
+    draw_clay_image(frame, bounds, pack.room(solar.base), iced::Radians(0.0), 1.0);
+    if let Some((over, alpha)) = solar.overlay {
+        draw_clay_image(frame, bounds, pack.room(over), iced::Radians(0.0), alpha);
+    }
+}
+
+fn draw_blended_desks_front(frame: &mut Frame, bounds: Rectangle, solar: SolarBlend) {
+    let pack = clay::assets();
+    draw_clay_image(frame, bounds, pack.desks_front(solar.base), iced::Radians(0.0), 1.0);
+    if let Some((over, alpha)) = solar.overlay {
+        draw_clay_image(frame, bounds, pack.desks_front(over), iced::Radians(0.0), alpha);
+    }
+}
+
+fn draw_blended_sprite(
+    frame: &mut Frame,
+    bounds: Rectangle,
+    kind: SpriteKind,
+    flip: bool,
+    solar: SolarBlend,
+    rotation: iced::Radians,
+) {
+    let pack = clay::assets();
+    let n = solar.nightness.clamp(0.0, 1.0);
+    if n <= 0.02 {
+        draw_clay_image(
+            frame,
+            bounds,
+            pack.sprite(kind, Mode::LightGrey).handle(flip),
+            rotation,
+            1.0,
+        );
+    } else if n >= 0.98 {
+        draw_clay_image(frame, bounds, pack.sprite(kind, Mode::Dark).handle(flip), rotation, 1.0);
+    } else {
+        // Draw opaque Day clay body first, then cross-fade Night clay lighting right over it.
+        draw_clay_image(
+            frame,
+            bounds,
+            pack.sprite(kind, Mode::LightGrey).handle(flip),
+            rotation,
+            1.0,
+        );
+        draw_clay_image(
+            frame,
+            bounds,
+            pack.sprite(kind, Mode::Dark).handle(flip),
+            rotation,
+            n * 0.88,
+        );
+    }
+}
+
+fn lerp_rgb(a: Color, b: Color, t: f32) -> Color {
+    let u = t.clamp(0.0, 1.0);
+    Color::from_rgb(a.r + (b.r - a.r) * u, a.g + (b.g - a.g) * u, a.b + (b.b - a.b) * u)
+}
+
+fn solar_matte(solar: SolarBlend) -> Color {
+    let day = color!(0xcbc6ba);
+    let sunset = color!(0x543c44);
+    let night = color!(0x0d121d);
+    let phase_col = |p: SkyPhase| match p {
+        SkyPhase::Day => day,
+        SkyPhase::Sunset => sunset,
+        SkyPhase::Night => night,
+    };
+    let base = phase_col(solar.base);
+    match solar.overlay {
+        Some((over, alpha)) => lerp_rgb(base, phase_col(over), alpha),
+        None => base,
+    }
 }
 
 fn draw_clay_shadow(
@@ -1110,16 +1194,13 @@ fn draw_clay_shadow(
     cx_vx: f32,
     fy_vx: f32,
     kind: SpriteKind,
-    night: bool,
+    nightness: f32,
 ) {
     let w_vx = clay::height_vx(kind) * 0.62;
     let h_vx = 2.6;
-    let alpha = if night { 0.42 } else { 0.24 };
-    let col = if night {
-        color!(0x070b14).scale_alpha(alpha)
-    } else {
-        color!(0x181410).scale_alpha(alpha)
-    };
+    let n = nightness.clamp(0.0, 1.0);
+    let alpha = 0.22 + 0.20 * n;
+    let col = lerp_rgb(color!(0x1c1610), color!(0x070b14), n).scale_alpha(alpha);
     let rect = Rectangle::new(
         Point::new(
             origin.x + (cx_vx - w_vx * 0.5) * scale,
@@ -1130,7 +1211,6 @@ fn draw_clay_shadow(
     let oval = Path::rounded_rectangle(rect.position(), rect.size(), (h_vx * 0.5 * scale).into());
     frame.fill(&oval, col);
 }
-
 fn draw_clay_crt(frame: &mut Frame, desk_idx: usize, agent: Option<&AgentView>, tick: u64, origin: Point, scale: f32) {
     let (sx, sy, sw, sh) = clay::CRT_SCREENS[desk_idx % clay::CRT_SCREENS.len()];
     let active = agent.is_some_and(|a| matches!(a.activity, Activity::Working | Activity::Thinking));
@@ -1269,7 +1349,6 @@ fn draw_clay_rack_leds(frame: &mut Frame, hardware: &HardwareView, tick: u64, or
 
 impl ClayLayer {
     fn draw_sprites_slice(&self, frame: &mut Frame, origin: Point, scale: f32, front_only: bool) {
-        let pack = clay::assets();
         let mut visible: Vec<(f32, &AgentView)> = self
             .scene
             .agents
@@ -1285,12 +1364,12 @@ impl ClayLayer {
             })
             .collect();
         visible.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mode = self.scene.solar.pixel_mode();
         for (_, agent) in visible {
             let (cx, fy) = agent_clay_foot(agent);
             let (bob, rot) = clay::motion(agent.pose, agent.clock);
-            let rect = clay::sprite_rect(agent.sprite, self.scene.mode, origin, scale, cx, fy, bob);
-            let handle = pack.sprite(agent.sprite, self.scene.mode).handle(agent.flip);
-            draw_clay_image(frame, rect, handle, rot);
+            let rect = clay::sprite_rect(agent.sprite, mode, origin, scale, cx, fy, bob);
+            draw_blended_sprite(frame, rect, agent.sprite, agent.flip, self.scene.solar, rot);
         }
     }
 
@@ -1298,21 +1377,18 @@ impl ClayLayer {
         if self.scene.hardware.local_label.is_none() {
             return;
         }
-        let pack = clay::assets();
         let (bob, rot) = clay::motion(Pose::Working, self.scene.tick);
         let rect = clay::sprite_rect(
             SpriteKind::Local,
-            self.scene.mode,
+            self.scene.solar.pixel_mode(),
             origin,
             scale,
             clay::LLAMA_FOOT.0,
             clay::LLAMA_FOOT.1,
             bob,
         );
-        let handle = pack.sprite(SpriteKind::Local, self.scene.mode).handle(false);
-        draw_clay_image(frame, rect, handle, rot);
+        draw_blended_sprite(frame, rect, SpriteKind::Local, false, self.scene.solar, rot);
     }
-
     fn draw_crts_range(&self, frame: &mut Frame, desks: std::ops::Range<usize>, origin: Point, scale: f32) {
         for desk in desks {
             let occupant = self.scene.agents.iter().find(|a| a.desk == desk);
@@ -1343,7 +1419,8 @@ impl canvas::Program<Act> for ClayLayer {
     }
 
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
-        let p = RoomPalette::of(self.scene.mode);
+        let solar = self.scene.solar;
+        let p = RoomPalette::of(solar.pixel_mode());
         let view = viewport(bounds.size());
         let hud = self.scene.hud(&view);
         let lens = self
@@ -1351,17 +1428,13 @@ impl canvas::Program<Act> for ClayLayer {
             .focused()
             .map(|agent| (agent, overlay::Lens::of(agent, &view)));
         let room_bounds = Rectangle::new(view.origin, Size::new(VW * view.scale, VH * view.scale));
-        let pack = clay::assets();
 
         match self.pass {
             ClayPass::Backdrop => {
                 let mut bg = Frame::new(renderer, bounds.size());
-                let matte = if p.night { color!(0x0d121d) } else { color!(0xcbc6ba) };
-                bg.fill_rectangle(Point::ORIGIN, bounds.size(), matte);
+                bg.fill_rectangle(Point::ORIGIN, bounds.size(), solar_matte(solar));
                 let mut room_f = Frame::new(renderer, bounds.size());
-                room_f.with_clip(view.rect, |f| {
-                    draw_clay_image(f, room_bounds, pack.room(self.scene.mode), iced::Radians(0.0));
-                });
+                room_f.with_clip(view.rect, |f| draw_blended_room(f, room_bounds, solar));
                 vec![bg.into_geometry(), room_f.into_geometry()]
             }
             ClayPass::BackFx => {
@@ -1372,7 +1445,7 @@ impl canvas::Program<Act> for ClayLayer {
                     for agent in self.scene.agents.iter().filter(|a| !a.stepped_out) {
                         if agent_feet_depth(agent) < clay::FRONT_DEPTH_CUTOFF {
                             let (cx, fy) = agent_clay_foot(agent);
-                            draw_clay_shadow(f, view.origin, view.scale, cx, fy, agent.sprite, p.night);
+                            draw_clay_shadow(f, view.origin, view.scale, cx, fy, agent.sprite, solar.nightness);
                         }
                     }
                 });
@@ -1382,7 +1455,7 @@ impl canvas::Program<Act> for ClayLayer {
                 let mut cast = Frame::new(renderer, bounds.size());
                 cast.with_clip(view.rect, |f| {
                     self.draw_sprites_slice(f, view.origin, view.scale, false);
-                    draw_clay_image(f, room_bounds, pack.desks_front(self.scene.mode), iced::Radians(0.0));
+                    draw_blended_desks_front(f, room_bounds, solar);
                 });
                 vec![cast.into_geometry()]
             }
@@ -1393,7 +1466,7 @@ impl canvas::Program<Act> for ClayLayer {
                     for agent in self.scene.agents.iter().filter(|a| !a.stepped_out) {
                         if agent_feet_depth(agent) >= clay::FRONT_DEPTH_CUTOFF {
                             let (cx, fy) = agent_clay_foot(agent);
-                            draw_clay_shadow(f, view.origin, view.scale, cx, fy, agent.sprite, p.night);
+                            draw_clay_shadow(f, view.origin, view.scale, cx, fy, agent.sprite, solar.nightness);
                         }
                     }
                     if self.scene.hardware.local_label.is_some() {
@@ -1404,7 +1477,7 @@ impl canvas::Program<Act> for ClayLayer {
                             clay::LLAMA_FOOT.0,
                             clay::LLAMA_FOOT.1,
                             SpriteKind::Local,
-                            p.night,
+                            solar.nightness,
                         );
                     }
                 });
@@ -1457,9 +1530,9 @@ impl canvas::Program<Act> for ClayLayer {
                 pic.with_clip(lens.body, |f| {
                     let origin = lens.origin();
                     let z_bounds = Rectangle::new(origin, Size::new(VW * lens.zoom, VH * lens.zoom));
-                    draw_clay_image(f, z_bounds, pack.room(self.scene.mode), iced::Radians(0.0));
+                    draw_blended_room(f, z_bounds, solar);
                     self.draw_sprites_slice(f, origin, lens.zoom, false);
-                    draw_clay_image(f, z_bounds, pack.desks_front(self.scene.mode), iced::Radians(0.0));
+                    draw_blended_desks_front(f, z_bounds, solar);
                     self.draw_sprites_slice(f, origin, lens.zoom, true);
                     self.draw_llama(f, origin, lens.zoom);
                 });
@@ -1520,7 +1593,7 @@ impl<Message> canvas::Program<Message> for Portrait {
                 Point::new((bounds.width - w) * 0.5, (bounds.height - h) * 0.5 + bob_px),
                 Size::new(w, h),
             );
-            draw_clay_image(&mut frame, rect, spr.handle(false), rot);
+            draw_clay_image(&mut frame, rect, spr.handle(false), rot, 1.0);
             return vec![frame.into_geometry()];
         }
         let (scale, oy) = if self.pose.overhead() {
@@ -1645,7 +1718,7 @@ mod tests {
         let a2 = agent_view("a2", 2, seat2.0, seat2.1, Activity::Working);
         let a3 = agent_view("a3", 3, room::RIGHT_X, 140.0, Activity::Waiting);
         let mut scene = Scene {
-            mode: Mode::Dark,
+            solar: SolarBlend::fixed(SkyPhase::Night),
             tracking: TrackingMode::All,
             yolo_props: false,
             scanlines: false,

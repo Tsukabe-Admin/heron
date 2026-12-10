@@ -582,6 +582,8 @@ pub struct App {
     desktop_probe: fn() -> Option<Mode>,
     /// Converts `SystemTime` to local minutes since midnight (swappable in tests).
     clock_minutes: fn(SystemTime) -> u16,
+    /// Optional `HERON_STUDIO_TIME=HH:MM` override (for deterministic time-of-day verification shots).
+    time_override: Option<u16>,
 }
 
 /// Function that starts an agent: its id, and a note when its changes count since the last commit.
@@ -751,6 +753,7 @@ impl App {
             save_look: false,
             desktop_probe: || None,
             clock_minutes: crate::settings::local_minutes,
+            time_override: None,
         }
     }
 
@@ -785,6 +788,7 @@ impl App {
         self.studio = studio::sim::State::load();
         self.save_look = true;
         self.desktop_probe = look::desktop;
+        self.time_override = crate::settings::env_override_minutes();
         self
     }
 
@@ -799,8 +803,8 @@ impl App {
             Message::Look(mode) => {
                 self.mode = mode;
                 self.persist_look();
-                if self.day_night.enabled && self.day_night.scope == crate::settings::SyncScope::Window {
-                    self.day_night.enabled = false;
+                if self.day_night.window_sync {
+                    self.day_night.window_sync = false;
                     self.persist_day_night();
                 }
                 Task::none()
@@ -808,10 +812,10 @@ impl App {
             Message::Settings(act) => self.settings_act(act),
             Message::DaySyncTick => {
                 self.now = SystemTime::now();
-                if self.day_night.is_clock_sync() {
+                if self.day_night.is_window_clock_sync() {
                     self.apply_day_night();
                     Task::none()
-                } else if self.day_night.is_desktop_sync() {
+                } else if self.day_night.is_window_desktop_sync() {
                     self.probe_desktop_mode()
                 } else {
                     Task::none()
@@ -834,7 +838,7 @@ impl App {
                 if focused && let Some(Open::Thing(id)) = &self.open {
                     self.unseen.remove(id);
                 }
-                if focused && self.day_night.is_desktop_sync() {
+                if focused && self.day_night.is_window_desktop_sync() {
                     self.probe_desktop_mode()
                 } else {
                     Task::none()
@@ -992,7 +996,7 @@ impl App {
                 Task::none()
             }
             Message::Tick => {
-                if self.day_night.is_clock_sync() {
+                if self.day_night.is_window_clock_sync() {
                     self.now = SystemTime::now();
                     self.apply_day_night();
                 }
@@ -1911,7 +1915,7 @@ impl App {
             Some(Open::Thing(_)) => tasks.push(self.refresh_tern_typing()),
             _ => {}
         }
-        if self.day_night.is_desktop_sync() && self.desktop_last.is_none() {
+        if self.day_night.is_window_desktop_sync() && self.desktop_last.is_none() {
             tasks.push(self.probe_desktop_mode());
         }
         Task::batch(tasks)
@@ -1996,12 +2000,12 @@ impl App {
             self.clock_period()
                 .map(|millis| Subscription::run_with(millis, every).map(|()| Message::Tick)),
         );
-        if self.day_night.is_clock_sync() {
+        if self.day_night.is_window_clock_sync() || (self.open == Some(Open::Studio) && self.day_night.studio_sky_auto)
+        {
             all.push(Subscription::run_with(SYNC_CLOCK_MS, every).map(|()| Message::DaySyncTick));
-        } else if self.day_night.is_desktop_sync() {
+        } else if self.day_night.is_window_desktop_sync() {
             all.push(Subscription::run_with(SYNC_DESKTOP_MS, every).map(|()| Message::DaySyncTick));
         }
-        // Only while something is in use: the window is still otherwise.
         if self.blinking() {
             all.push(Subscription::run_with(BLINK_MILLIS, every).map(|()| Message::Blink));
         }
@@ -2872,28 +2876,22 @@ impl App {
             studio::Act::Style(style) => self.studio.set_style(style),
             studio::Act::ToggleYoloProps => self.studio.toggle_yolo_props(),
             studio::Act::ToggleScanlines => self.studio.toggle_scanlines(),
-            studio::Act::SetLighting(mode) => match self.day_night.scope {
-                crate::settings::SyncScope::Window => {
-                    self.mode = mode;
-                    self.persist_look();
-                    if self.day_night.enabled {
-                        self.day_night.enabled = false;
-                        self.persist_day_night();
-                    }
-                }
-                crate::settings::SyncScope::Studio => {
-                    self.day_night.enabled = false;
-                    self.day_night.studio_manual = Some(mode);
-                    self.persist_day_night();
-                }
-            },
+            studio::Act::SetSky(phase) => {
+                self.day_night.studio_sky_auto = false;
+                self.day_night.studio_manual = phase;
+                self.persist_day_night();
+            }
         }
     }
 
-    /// Current lighting mode for Heron Studio (equals `self.mode` unless Studio-only sync is active).
-    fn studio_mode(&self) -> Mode {
-        self.day_night
-            .studio_mode(self.mode, (self.clock_minutes)(self.now), self.desktop_last)
+    /// Current local minutes since midnight (`0..1440`), honouring any `HERON_STUDIO_TIME` override.
+    pub(super) fn current_minutes(&self) -> u16 {
+        self.time_override.unwrap_or_else(|| (self.clock_minutes)(self.now))
+    }
+
+    /// Smooth Day -> Sunset -> Dusk -> Night lighting blend for Heron Studio right now.
+    fn studio_solar(&self) -> crate::settings::SolarBlend {
+        self.day_night.studio_solar(self.current_minutes())
     }
 
     fn persist_look(&self) {
@@ -2915,46 +2913,47 @@ impl App {
     }
 
     fn apply_day_night(&mut self) {
-        if self.day_night.enabled && self.day_night.scope == crate::settings::SyncScope::Window {
+        if self.day_night.window_sync {
             self.mode = self
                 .day_night
-                .synced_mode((self.clock_minutes)(self.now), self.desktop_last, self.mode);
+                .synced_window_mode(self.current_minutes(), self.desktop_last, self.mode);
         }
     }
 
     fn settings_act(&mut self, act: crate::settings::Act) -> Task<Message> {
-        use crate::settings::{Act, SyncScope, SyncSource};
+        use crate::settings::{Act, SyncSource};
         let mut probe_desktop = false;
         match act {
-            Act::ToggleSync => {
-                let next = !self.day_night.enabled;
-                return self.settings_act(Act::SetEnabled(next));
+            Act::ToggleWindowSync => {
+                let next = !self.day_night.window_sync;
+                return self.settings_act(Act::SetWindowSync(next));
             }
-            Act::SetEnabled(on) => {
+            Act::SetWindowSync(on) => {
+                self.day_night.window_sync = on;
                 if on {
-                    self.day_night.enabled = true;
-                    self.day_night.studio_manual = None;
                     self.apply_day_night();
                     probe_desktop = self.day_night.source == SyncSource::Desktop;
-                } else {
-                    if self.day_night.scope == SyncScope::Studio {
-                        self.day_night.studio_manual = Some(self.studio_mode());
-                    }
-                    self.day_night.enabled = false;
                 }
             }
-            Act::SetSource(source) => {
+            Act::SetWindowSource(source) => {
                 self.day_night.source = source;
-                self.day_night.enabled = true;
-                self.day_night.studio_manual = None;
+                self.day_night.window_sync = true;
                 self.apply_day_night();
                 probe_desktop = source == SyncSource::Desktop;
             }
-            Act::SetScope(scope) => {
-                self.day_night.scope = scope;
-                self.day_night.studio_manual = None;
-                self.apply_day_night();
-                probe_desktop = self.day_night.is_desktop_sync();
+            Act::ToggleStudioSky => {
+                let next = !self.day_night.studio_sky_auto;
+                return self.settings_act(Act::SetStudioSkyAuto(next));
+            }
+            Act::SetStudioSkyAuto(on) => {
+                if !on && self.day_night.studio_sky_auto {
+                    self.day_night.studio_manual = self.studio_solar().nearest_phase();
+                }
+                self.day_night.studio_sky_auto = on;
+            }
+            Act::SetStudioSkyManual(phase) => {
+                self.day_night.studio_sky_auto = false;
+                self.day_night.studio_manual = phase;
             }
             Act::StepDay(delta) => {
                 self.day_night.step_day(delta);
@@ -2976,8 +2975,8 @@ impl App {
     fn studio_page(&self, size: Size) -> Element<'_, Message> {
         studio::view(
             &self.studio,
-            self.studio_mode(),
-            self.day_night.enabled,
+            self.studio_solar(),
+            self.day_night.studio_sky_auto,
             self.things(),
             &self.seen,
             |item, ask| self.headline(item, ask),
@@ -5058,8 +5057,8 @@ impl App {
             .collect();
         mode_buttons.push(toggle(
             "Auto",
-            self.day_night.enabled,
-            Message::Settings(crate::settings::Act::ToggleSync),
+            self.day_night.window_sync,
+            Message::Settings(crate::settings::Act::ToggleWindowSync),
         ));
         let controls = row![
             Row::with_children(switches).spacing(look::S8),
@@ -10045,9 +10044,49 @@ mod resting_tests {
     }
 
     #[test]
-    fn day_night_clock_sync_switches_automatically_and_can_be_stopped() {
+    fn studio_sky_crossfades_naturally_without_snapping_the_main_window_theme() {
+        let mut app = App::new(None, Mode::Dark);
+        // Noon: Studio sky follows the local sun (Day), while the main window stays Dark!
+        app.clock_minutes = |_| 12 * 60;
+        assert!(app.day_night.studio_sky_auto);
+        assert!(!app.day_night.window_sync);
+        assert_eq!(app.mode, Mode::Dark);
+        assert_eq!(app.studio_solar().base, crate::settings::SkyPhase::Day);
+
+        // 18:30 -> Golden Hour / Sunset; 19:15 -> 50% Sunset / 50% Night Dusk; 23:00 -> Night.
+        app.clock_minutes = |_| 18 * 60 + 30;
+        assert_eq!(app.studio_solar().base, crate::settings::SkyPhase::Sunset);
+        assert_eq!(app.studio_solar().overlay, None);
+        app.clock_minutes = |_| 19 * 60 + 15;
+        assert_eq!(app.studio_solar().base, crate::settings::SkyPhase::Sunset);
+        assert!(matches!(
+            app.studio_solar().overlay,
+            Some((crate::settings::SkyPhase::Night, a)) if (a - 0.5).abs() < 0.01
+        ));
+        // Main UI STILL stayed calmly on Dark the entire time!
+        assert_eq!(app.mode, Mode::Dark);
+
+        // Inside Studio, clicking the sky pill pins manual sky and stops auto sky sync.
+        let _ = app.update(Message::Open(Open::Studio));
+        let cycle = clicks(&app, "Dusk");
+        assert!(matches!(
+            &cycle[..],
+            [Message::Studio(studio::Act::SetSky(crate::settings::SkyPhase::Night))]
+        ));
+        feed(&mut app, cycle);
+        assert!(!app.day_night.studio_sky_auto);
+        assert_eq!(app.studio_solar().base, crate::settings::SkyPhase::Night);
+
+        // Clicking "Auto" in Studio resumes smooth solar sync immediately.
+        let auto = clicks(&app, "Auto");
+        feed(&mut app, auto);
+        assert!(app.day_night.studio_sky_auto);
+        assert_eq!(app.studio_solar().phase_label(), "Dusk");
+    }
+
+    #[test]
+    fn opt_in_window_sync_switches_automatically_and_can_be_stopped() {
         let mut app = App::new(None, Mode::LightGrey);
-        // Start at 22:00 (Night under default 07:00..19:00 schedule).
         app.clock_minutes = |_| 22 * 60;
 
         // Open Settings via the top-line button.
@@ -10055,26 +10094,16 @@ mod resting_tests {
         assert!(matches!(&open[..], [Message::Open(Open::Settings)]));
         feed(&mut app, open);
         assert_eq!(app.open, Some(Open::Settings));
-        assert!(shows(&app, "Sync is stopped · staying on Light grey."));
+        assert!(shows(&app, "Window theme stays on Light grey (manual)."));
 
-        // Turn on Time of day sync -> immediately switches window to Dark (Night).
+        // Opt into Window sync -> Time of day switches window to Dark (22:00).
         let enable = clicks(&app, "Time of day");
         feed(&mut app, enable);
-        assert!(app.day_night.enabled);
+        assert!(app.day_night.window_sync);
         assert_eq!(app.mode, Mode::Dark);
-        assert!(shows(&app, "Local time 22:00 · Night now · switches to Day at 07:00."));
 
         // Advance clock to 07:00 and send a sync tick -> switches automatically to LightGrey.
         app.clock_minutes = |_| 7 * 60;
-        let _ = app.update(Message::DaySyncTick);
-        assert_eq!(app.mode, Mode::LightGrey);
-        assert_eq!(app.studio_mode(), Mode::LightGrey);
-
-        // Stop sync via the "Stop sync" button -> clock advancing to 21:00 must NOT flip the mode.
-        let stop = clicks(&app, "Stop sync");
-        feed(&mut app, stop);
-        assert!(!app.day_night.enabled);
-        app.clock_minutes = |_| 21 * 60;
         let _ = app.update(Message::DaySyncTick);
         assert_eq!(app.mode, Mode::LightGrey);
 
@@ -10082,20 +10111,26 @@ mod resting_tests {
         let _ = app.update(Message::Uninspect);
         assert_eq!(app.open, None);
 
-        // Re-enable via footer "Auto" pill -> snaps immediately to Dark (21:00).
-        let resume = clicks(&app, "Auto");
+        // Wall footer "Auto" stops window sync -> advancing to 21:00 leaves LightGrey untouched.
+        let stop = clicks(&app, "Auto");
         assert!(matches!(
-            &resume[..],
-            [Message::Settings(crate::settings::Act::ToggleSync)]
+            &stop[..],
+            [Message::Settings(crate::settings::Act::ToggleWindowSync)]
         ));
-        feed(&mut app, resume);
-        assert!(app.day_night.enabled);
-        assert_eq!(app.mode, Mode::Dark);
+        feed(&mut app, stop);
+        assert!(!app.day_night.window_sync);
+        app.clock_minutes = |_| 21 * 60;
+        let _ = app.update(Message::DaySyncTick);
+        assert_eq!(app.mode, Mode::LightGrey);
 
-        // Manually picking "Light grey" stops whole-window sync so it won't fight the user.
+        // Re-enabling via footer "Auto" snaps to Dark; manually clicking "Light grey" stops sync.
+        let resume = clicks(&app, "Auto");
+        feed(&mut app, resume);
+        assert!(app.day_night.window_sync);
+        assert_eq!(app.mode, Mode::Dark);
         let _ = app.update(Message::Look(Mode::LightGrey));
         assert_eq!(app.mode, Mode::LightGrey);
-        assert!(!app.day_night.enabled);
+        assert!(!app.day_night.window_sync);
     }
 
     #[test]
@@ -10103,83 +10138,46 @@ mod resting_tests {
         let mut app = App::new(Some(Open::Settings), Mode::LightGrey);
         app.desktop_probe = || Some(Mode::Dark);
 
-        // Enable Follow desktop theme -> triggers async probe and switches to Dark.
-        let task = app.update(Message::Settings(crate::settings::Act::SetSource(
+        let task = app.update(Message::Settings(crate::settings::Act::SetWindowSource(
             crate::settings::SyncSource::Desktop,
         )));
         let msgs = outputs(task);
         assert!(matches!(&msgs[..], [Message::DesktopMode(Some(Mode::Dark))]));
         feed(&mut app, msgs);
         assert_eq!(app.mode, Mode::Dark);
-        assert!(shows(&app, "Following desktop · desktop prefers Dark."));
+        assert!(shows(&app, "Window follows desktop · desktop prefers Dark."));
 
-        // Desktop flips to Light grey -> regaining window focus updates Heron.
         app.desktop_probe = || Some(Mode::LightGrey);
         let focus_msgs = outputs(app.update(Message::Focus(true)));
         feed(&mut app, focus_msgs);
         assert_eq!(app.mode, Mode::LightGrey);
 
-        // Stopping sync prevents Focus / DaySyncTick from querying the desktop again.
-        let _ = app.update(Message::Settings(crate::settings::Act::SetEnabled(false)));
+        let _ = app.update(Message::Settings(crate::settings::Act::SetWindowSync(false)));
         assert_eq!(app.update(Message::Focus(true)).units(), 0);
         assert_eq!(app.update(Message::DaySyncTick).units(), 0);
-    }
-
-    #[test]
-    fn studio_only_sync_keeps_wall_manual_and_lets_studio_override_without_changing_wall() {
-        let mut app = App::new(Some(Open::Settings), Mode::Dark);
-        // Noon -> Day (LightGrey) for synced surface.
-        app.clock_minutes = |_| 12 * 60;
-        let _ = app.update(Message::Settings(crate::settings::Act::SetScope(
-            crate::settings::SyncScope::Studio,
-        )));
-        let _ = app.update(Message::Settings(crate::settings::Act::SetEnabled(true)));
-
-        // Wall stays Dark; Studio switches to Day (LightGrey).
-        assert_eq!(app.mode, Mode::Dark);
-        assert_eq!(app.studio_mode(), Mode::LightGrey);
-
-        // Manually toggling wall to LightGrey keeps Studio-only sync running.
-        let _ = app.update(Message::Look(Mode::LightGrey));
-        assert!(app.day_night.enabled);
-        app.clock_minutes = |_| 23 * 60;
-        let _ = app.update(Message::DaySyncTick);
-        assert_eq!(app.mode, Mode::LightGrey);
-        assert_eq!(app.studio_mode(), Mode::Dark);
-
-        // Inside Studio, clicking "Day" stops Studio sync and switches Studio to Day, leaving Wall untouched.
-        let _ = app.update(Message::Open(Open::Studio));
-        let to_day = clicks(&app, "Day");
-        assert!(matches!(
-            &to_day[..],
-            [Message::Studio(studio::Act::SetLighting(Mode::LightGrey))]
-        ));
-        feed(&mut app, to_day);
-        assert!(!app.day_night.enabled);
-        assert_eq!(app.studio_mode(), Mode::LightGrey);
-        assert_eq!(app.mode, Mode::LightGrey);
-
-        // Clicking "Auto" in Studio resumes sync immediately -> snaps Studio back to Night (23:00).
-        let auto = clicks(&app, "Auto");
-        feed(&mut app, auto);
-        assert!(app.day_night.enabled);
-        assert_eq!(app.studio_mode(), Mode::Dark);
     }
 
     #[test]
     fn settings_view_wires_schedule_steppers_alerts_and_studio_toggles() {
         let mut app = App::new(Some(Open::Settings), Mode::Dark);
         app.clock_minutes = |_| 19 * 60;
-        let _ = app.update(Message::Settings(crate::settings::Act::SetEnabled(true)));
+        let _ = app.update(Message::Settings(crate::settings::Act::SetWindowSync(true)));
         assert_eq!(app.mode, Mode::Dark);
 
-        // Moving Night start later (19:00 -> 19:30) turns 19:00 into Day immediately.
+        // Moving Night start later (19:00 -> 19:30) turns 19:00 into LightGrey immediately.
         let _ = app.update(Message::Settings(crate::settings::Act::StepNight(
             crate::settings::STEP_MINUTES,
         )));
         assert_eq!(app.day_night.night_start, 19 * 60 + 30);
         assert_eq!(app.mode, Mode::LightGrey);
         assert!(shows(&app, "19:30"));
+
+        // Stopping Studio sky pins Sunset cleanly without touching the window theme.
+        let sunset = clicks(&app, "Sunset");
+        feed(&mut app, sunset);
+        assert!(!app.day_night.studio_sky_auto);
+        assert_eq!(app.day_night.studio_manual, crate::settings::SkyPhase::Sunset);
+        assert_eq!(app.mode, Mode::LightGrey);
 
         // Alerts & Studio checkboxes in Settings update the shared state.
         assert!(app.switches.is_on(Switch::Notify));

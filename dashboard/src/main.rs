@@ -89,16 +89,14 @@ fn main() -> iced::Result {
         [] => (None, None),
     };
     let day_night = settings::DayNight::load();
-    let desktop_pref = if day_night.is_desktop_sync() {
+    let desktop_pref = if day_night.is_window_desktop_sync() {
         look::desktop()
     } else {
         None
     };
-    let mode = day_night.initial_window_mode(
-        look::Mode::at_start(),
-        settings::local_minutes(std::time::SystemTime::now()),
-        desktop_pref,
-    );
+    let start_min =
+        settings::env_override_minutes().unwrap_or_else(|| settings::local_minutes(std::time::SystemTime::now()));
+    let mode = day_night.initial_window_mode(look::Mode::at_start(), start_min, desktop_pref);
     iced::application(
         move || {
             let app = app::App::new(open.clone(), mode).remembering(folds::Folds::load(), accepted::Accepted::load());
