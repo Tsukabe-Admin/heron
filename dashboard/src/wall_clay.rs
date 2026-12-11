@@ -347,6 +347,358 @@ pub fn monitor_card<'a, Message: Clone + 'a>(
         .into()
 }
 
+/// Canvas layer drawing the 70s/80s/90s broadcast CRT monitor recess, deep Sony-PVM bezel, and
+/// pure `#121823` dark phosphor CRT tube glass underneath the scrollable modal content.
+struct ModalCrtBezel {
+    of: Square,
+    mode: Mode,
+}
+
+impl<Message> canvas::Program<Message> for ModalCrtBezel {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let w = bounds.width.round().max(48.0);
+        let h = bounds.height.round().max(48.0);
+        let face = self.of.ground(self.mode.palette());
+        let mix = |a: Color, b: Color, t: f32| {
+            Color::from_rgb(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t)
+        };
+
+        // 1. Sculpted outer clay molding recess (top-left cast shadow, bottom-right warm catch-light)
+        frame.fill(
+            &canvas::Path::rounded_rectangle(Point::ORIGIN, Size::new(w, h), 22.0.into()),
+            mix(face, Color::WHITE, 0.34),
+        );
+        frame.fill(
+            &canvas::Path::rounded_rectangle(Point::ORIGIN, Size::new(w - 1.5, h - 2.0), 21.0.into()),
+            mix(face, Color::BLACK, 0.50),
+        );
+        // 2. Deep charcoal-black broadcast CRT mask collar (`#0b0f17`, stepped inward like a Sony PVM)
+        frame.fill(
+            &canvas::Path::rounded_rectangle(Point::new(3.0, 4.0), Size::new(w - 6.0, h - 7.0), 19.0.into()),
+            CRT_TOP_SHADOW,
+        );
+        // 3. Molded inner tube flange catching subtle cool phosphor reflection
+        frame.fill(
+            &canvas::Path::rounded_rectangle(Point::new(7.0, 8.0), Size::new(w - 14.0, h - 15.0), 17.0.into()),
+            color!(0x1b2434),
+        );
+        // 4. Flat matte dark phosphor CRT glass (`#121823`, curved 70s/80s/90s tube corners)
+        let gx = 9.0;
+        let gy = 10.0;
+        let gw = (w - 18.0).max(16.0);
+        let gh = (h - 19.0).max(16.0);
+        frame.fill(
+            &canvas::Path::rounded_rectangle(Point::new(gx, gy), Size::new(gw, gh), 16.0.into()),
+            CRT_SCREEN,
+        );
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Transparent CRT glass optical overlay rendered ABOVE the scrollable content inside the CRT tube
+/// (zero mouse capture so every button, input, and scroll gesture passes straight through):
+/// draws curved-tube inner perimeter vignette, top-left glass dome glare, delicate CRT scanlines,
+/// and 70s/80s/90s CCTV viewfinder reticle brackets + safe-frame ticks.
+struct ModalCrtGlass {
+    of: Square,
+    active: bool,
+}
+
+impl<Message> canvas::Program<Message> for ModalCrtGlass {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let w = bounds.width.round().max(48.0);
+        let h = bounds.height.round().max(48.0);
+        let gx = 9.0;
+        let gy = 10.0;
+        let gw = (w - 18.0).max(16.0);
+        let gh = (h - 19.0).max(16.0);
+
+        // 1. Curved CRT glass perimeter shading (multi-step radial vignette simulating a convex tube)
+        for (inset, width, rad, alpha) in [
+            (1.5_f32, 6.0_f32, 15.0_f32, 0.50_f32),
+            (5.5, 9.0, 13.0, 0.24),
+            (10.5, 11.0, 10.0, 0.10),
+            (16.0, 12.0, 8.0, 0.04),
+        ] {
+            frame.stroke(
+                &canvas::Path::rounded_rectangle(
+                    Point::new(gx + inset, gy + inset),
+                    Size::new((gw - 2.0 * inset).max(8.0), (gh - 2.0 * inset).max(8.0)),
+                    rad.into(),
+                ),
+                canvas::Stroke::default()
+                    .with_color(Color::from_rgba(0.0, 0.0, 0.0, alpha))
+                    .with_width(width),
+            );
+        }
+
+        // 2. Curved CRT upper-left tube highlight arc (subtle studio reflection on glass dome)
+        frame.fill(
+            &canvas::Path::rounded_rectangle(
+                Point::new(gx + 18.0, gy + 4.5),
+                Size::new((gw * 0.34).min(210.0), 3.0),
+                1.5.into(),
+            ),
+            Color::from_rgba(0.92, 0.96, 1.0, 0.13),
+        );
+        frame.fill(
+            &canvas::Path::rounded_rectangle(
+                Point::new(gx + 4.5, gy + 18.0),
+                Size::new(2.5, (gh * 0.20).min(104.0)),
+                1.25.into(),
+            ),
+            Color::from_rgba(0.92, 0.96, 1.0, 0.09),
+        );
+
+        // 3. Subtle 1 px horizontal CRT scanlines over the entire phosphor glass + content
+        // (gentle 8% dark band every 3 px — unmistakably retro CRT while preserving >= 13:1 contrast)
+        let scanline = Color::from_rgba(0.0, 0.0, 0.0, 0.08);
+        let mut sy = gy + 3.0;
+        while sy < gy + gh - 3.0 {
+            frame.fill_rectangle(Point::new(gx + 4.0, sy), Size::new(gw - 8.0, 1.0), scanline);
+            sy += 3.0;
+        }
+
+        // 4. Broadcast CCTV corner viewfinder brackets + mid-edge calibration tick marks
+        let accent = crt_accent(self.of);
+        let reticle = canvas::Stroke::default()
+            .with_color(accent.scale_alpha(if self.active { 0.85 } else { 0.50 }))
+            .with_width(1.5);
+        let m = 7.0;
+        let l = 10.0;
+        let corners = [
+            (
+                Point::new(gx + m, gy + m + l),
+                Point::new(gx + m, gy + m),
+                Point::new(gx + m + l, gy + m),
+            ),
+            (
+                Point::new(gx + gw - m - l, gy + m),
+                Point::new(gx + gw - m, gy + m),
+                Point::new(gx + gw - m, gy + m + l),
+            ),
+            (
+                Point::new(gx + m, gy + gh - m - l),
+                Point::new(gx + m, gy + gh - m),
+                Point::new(gx + m + l, gy + gh - m),
+            ),
+            (
+                Point::new(gx + gw - m - l, gy + gh - m),
+                Point::new(gx + gw - m, gy + gh - m),
+                Point::new(gx + gw - m, gy + gh - m - l),
+            ),
+        ];
+        for (a, b, c) in corners {
+            let mut path = canvas::path::Builder::new();
+            path.move_to(a);
+            path.line_to(b);
+            path.line_to(c);
+            frame.stroke(&path.build(), reticle);
+        }
+        // Faint broadcast safe-frame tick marks centered on top & bottom edges
+        let tick = canvas::Stroke::default()
+            .with_color(accent.scale_alpha(0.32))
+            .with_width(1.0);
+        let cx = (gx + gw * 0.5).round();
+        for (y0, y1) in [(gy + m, gy + m + 5.0), (gy + gh - m - 5.0, gy + gh - m)] {
+            let mut p = canvas::path::Builder::new();
+            p.move_to(Point::new(cx, y0));
+            p.line_to(Point::new(cx, y1));
+            frame.stroke(&p.build(), tick);
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Canvas layer drawing tactile 70s/80s/90s monitor chin hardware details (ventilation louver slots,
+/// recessed rotary brightness/contrast dial knobs, and a glowing status LED indicator).
+struct MonitorChin {
+    of: Square,
+    mode: Mode,
+    active: bool,
+}
+
+impl<Message> canvas::Program<Message> for MonitorChin {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let w = bounds.width.round().max(120.0);
+        let h = bounds.height.round().max(18.0);
+        let cy = (h * 0.5).round();
+        let p = self.mode.palette();
+        let face = self.of.ground(p);
+        let ink = self.of.ink(p);
+        let mix = |a: Color, b: Color, t: f32| {
+            Color::from_rgb(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t)
+        };
+        // Full chassis ink for molded louver recesses & rotary dial notches keeps crisp >= 4.5:1
+        // hardware detail on every status housing (including yellow and pink).
+        let slot_dark = ink;
+        let slot_hi = mix(face, Color::WHITE, 0.34);
+
+        // Left cooling vent louver slots (7 molded pill slots)
+        for i in 0..7 {
+            let sx = 6.0 + i as f32 * 8.0;
+            frame.fill(
+                &canvas::Path::rounded_rectangle(Point::new(sx, cy - 3.0), Size::new(4.0, 9.0), 2.0.into()),
+                slot_hi,
+            );
+            frame.fill(
+                &canvas::Path::rounded_rectangle(Point::new(sx, cy - 4.0), Size::new(4.0, 9.0), 2.0.into()),
+                slot_dark,
+            );
+        }
+
+        // Right tactile CRT control knobs (Brightness / Contrast / H-Hold) + status power LED
+        let led_x = w - 16.0;
+        frame.fill(&canvas::Path::circle(Point::new(led_x, cy), 5.0), slot_dark);
+        let led_color = if self.active {
+            crt_accent(self.of)
+        } else {
+            mix(crt_accent(self.of), Color::BLACK, 0.20)
+        };
+        frame.fill(&canvas::Path::circle(Point::new(led_x, cy), 3.2), led_color);
+        frame.fill(
+            &canvas::Path::circle(Point::new(led_x - 1.0, cy - 1.0), 1.0),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.72),
+        );
+
+        for i in 0..3 {
+            let kx = w - 42.0 - i as f32 * 22.0;
+            frame.fill(&canvas::Path::circle(Point::new(kx + 0.5, cy + 1.0), 6.5), slot_dark);
+            frame.fill(&canvas::Path::circle(Point::new(kx, cy), 6.5), slot_dark);
+            frame.fill(
+                &canvas::Path::circle(Point::new(kx, cy), 4.8),
+                mix(face, Color::WHITE, 0.16),
+            );
+            // Molded indicator notch on each rotary knob
+            let ang = match i {
+                0 => -0.6_f32,
+                1 => 0.35,
+                _ => -1.1,
+            };
+            let p1 = Point::new(kx + ang.cos() * 1.0, cy + ang.sin() * 1.0);
+            let p2 = Point::new(kx + ang.cos() * 4.2, cy + ang.sin() * 4.2);
+            let mut b = canvas::path::Builder::new();
+            b.move_to(p1);
+            b.line_to(p2);
+            frame.stroke(
+                &b.build(),
+                canvas::Stroke::default().with_color(slot_dark).with_width(1.6),
+            );
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Recessed dark phosphor CRT screen well inside a modal security monitor: blends a deep molded
+/// Sony-PVM-style CRT casing underneath the scrollable content AND a click-through curved CRT
+/// optical glass overlay (vignette, dome glint, subtle 3 px scanlines, CCTV reticles) on top.
+pub fn modal_crt_screen<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    of: Square,
+    mode: Mode,
+    active: bool,
+) -> Element<'a, Message> {
+    let inner = container(content)
+        .padding([22.0, 26.0])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true);
+    Stack::new()
+        .push(inner)
+        .push_under(
+            canvas(ModalCrtBezel { of, mode })
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .push(
+            canvas(ModalCrtGlass { of, active })
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+/// Sculpted 70s/80s/90s 3D-clay security-monitor modal casing: Blender Cycles 9-slice clay chassis
+/// in the monitor's status colour, recessed CRT screen bay with scanlines + viewfinder reticles,
+/// and a hardware chin bearing cooling louver vents, rotary CRT dials, a model badge, and a status LED.
+pub fn monitor_modal<'a, Message: 'a>(
+    header: impl Into<Element<'a, Message>>,
+    screen: impl Into<Element<'a, Message>>,
+    badge: impl Into<Element<'a, Message>>,
+    of: Square,
+    mode: Mode,
+    active: bool,
+    size: Size,
+) -> Element<'a, Message> {
+    let chin = Stack::new()
+        .push(
+            container(badge)
+                .width(Length::Fill)
+                .height(Length::Fixed(22.0))
+                .align_x(iced::Center)
+                .align_y(iced::Center),
+        )
+        .push_under(
+            canvas(MonitorChin { of, mode, active })
+                .width(Length::Fill)
+                .height(Length::Fixed(22.0)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(22.0));
+
+    let chassis = iced::widget::column![header.into(), modal_crt_screen(screen, of, mode, active), chin]
+        .spacing(8.0)
+        .padding([12.0, 18.0])
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    let layered = Stack::new()
+        .push(chassis)
+        .push_under(canvas(ClayShell { of, mode }).width(Length::Fill).height(Length::Fill))
+        .width(Length::Fixed(size.width))
+        .height(Length::Fixed(size.height));
+
+    container(layered)
+        .width(Length::Fixed(size.width))
+        .height(Length::Fixed(size.height))
+        .style(look::clay_modal_shell)
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

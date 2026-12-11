@@ -99,13 +99,10 @@ const DIAL: f32 = 88.0;
 const WAVES_SHORT: f32 = 96.0;
 const DIAL_SHORT: f32 = 72.0;
 const SHORT: f32 = 700.0;
-const VIEW_WIDTH: f32 = 420.0;
-/// Paper around the view, and room around its words.
+/// Paper around full-window views, and room around their words.
 const VIEW_GAP: f32 = look::S12;
 const VIEW_PAD: f32 = look::S28;
-/// How far the view's words stay from its edge while they scroll, clear of its round corners.
 const VIEW_EDGE: f32 = look::S8;
-/// Room between two buttons, and to the left and right of a button's words.
 const BETWEEN: f32 = look::S12;
 const BUTTON_PAD: f32 = look::S16;
 /// How wide the name of a limit is, before its field.
@@ -1087,11 +1084,17 @@ impl App {
             Message::Uninspect => {
                 if let Some(gauge) = self.inspecting.take() {
                     self.seen.remove(&Want::Holders(gauge));
-                } else if matches!(self.open, Some(Open::Studio | Open::Settings)) {
+                    Task::none()
+                } else if matches!(
+                    self.open,
+                    Some(Open::Studio | Open::Settings | Open::Thing(_) | Open::NewTask)
+                ) {
                     self.open = None;
                     self.leave_view();
+                    Task::batch([self.peek_wall_sessions(), self.maybe_capture_wall_pane()])
+                } else {
+                    Task::none()
                 }
-                Task::none()
             }
             Message::Span(span) => {
                 self.span = span;
@@ -2208,7 +2211,10 @@ impl App {
             all.push(Subscription::run_with(Want::Holders(gauge), view::watch).map(Message::View));
         }
         if self.inspecting.is_some()
-            || matches!(self.open, Some(Open::Studio | Open::Settings))
+            || matches!(
+                self.open,
+                Some(Open::Studio | Open::Settings | Open::Thing(_) | Open::NewTask)
+            )
             || !self.needs_you().is_empty()
         {
             all.push(keyboard::listen().filter_map(keys));
@@ -2473,29 +2479,29 @@ impl App {
     fn page(&self, size: Size) -> Element<'_, Message> {
         let short = size.height < SHORT;
         let wall = |width| self.wall(width, short);
-        let page: Element<'_, Message> = match &self.open {
-            None => wall(size.width).into(),
-            // History, Studio and Changes take the whole window, as a view does in a narrow one.
-            Some(Open::History) => self.history(size.width),
-            Some(Open::Studio) => self.studio_page(size),
-            Some(Open::Changes(item_id)) => self.changes_view(item_id, size.width),
-            Some(open) if size.width >= WIDE => row![
-                wall(size.width - VIEW_WIDTH).width(Fill),
-                self.side(open, VIEW_WIDTH, true)
-            ]
-            .into(),
-            Some(open) => self.side(open, size.width, false),
+        let (base, modal): (Element<'_, Message>, Option<Element<'_, Message>>) = match &self.open {
+            None => (wall(size.width).into(), None),
+            // History, Studio and Changes take the whole window.
+            Some(Open::History) => (self.history(size.width), None),
+            Some(Open::Studio) => (self.studio_page(size), None),
+            Some(Open::Changes(item_id)) => (self.changes_view(item_id, size.width), None),
+            // Clicking any monitor card, Settings, or Give an agent a task opens a centered
+            // 70s/80s/90s CRT security-monitor modal over the full Monitor Wall.
+            Some(open) => (wall(size.width).into(), Some(self.monitor_modal(open, size))),
         };
-        // The page stands in a stack with the card closed too: Iced keeps what a widget holds,
-        // such as how far the wall is scrolled, by its place, and the card must not move it.
-        let Some((meter, colour)) = self.inspecting.and_then(|gauge| self.meter(gauge)) else {
-            return stack![page].into();
-        };
-        // The card takes every click on it; a click beside it closes it, and nothing under
-        // the scrim can be reached meanwhile.
-        let card = holding::card(meter, colour, self.seen.get(&Want::Holders(meter.gauge)), size);
-        let over = mouse_area(center(opaque(card)).style(look::scrim)).on_press(Message::Uninspect);
-        stack![page, opaque(over)].into()
+        // Keep the wall in slot 0 of the stack whether or not a modal stands above it so Iced
+        // never resets wall scroll state when opening/closing a monitor modal or memory card.
+        let mut layers = vec![base];
+        if let Some(modal) = modal {
+            let over = mouse_area(center(opaque(modal)).style(look::scrim)).on_press(Message::Close);
+            layers.push(opaque(over));
+        }
+        if let Some((meter, colour)) = self.inspecting.and_then(|gauge| self.meter(gauge)) {
+            let card = holding::card(meter, colour, self.seen.get(&Want::Holders(meter.gauge)), size);
+            let over = mouse_area(center(opaque(card)).style(look::scrim)).on_press(Message::Uninspect);
+            layers.push(opaque(over));
+        }
+        iced::widget::Stack::with_children(layers).into()
     }
 
     /// The dial of `gauge`, and its colour, while the panel shows it.
@@ -3309,38 +3315,91 @@ impl App {
         )
     }
 
-    /// The view of what was clicked: a sheet that stands off the paper. `beside`: the wall is
-    /// to its left, and the wall's own margin is most of the room between the two.
-    fn side<'a>(&'a self, open: &'a Open, width: f32, beside: bool) -> Element<'a, Message> {
-        let left = if beside { 4.0 } else { VIEW_GAP };
-        let room = width - left - VIEW_GAP - 2.0 * VIEW_PAD - look::SCROLLBAR_ROOM;
-        let (heading, portrait, body) = match open {
-            Open::History => return self.history(width),
-            Open::Studio => return self.studio_page(Size::new(width, 800.0)),
-            Open::Changes(item_id) => return self.changes_view(item_id, width),
-            Open::NewTask => (NEW_TASK.to_owned(), None, self.new_task()),
-            Open::Settings => (SETTINGS.to_owned(), None, self.settings_view()),
+    /// Centered 70s/80s/90s 3D-clay CRT security-monitor modal opened when clicking any card on
+    /// the wall (or Settings / Give an agent a task). Replaces the old flat blue side sheet.
+    fn monitor_modal<'a>(&'a self, open: &'a Open, window: Size) -> Element<'a, Message> {
+        let modal_w = (window.width - 2.0 * look::S32).clamp(480.0, 780.0);
+        let modal_h = (window.height - 2.0 * look::S16).max(420.0);
+        // Inner readable width inside the 9-slice clay housing (36 px) + CRT screen well (48 px) + scrollbar.
+        let room = (modal_w - 84.0 - look::SCROLLBAR_ROOM).max(320.0);
+        let (heading, portrait, square, active, channel_tag, body) = match open {
+            Open::History => return self.history(window.width),
+            Open::Studio => return self.studio_page(window),
+            Open::Changes(item_id) => return self.changes_view(item_id, window.width),
+            Open::NewTask => (
+                NEW_TASK.to_owned(),
+                None,
+                Square::Open,
+                false,
+                "CH-TASK // DISPATCH CONSOLE".to_owned(),
+                self.new_task(),
+            ),
+            Open::Settings => (
+                SETTINGS.to_owned(),
+                None,
+                Square::Open,
+                false,
+                "CH-SYS // MONITOR CALIBRATION".to_owned(),
+                self.settings_view(),
+            ),
             Open::Thing(key) => match self.find(key) {
-                Some(item) => (item.name.clone(), self.sprite_for(item), self.about(item, room)),
+                Some(item) => {
+                    let doing = self.doing(item);
+                    let sq = self.status_square(item, &doing);
+                    let live = self.in_use(item) || sq == Square::Asks;
+                    let ch = match &item.detail {
+                        Detail::Agent { harness, .. } => {
+                            format!("CAM {} // {}", item.started_by.to_uppercase(), harness.to_uppercase())
+                        }
+                        Detail::Model { runtime, .. } => format!("CH-GPU // {}", runtime.to_uppercase()),
+                        Detail::Incus { .. } => "CH-VM // INCUS MONITOR".to_owned(),
+                        Detail::Docker { .. } => "CH-BOX // DOCKER MONITOR".to_owned(),
+                    };
+                    (
+                        item.name.clone(),
+                        self.sprite_for(item),
+                        sq,
+                        live,
+                        ch,
+                        self.about(item, room),
+                    )
+                }
                 None if self.starting.as_ref() == Some(key) => {
                     let mut starting = column![fact("It is starting.", ON_VIEW_SOFT)].spacing(look::S8);
                     if let Some(words) = said(&self.outcome, key) {
                         starting = starting.push(fact(words, ON_VIEW).wrapping(Wrapping::WordOrGlyph));
                     }
-                    ("A new agent".to_owned(), None, starting.into())
+                    (
+                        "A new agent".to_owned(),
+                        None,
+                        Square::AtWork,
+                        true,
+                        "CH-INIT // BOOTING".to_owned(),
+                        starting.into(),
+                    )
                 }
-                // What was deleted from its own view still goes by its name there; what was
-                // opened from the log by the key it was filed under, a container's by its name.
                 None => match &self.vanished {
-                    Some((id, name)) => (name.clone(), None, self.gone(id, name, room)),
+                    Some((id, name)) => (
+                        name.clone(),
+                        None,
+                        Square::Stopped,
+                        false,
+                        "CH-LOG // OFFLINE".to_owned(),
+                        self.gone(id, name, room),
+                    ),
                     None => (
                         sight::docker_name(key).unwrap_or(key).to_owned(),
                         None,
+                        Square::Stopped,
+                        false,
+                        "CH-LOG // OFFLINE".to_owned(),
                         self.gone(key, key, room),
                     ),
                 },
             },
         };
+
+        let chassis_ink = Tone::Card(square);
         let mut head = Row::new().spacing(BETWEEN).align_y(Center);
         if let Some((kind, _)) = portrait {
             head = head.push(view_portrait(
@@ -3349,24 +3408,55 @@ impl App {
                 self.studio.style == studio::sim::StudioStyle::Clay3d,
             ));
         }
+        let close_btn = button(look::label("Close"))
+            .padding([look::S4, look::S12])
+            .style(look::clay_modal_close(square))
+            .on_press(Message::Close);
+
         let head = head
-            .push(title(heading, ON_VIEW).wrapping(Wrapping::WordOrGlyph).width(Fill))
-            .push(press("Close", Press::Plain, Message::Close));
-        let page = column![head, space().height(look::S12), body].padding(VIEW_PAD - VIEW_EDGE);
-        let sheet = container(
-            scrollable(page)
-                .direction(look::scrollbar())
-                .width(Fill)
-                .height(Fill)
-                .style(look::scroll(ON_VIEW_SOFT)),
-        )
-        .padding(VIEW_EDGE)
-        .style(look::view);
-        container(container(sheet).padding(Padding::ZERO.top(1)).style(look::view_rim))
-            .padding(Padding::new(VIEW_GAP).left(left))
-            .width(width)
+            .push(title(heading, chassis_ink).wrapping(Wrapping::WordOrGlyph).width(Fill))
+            .push(close_btn);
+
+        let crt_accent = Tone::Fixed(crate::wall_clay::crt_accent(square));
+        let rec_badge = if active { "● LIVE FEED" } else { "○ STANDBY" };
+        let crt_hud = row![
+            look::status(channel_tag, crt_accent),
+            space().width(Fill),
+            look::typed(rec_badge, crt_accent),
+        ]
+        .align_y(Center);
+
+        let screen_body = scrollable(column![crt_hud, space().height(look::S8), body].width(Fill))
+            .direction(look::scrollbar())
+            .width(Fill)
             .height(Fill)
-            .into()
+            .style(look::scroll(ON_VIEW_SOFT));
+        let model_plate = look::typed("HERON PVM-90 // CRT MONITOR", chassis_ink);
+
+        crate::wall_clay::monitor_modal(
+            head,
+            screen_body,
+            model_plate,
+            square,
+            self.mode,
+            active,
+            Size::new(modal_w, modal_h),
+        )
+    }
+
+    /// True status colour of `item` regardless of whether it is currently open (used to tint the
+    /// modal CRT monitor chassis so an active agent opens as a green CRT, waiting as pink, etc.).
+    fn status_square(&self, item: &Item, doing: &Doing) -> Square {
+        match &item.detail {
+            Detail::Agent { asks, .. } | Detail::Incus { asks, .. } if !asks.is_empty() => Square::Asks,
+            Detail::Agent {
+                worker: Some(worker), ..
+            } if !item.running && worker.ended.is_some() => Square::Ended,
+            _ if !item.running => Square::Stopped,
+            _ if doing.at_work => Square::AtWork,
+            _ if item.knows_waiting() => Square::Waits,
+            _ => Square::Runs,
+        }
     }
 
     /// The screen picture to show for `item`, only while `item` is a running VM matching the
@@ -6310,10 +6400,12 @@ mod tests {
     /// One simulated window at a time: two at once on the graphics card end the test program.
     pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// The messages a click on the words `on` sends.
+    /// The messages a click on the words `on` sends (at `iced_test`'s 1024 px default width,
+    /// tall enough for every lower button inside a centered CRT monitor modal to stay in view).
     pub(super) fn clicks(app: &App, on: &str) -> Vec<Message> {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut window = iced_test::simulator(app.view());
+        let mut window =
+            iced_test::Simulator::with_size(iced::Settings::default(), Size::new(1024.0, 960.0), app.view());
         window
             .click(on)
             .unwrap_or_else(|error| panic!("nothing to click that says {on:?}: {error:?}"));
@@ -10758,5 +10850,42 @@ mod resting_tests {
             "wrapped CRT should show far more than old 43-char single-line cut, got {} chars: {rendered:?}",
             rendered.chars().count()
         );
+    }
+
+    #[test]
+    fn clicking_a_monitor_opens_the_crt_modal_and_escape_or_scrim_closes_it() {
+        let mut app = App::new(None, Mode::Dark);
+        let mut item = heron_agent("crt-modal", "/home/tsu/Projects/heron");
+        item.name = "crt-modal".to_owned();
+        item.active = true;
+        item.now = "working".to_owned();
+        let id = item.id.clone();
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![item],
+            ..Sight::default()
+        })));
+        let opened = clicks(&app, "crt-modal");
+        assert!(matches!(&opened[..], [Message::Open(Open::Thing(k))] if k == &id));
+        feed(&mut app, opened);
+        assert_eq!(app.open, Some(Open::Thing(id.clone())));
+        assert!(shows(&app, "HERON PVM-90 // CRT MONITOR"));
+        assert!(shows(&app, "● LIVE FEED"));
+
+        // Clicking the scrim outside the centered CRT monitor modal closes it cleanly.
+        let beside = {
+            let _turn = super::tests::ONE_AT_A_TIME
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut window = iced_test::simulator(app.view());
+            window.point_at(iced::Point::new(8.0, 8.0));
+            let _ = window.simulate(iced_test::simulator::click());
+            window.into_messages().collect::<Vec<_>>()
+        };
+        assert!(matches!(&beside[..], [Message::Close]));
+
+        // Escape (`Message::Uninspect`) also closes an open Thing modal and returns to the Wall.
+        let _ = app.update(Message::Uninspect);
+        assert_eq!(app.open, None);
+        assert!(!shows(&app, "HERON PVM-90 // CRT MONITOR"));
     }
 }

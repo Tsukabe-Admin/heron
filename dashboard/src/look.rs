@@ -817,6 +817,40 @@ pub fn clay_card(of: Square) -> impl Fn(&Theme, button::Status) -> button::Style
     }
 }
 
+/// Shadow frame around a centered 3D-clay security-monitor modal standing above the scrim.
+pub fn clay_modal_shell(theme: &Theme) -> container::Style {
+    container::Style {
+        border: border::rounded(14.0),
+        shadow: shade(palette(theme), 0.36, 14.0, 42.0),
+        snap: true,
+        ..Default::default()
+    }
+}
+
+/// Tactile hardware Close button mounted in a clay security monitor's top bezel.
+pub fn clay_modal_close(of: Square) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let p = palette(theme);
+        let face = of.ground(p);
+        let ink = of.ink(p);
+        let bg = match status {
+            button::Status::Hovered => lit(face),
+            button::Status::Pressed => pressed(face),
+            _ => of.hollow(p),
+        };
+        button::Style {
+            background: Some(bg.into()),
+            text_color: ink,
+            border: Border {
+                color: ink.scale_alpha(0.35),
+                width: 1.0,
+                radius: ROUND_BUTTON.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
 /// The ink everything on a card of `of` is written in, for what is drawn rather than written.
 pub fn card_ink(of: Square, theme: &Theme) -> Color {
     of.ink(palette(theme))

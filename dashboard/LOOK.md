@@ -221,21 +221,19 @@ Heron's own.
     shade of that ink lies under it. A click on it only folds, and never opens the view. What
     is folded is kept in `~/.config/heron/folded` (the 200 newest), by a name that outlives
     the thing's process: an agent by its harness and folder, a model runtime by its kind.
-19. **A dial opens what holds its memory**, like a task manager: a navy card, built like the
-    view, standing over the middle of the window, 680 wide at most. Everything else lies
-    under a scrim of the shadows' colour (30 % on the light grey wall, 60 % on the dark one),
-    which takes every click: a click on it closes the card, as Close and Escape do. The card
-    names the memory and how much of it is in use, then a row for each program that holds
-    some: its name, how many processes or which one, how it was started (typed), a bar in the
-    dial's colour as long as its share of the memory in use, and the amount. RAM lists the
-    twelve programs with the most memory of their own (a process and its children that run
-    the same file are one program), then the rest together, then what programs share and the
-    system keeps; a graphics card lists every process on it, how it uses the card (computes,
-    draws, or both), and what the driver keeps. The rows and bars add up to what the dial
-    shows. It is read every two seconds, and only while the card is open.
+19. **Clicking any monitor card, Settings, or Give an agent a task opens a centered 70s/80s/90s
+    3D-clay CRT security-monitor modal** standing over the full Monitor Wall (up to `740×690 px`),
+    replacing the old navy side panel. The sculpted 9-slice clay casing carries the item's status
+    colour of rule 2 (or navy for Settings / New Task), with a recessed `#121823` dark phosphor CRT
+    screen bay overlaid with curved-tube corner shading, subtle `3 px` CRT scanlines, a glass glint,
+    broadcast CCTV viewfinder corner brackets, and a hardware chin with cooling louver slots,
+    rotary CRT dials, and a power LED. Everything behind it steps back under the scrim (`look::scrim`),
+    and clicking outside the monitor, pressing Close, or hitting Escape closes it cleanly while
+    keeping the wall's scroll position untouched. A dial of the panel similarly opens its memory
+    holders card over the scrim (680 wide at most), naming the memory, how much is in use, and
+    each program holding some with a share bar in the dial's colour.
 20. **What an agent wrote is drawn as it wrote it**, the way OMP draws it in a terminal: its
     last words and its task are Markdown. Headings in Fredoka (17) or the heavier weight;
-    paragraphs apart; lists with bullets or numbers, stood in; **bold** heavier and *stressed*
     words slanted; quotes beside a bar; tables over a faint line; `inline code` in JetBrains
     Mono on a chip of the flat button's tone; blocks of code in the code box, each line whole
     and scrolling sideways when it is longer than the room, as in a terminal. Links are yellow
@@ -347,8 +345,7 @@ Heron's own.
 
     **The cards of the open tab stand in a grid**, as many in a row as fit at 280 pixels or
     more each (four near-square monitor cards across in the 1280×800 window Heron opens with,
-    two beside an open view and in the narrowest 900×560 window, four at most), under one line
-    in the softer ink that says how far the tab's things are kept apart from the rest of the PC
+    and two in the narrowest 900×560 window, four at most), under one line
     ("On this PC: an agent sees your files and your network."). Every card of what runs holds a
     fixed-height clipped dark CRT screen (`152 px` tall, up to six wrapped lines of live agent
     activity) and a compact bottom strip so every monitor in a row stands equally tall and a thing

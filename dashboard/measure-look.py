@@ -96,7 +96,8 @@ SHADED = ["light grey", "night", "navy"]  # the grounds that things stand off, a
 # mode shows, or a dimmed colour of one mode could be taken for a real one of the other (the
 # dark card under the light scrim is exactly the ink).
 SCRIMS = {
-    "light scrim": ((0x10, 0x15, 0x12), 0.30, ("night", "dark card", "dark card hollow", "paper")),
+    # `look::scrim` applies `(0.3 * palette.depth).min(0.6)`: 0.345 on Day (`depth = 1.15`) and 0.60 on Night.
+    "light scrim": ((0x10, 0x15, 0x12), 0.345, ("night", "dark card", "dark card hollow", "paper")),
     "dark scrim": ((0x00, 0x00, 0x00), 0.60, ("light grey", "white", "white hollow", "ink")),
 }
 UNDER_SCRIM = set()
