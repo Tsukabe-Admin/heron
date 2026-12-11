@@ -409,6 +409,7 @@ pub fn draw_sprite(
 /// Draws handheld items (phone, soda can, cup, bento) and overhead status emblems (`?`, thought
 /// dots, chat bubble, music note) at `(vx, vy)` — shared by both Pixel Retro and 3D Clay modes.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub fn draw_decor(
     frame: &mut Frame,
     origin: Point,
@@ -516,8 +517,12 @@ pub fn draw_decor(
             );
         }
     }
+    draw_overhead(frame, origin, vx, vy, tick, scale, pose);
+}
 
-    // Overhead status emblem
+/// Draws ONLY overhead status emblems (`?`, thought dots, chat bubble, music note) without
+/// flat 2D pixel held items — used by 3D Clay mode where handheld items are real Cycles clay props.
+pub fn draw_overhead(frame: &mut Frame, origin: Point, vx: f32, vy: f32, tick: u64, scale: f32, pose: Pose) {
     match pose {
         Pose::Asking => {
             let lift = if tick.is_multiple_of(2) { 0.0 } else { -1.0 };

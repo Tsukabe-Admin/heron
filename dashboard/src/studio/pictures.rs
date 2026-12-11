@@ -97,7 +97,52 @@ impl Camera {
 
     /// `element` drawn `size` large in `mode`: its pixels, four bytes each (red, green, blue,
     /// alpha), row after row.
-    fn render<M>(&mut self, mode: Mode, size: Size, element: Element<'_, M>) -> Vec<u8> {
+    fn render<'a, M>(&mut self, mode: Mode, size: Size, element: impl Fn() -> Element<'a, M>) -> Vec<u8> {
+        let theme = look::theme(mode);
+        let base = theme.base();
+        let pixels = Size::new(size.width as u32, size.height as u32);
+        // `iced_wgpu` uploads raster images larger than 2 MiB (`1280×720` room backdrops) on a
+        // background worker thread on their first draw; one quick warmup pass ensures the worker
+        // finishes uploading before the captured screenshot runs.
+        for pass in 0..2 {
+            let mut ui = UserInterface::build(element(), size, Cache::default(), &mut self.renderer);
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Window(window::Event::RedrawRequested(Instant::now()))],
+                mouse::Cursor::Unavailable,
+                &mut self.renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            ui.draw(
+                &mut self.renderer,
+                &theme,
+                &Style {
+                    text_color: base.text_color,
+                },
+                mouse::Cursor::Unavailable,
+            );
+            let rgba = Headless::screenshot(&mut self.renderer, pixels, 1.0, base.background_color);
+            if pass == 1 {
+                return rgba;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(35));
+        }
+        unreachable!()
+    }
+    fn save(&self, name: &str, size: Size, rgba: &[u8]) {
+        image::save_buffer(
+            self.dir.join(format!("{name}.png")),
+            rgba,
+            size.width as u32,
+            size.height as u32,
+            image::ExtendedColorType::Rgba8,
+        )
+        .expect("the picture written");
+    }
+
+    pub(crate) fn shoot<'a, M>(&mut self, name: &str, mode: Mode, size: Size, element: Element<'a, M>) {
+        // async backdrop warmup, so render directly.
         let theme = look::theme(mode);
         let base = theme.base();
         let mut ui = UserInterface::build(element, size, Cache::default(), &mut self.renderer);
@@ -118,38 +163,25 @@ impl Camera {
             mouse::Cursor::Unavailable,
         );
         let pixels = Size::new(size.width as u32, size.height as u32);
-        Headless::screenshot(&mut self.renderer, pixels, 1.0, base.background_color)
-    }
-
-    fn save(&self, name: &str, size: Size, rgba: &[u8]) {
-        image::save_buffer(
-            self.dir.join(format!("{name}.png")),
-            rgba,
-            size.width as u32,
-            size.height as u32,
-            image::ExtendedColorType::Rgba8,
-        )
-        .expect("the picture written");
-    }
-
-    pub(crate) fn shoot<M>(&mut self, name: &str, mode: Mode, size: Size, element: Element<'_, M>) {
-        let rgba = self.render(mode, size, element);
+        let rgba = Headless::screenshot(&mut self.renderer, pixels, 1.0, base.background_color);
         self.save(name, size, &rgba);
     }
 
     /// The whole Studio view, as the window shows it.
     fn window(&mut self, name: &str, mode: Mode, size: Size, stage: &Stage) {
         let seen = HashMap::new();
-        let view = studio::view(
-            &stage.state,
-            crate::settings::SolarBlend::from_mode(mode),
-            false,
-            &stage.items,
-            &seen,
-            |_, _| String::new(),
-            size,
-        );
-        self.shoot(name, mode, size, view);
+        let rgba = self.render(mode, size, || {
+            studio::view(
+                &stage.state,
+                crate::settings::SolarBlend::from_mode(mode),
+                false,
+                &stage.items,
+                &seen,
+                |_, _| String::new(),
+                size,
+            )
+        });
+        self.save(name, size, &rgba);
     }
 
     /// Only the CCTV canvas, `size` large, and a line in `frames.jsonl` saying where things are.
@@ -543,4 +575,126 @@ fn depth() {
     for (mode, mode_name) in BOTH {
         camera.stage(&format!("depth-{mode_name}"), mode, STAGE, &stage);
     }
+}
+
+/// Phase 3 vertical slice: captures 6 real 1280×800 Heron Studio frames demonstrating multi-facing
+/// Neon & Opus claymation locomotion, EXIT door opening with warm hallway spill, glowing vending
+/// dispenser + 3D clay can, active water cooler + 3D clay cup, and face-to-face chat + 2× Focus Lock.
+#[test]
+#[ignore = "writes pictures; needs the graphics card"]
+fn vertical_slice() {
+    use crate::studio::{
+        room::{AISLE_Y, COOLER_SPOT, DOOR_SPOT, VENDING_SPOT, seat_pos},
+        sim::Facing,
+        sprites::Carry,
+    };
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut camera = Camera::new();
+
+    // Frame 1: Seated working (Neon at desk 0, Opus at desk 1 — both facing Back toward CRTs!)
+    let mut s1 = Stage::new().with_hardware();
+    s1.items[0].active = true;
+    s1.items[0].now = "working".to_owned();
+    s1.items[1].active = true;
+    s1.items[1].now = "working".to_owned();
+    s1.state.sync(&s1.items);
+    s1.state.tick = 1;
+    s1.state.locked = Some(s1.items[1].id.clone());
+    let n0 = s1.idx(0);
+    let o1 = s1.idx(1);
+    s1.state.actors[n0].facing = Facing::Back;
+    s1.state.actors[o1].facing = Facing::Back;
+    camera.window("vs-01-desks-back-work", Mode::LightGrey, WINDOW, &s1);
+
+    // Frame 2: Mid-aisle 3/4 side walk-cycle stride (Opus walking Right, Neon walking Left)
+    let mut s2 = Stage::new().with_hardware();
+    s2.state.tracking = TrackingMode::All;
+    s2.state.locked = Some(s2.items[1].id.clone());
+    let n0 = s2.idx(0);
+    let o1 = s2.idx(1);
+    s2.state.actors[o1].x = 122.0;
+    s2.state.actors[o1].y = AISLE_Y;
+    s2.state.actors[o1].waypoints = vec![(220.0, AISLE_Y)];
+    s2.state.actors[o1].facing = Facing::Right;
+    s2.state.actors[o1].faces_right = true;
+    s2.state.actors[o1].stride_phase = 0.25;
+    s2.state.actors[n0].x = 76.0;
+    s2.state.actors[n0].y = AISLE_Y;
+    s2.state.actors[n0].waypoints = vec![DOOR_SPOT];
+    s2.state.actors[n0].facing = Facing::Left;
+    s2.state.actors[n0].stride_phase = 0.75;
+    camera.window("vs-02-side-stride-walk", Mode::LightGrey, WINDOW, &s2);
+
+    // Frame 3: EXIT door swung open 68° with warm hallway spill at Night as Neon steps out!
+    let mut s3 = Stage::new().with_hardware();
+    s3.state.tracking = TrackingMode::All;
+    s3.state.locked = Some(s3.items[0].id.clone());
+    let n0 = s3.idx(0);
+    s3.state.actors[n0].x = DOOR_SPOT.0 + 4.0;
+    s3.state.actors[n0].y = DOOR_SPOT.1;
+    s3.state.actors[n0].routine = Routine::Away;
+    s3.state.actors[n0].waypoints = vec![DOOR_SPOT];
+    s3.state.actors[n0].facing = Facing::Left;
+    s3.state.actors[n0].stride_phase = 0.25;
+    s3.state.door_open = 1.0;
+    camera.window("vs-03-door-open-night", Mode::Dark, WINDOW, &s3);
+
+    // Frame 4: Vending machine glowing + dispensed can + Opus facing Back, Neon carrying 3D clay can!
+    let mut s4 = Stage::new().with_hardware();
+    s4.state.tracking = TrackingMode::All;
+    s4.state.locked = Some(s4.items[1].id.clone());
+    let n0 = s4.idx(0);
+    let o1 = s4.idx(1);
+    s4.state.actors[o1].x = VENDING_SPOT.0;
+    s4.state.actors[o1].y = VENDING_SPOT.1;
+    s4.state.actors[o1].routine = Routine::Vending;
+    s4.state.actors[o1].facing = Facing::Back;
+    s4.state.actors[o1].carrying = Carry::Can;
+    s4.state.vending_active = 1.0;
+    s4.state.actors[n0].x = 188.0;
+    s4.state.actors[n0].y = AISLE_Y;
+    s4.state.actors[n0].waypoints = vec![seat_pos(0)];
+    s4.state.actors[n0].facing = Facing::Left;
+    s4.state.actors[n0].carrying = Carry::Can;
+    s4.state.actors[n0].stride_phase = 0.25;
+    camera.window("vs-04-vending-can-night", Mode::Dark, WINDOW, &s4);
+
+    // Frame 5: Water cooler active (stream + filling cup + bubbles) + Neon facing cooler, Opus carrying 3D cup!
+    let mut s5 = Stage::new().with_hardware();
+    s5.state.tracking = TrackingMode::All;
+    s5.state.locked = Some(s5.items[0].id.clone());
+    let n0 = s5.idx(0);
+    let o1 = s5.idx(1);
+    s5.state.actors[n0].x = COOLER_SPOT.0;
+    s5.state.actors[n0].y = COOLER_SPOT.1;
+    s5.state.actors[n0].routine = Routine::Cooler;
+    s5.state.actors[n0].facing = Facing::Back;
+    s5.state.actors[n0].carrying = Carry::Cup;
+    s5.state.cooler_active = 1.0;
+    s5.state.actors[o1].x = 200.0;
+    s5.state.actors[o1].y = AISLE_Y;
+    s5.state.actors[o1].waypoints = vec![seat_pos(1)];
+    s5.state.actors[o1].facing = Facing::Left;
+    s5.state.actors[o1].carrying = Carry::Cup;
+    s5.state.actors[o1].stride_phase = 0.75;
+    camera.window("vs-05-cooler-cup-day", Mode::LightGrey, WINDOW, &s5);
+
+    // Frame 6: Face-to-face chat in front aisle + Neon carrying 3D Bento + Opus facing Neon + 2x Focus Lock!
+    let mut s6 = Stage::new().with_hardware();
+    s6.state.tracking = TrackingMode::All;
+    s6.state.locked = Some(s6.items[0].id.clone());
+    let n0 = s6.idx(0);
+    let o1 = s6.idx(1);
+    s6.state.actors[n0].x = 122.0;
+    s6.state.actors[n0].y = AISLE_Y;
+    s6.state.actors[n0].routine = Routine::Chat;
+    s6.state.actors[n0].chat_partner = Some(s6.items[1].id.clone());
+    s6.state.actors[n0].facing = Facing::Right;
+    s6.state.actors[n0].carrying = Carry::Bento;
+    s6.state.actors[o1].x = 148.0;
+    s6.state.actors[o1].y = AISLE_Y;
+    s6.state.actors[o1].routine = Routine::Chat;
+    s6.state.actors[o1].chat_partner = Some(s6.items[0].id.clone());
+    s6.state.actors[o1].facing = Facing::Left;
+    camera.window("vs-06-chat-bento-lens", Mode::LightGrey, WINDOW, &s6);
 }

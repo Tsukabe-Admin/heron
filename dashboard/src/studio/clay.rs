@@ -12,8 +12,21 @@ use iced::{Radians, Rectangle, widget::image};
 use crate::{
     look::Mode,
     settings::SkyPhase,
-    studio::sprites::{Pose, SpriteKind},
+    studio::{
+        sim::Facing,
+        sprites::{Carry, Pose, SpriteKind},
+    },
 };
+
+/// Exact virtual room rects `(vx, vy, vw, vh)` for cropped Cycles interactive prop overlays
+/// (projected directly from `studio_room_16x9.blend` via `vertical_slice_layout.json`).
+pub const DOOR_OPEN_RECT: (f32, f32, f32, f32) = (0.0, 60.0, 56.0, 74.0);
+pub const VENDING_ACTIVE_RECT: (f32, f32, f32, f32) = (258.0, 7.0, 40.0, 51.0);
+pub const COOLER_ACTIVE_RECT: (f32, f32, f32, f32) = (240.0, 11.0, 28.0, 45.0);
+
+/// Number of poses per horizontal multi-facing claymation strip (`front_idle`, `front_walk_a`,
+/// `front_walk_b`, `back_idle`, `back_work`, `side_idle`, `side_walk_a`, `side_walk_b`).
+pub const ANIM_FRAMES: usize = 8;
 /// Exact CRT screen glass rectangles `(vx, vy, vw, vh)` in the 320×180 virtual room, projected
 /// from `studio_room_16x9.blend` (`room_16x9_layout.json`).
 pub const CRT_SCREENS: [(f32, f32, f32, f32); 6] = [
@@ -69,9 +82,89 @@ impl ClaySprite {
     }
 }
 
-/// Lazily decoded 3D Clay Studio room backgrounds and front-desk occlusion cutouts.
-/// Kept separate from `ClaySprites` so opening the Monitor Wall (which only renders 22×18 mascot
-/// portraits) never decodes 1280×720 room PNGs (~22 MB RGBA) until Heron Studio actually opens.
+/// One 8-frame multi-facing 3D claymation strip sliced once into normal and mirrored GPU handles.
+pub struct AnimatedSheet {
+    frames: Vec<ClaySprite>,
+}
+
+impl AnimatedSheet {
+    fn from_strip(bytes: &[u8]) -> Self {
+        let img = ::image::load_from_memory(bytes)
+            .expect("bundled 3D claymation strip PNG is valid")
+            .to_rgba8();
+        let (w, h) = img.dimensions();
+        assert_eq!(
+            w % ANIM_FRAMES as u32,
+            0,
+            "strip width {w} not divisible by {ANIM_FRAMES}"
+        );
+        let fw = w / ANIM_FRAMES as u32;
+        let mut frames = Vec::with_capacity(ANIM_FRAMES);
+        for idx in 0..ANIM_FRAMES as u32 {
+            let x0 = idx * fw;
+            let mut normal_raw = Vec::with_capacity((fw * h * 4) as usize);
+            let mut flipped_raw = Vec::with_capacity((fw * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..fw {
+                    normal_raw.extend_from_slice(&img.get_pixel(x0 + x, y).0);
+                    flipped_raw.extend_from_slice(&img.get_pixel(x0 + (fw - 1 - x), y).0);
+                }
+            }
+            frames.push(ClaySprite {
+                width: fw,
+                height: h,
+                normal: image::Handle::from_rgba(fw, h, normal_raw),
+                flipped: image::Handle::from_rgba(fw, h, flipped_raw),
+            });
+        }
+        Self { frames }
+    }
+
+    pub fn frame(&self, idx: usize) -> &ClaySprite {
+        &self.frames[idx % self.frames.len()]
+    }
+}
+
+/// Sculpted 3D Blender Cycles held props replacing flat 2D pixel boxes in 3D Clay mode.
+pub struct HeldProps {
+    pub can: image::Handle,
+    pub cup: image::Handle,
+    pub phone: image::Handle,
+    pub bento: image::Handle,
+}
+
+/// Cropped Cycles interactive room prop overlays (Day, Sunset, Night) decoded lazily with rooms.
+pub struct InteractiveProps {
+    door_open: [image::Handle; 3],
+    vending_active: [image::Handle; 3],
+    cooler_active: [image::Handle; 3],
+}
+
+impl InteractiveProps {
+    fn phase_idx(phase: SkyPhase) -> usize {
+        match phase {
+            SkyPhase::Day => 0,
+            SkyPhase::Sunset => 1,
+            SkyPhase::Night => 2,
+        }
+    }
+
+    pub fn door_open(&self, phase: SkyPhase) -> image::Handle {
+        self.door_open[Self::phase_idx(phase)].clone()
+    }
+
+    pub fn vending_active(&self, phase: SkyPhase) -> image::Handle {
+        self.vending_active[Self::phase_idx(phase)].clone()
+    }
+
+    pub fn cooler_active(&self, phase: SkyPhase) -> image::Handle {
+        self.cooler_active[Self::phase_idx(phase)].clone()
+    }
+}
+
+/// Lazily decoded 3D Clay Studio room backgrounds, front-desk occlusion cutouts, and interactive
+/// cropped prop overlays. Kept separate from `ClaySprites` so opening the Monitor Wall never
+/// decodes Studio room PNGs until Heron Studio actually opens.
 pub struct ClayRooms {
     pub room_day: image::Handle,
     pub room_sunset: image::Handle,
@@ -79,18 +172,25 @@ pub struct ClayRooms {
     pub desks_front_day: image::Handle,
     pub desks_front_sunset: image::Handle,
     pub desks_front_night: image::Handle,
+    pub props: InteractiveProps,
 }
 
-/// Lazily decoded 12 Day + 12 Night 3D clay mascot sprites (used by Wall portraits and Studio).
+/// Lazily decoded 12 Day + 12 Night 3D clay mascot sprites, Phase 3 vertical-slice 8-pose
+/// claymation strips (`Neon` & `Opus`), and 4 sculpted 3D clay held props.
 pub struct ClaySprites {
     day_sprites: [ClaySprite; 12],
     night_sprites: [ClaySprite; 12],
+    neon_day: AnimatedSheet,
+    neon_night: AnimatedSheet,
+    opus_day: AnimatedSheet,
+    opus_night: AnimatedSheet,
+    pub held: HeldProps,
 }
 
 static ROOMS: LazyLock<ClayRooms> = LazyLock::new(ClayRooms::decode_all);
 static SPRITES: LazyLock<ClaySprites> = LazyLock::new(ClaySprites::decode_all);
 
-/// Returns the lazily decoded 3D Clay Studio rooms & front-desk depth layers.
+/// Returns the lazily decoded 3D Clay Studio rooms, front-desk depth layers, and prop overlays.
 pub fn rooms() -> &'static ClayRooms {
     &ROOMS
 }
@@ -125,6 +225,23 @@ impl ClayRooms {
             desks_front_day: decode_handle(include_bytes!("../../assets/studio/desks_front_day.png")),
             desks_front_sunset: decode_handle(include_bytes!("../../assets/studio/desks_front_sunset.png")),
             desks_front_night: decode_handle(include_bytes!("../../assets/studio/desks_front_night.png")),
+            props: InteractiveProps {
+                door_open: [
+                    decode_handle(include_bytes!("../../assets/studio/props/door_open_day.png")),
+                    decode_handle(include_bytes!("../../assets/studio/props/door_open_sunset.png")),
+                    decode_handle(include_bytes!("../../assets/studio/props/door_open_night.png")),
+                ],
+                vending_active: [
+                    decode_handle(include_bytes!("../../assets/studio/props/vending_active_day.png")),
+                    decode_handle(include_bytes!("../../assets/studio/props/vending_active_sunset.png")),
+                    decode_handle(include_bytes!("../../assets/studio/props/vending_active_night.png")),
+                ],
+                cooler_active: [
+                    decode_handle(include_bytes!("../../assets/studio/props/cooler_active_day.png")),
+                    decode_handle(include_bytes!("../../assets/studio/props/cooler_active_sunset.png")),
+                    decode_handle(include_bytes!("../../assets/studio/props/cooler_active_night.png")),
+                ],
+            },
         }
     }
 }
@@ -135,6 +252,30 @@ impl ClaySprites {
         match mode {
             Mode::LightGrey => &self.day_sprites[idx],
             Mode::Dark => &self.night_sprites[idx],
+        }
+    }
+
+    /// Returns the multi-facing 8-pose claymation sheet when available (`Neon` & `Opus` vertical slice).
+    pub fn anim_sheet(&self, kind: SpriteKind, mode: Mode) -> Option<&AnimatedSheet> {
+        match (kind, mode) {
+            (SpriteKind::Neon, Mode::LightGrey) => Some(&self.neon_day),
+            (SpriteKind::Neon, Mode::Dark) => Some(&self.neon_night),
+            (SpriteKind::Opus, Mode::LightGrey) => Some(&self.opus_day),
+            (SpriteKind::Opus, Mode::Dark) => Some(&self.opus_night),
+            _ => None,
+        }
+    }
+
+    /// Resolves the 3D clay held prop image for `(carry, pose)`, if any.
+    pub fn held_prop(&self, carry: Carry, pose: Pose) -> Option<image::Handle> {
+        if pose == Pose::Phone {
+            return Some(self.held.phone.clone());
+        }
+        match carry {
+            Carry::Can => Some(self.held.can.clone()),
+            Carry::Cup => Some(self.held.cup.clone()),
+            Carry::Bento => Some(self.held.bento.clone()),
+            Carry::None => None,
         }
     }
 
@@ -168,7 +309,52 @@ impl ClaySprites {
                 decode_sprite(include_bytes!("../../assets/studio/sprites/codex_night.png")),
                 decode_sprite(include_bytes!("../../assets/studio/sprites/local_night.png")),
             ],
+            neon_day: AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/neon_sheet_day.png")),
+            neon_night: AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/neon_sheet_night.png")),
+            opus_day: AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/opus_sheet_day.png")),
+            opus_night: AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/opus_sheet_night.png")),
+            held: HeldProps {
+                can: decode_handle(include_bytes!("../../assets/studio/props/prop_can.png")),
+                cup: decode_handle(include_bytes!("../../assets/studio/props/prop_cup.png")),
+                phone: decode_handle(include_bytes!("../../assets/studio/props/prop_phone.png")),
+                bento: decode_handle(include_bytes!("../../assets/studio/props/prop_bento.png")),
+            },
         }
+    }
+}
+
+/// Selects the `(frame_idx 0..8, flip_horizontal)` from an 8-pose claymation strip for a given
+/// `(facing, pose, stride_phase, tick)`.
+pub fn anim_frame(facing: Facing, pose: Pose, stride_phase: f32, tick: u64) -> (usize, bool) {
+    let walk_beat = usize::from(!((stride_phase * 2.0) as usize).is_multiple_of(2));
+    match facing {
+        Facing::Front => match pose {
+            Pose::Walking => (1 + walk_beat, false),
+            _ => (0, false),
+        },
+        Facing::Back => match pose {
+            Pose::Working | Pose::Thinking => (if tick.is_multiple_of(2) { 4 } else { 3 }, false),
+            Pose::Walking => (3 + walk_beat, false),
+            _ => (3, false),
+        },
+        Facing::Left => match pose {
+            Pose::Walking => (6 + walk_beat, false),
+            _ => (5, false),
+        },
+        Facing::Right => match pose {
+            Pose::Walking => (6 + walk_beat, true),
+            _ => (5, true),
+        },
+    }
+}
+
+/// Subtle continuous vertical bounce in virtual px for animated claymation frames (without flat
+/// cutout tilt wobble since the 3D Cycles meshes already articulate legs, torso, and claws).
+pub fn anim_bob(pose: Pose, stride_phase: f32, tick: u64) -> f32 {
+    match pose {
+        Pose::Walking => -(stride_phase * std::f32::consts::TAU).sin().abs() * 0.9,
+        Pose::Asking if tick.is_multiple_of(2) => -0.9,
+        _ => 0.0,
     }
 }
 
@@ -316,5 +502,20 @@ mod tests {
         assert!(height_vx(SpriteKind::Sonnet) < height_vx(SpriteKind::Fable));
         assert!(height_vx(SpriteKind::Fable) < height_vx(SpriteKind::Opus));
         assert!(height_vx(SpriteKind::Opus) < height_vx(SpriteKind::Mythos));
+        for kind in [SpriteKind::Neon, SpriteKind::Opus] {
+            for mode in [Mode::LightGrey, Mode::Dark] {
+                let sheet = spr_pack.anim_sheet(kind, mode).expect("vertical slice sheet");
+                for f in 0..ANIM_FRAMES {
+                    let frame = sheet.frame(f);
+                    assert_eq!(frame.height, 160);
+                    assert!(frame.width >= 80 && frame.aspect() > 0.5 && frame.aspect() < 2.2);
+                }
+            }
+        }
+        for phase in SkyPhase::ALL {
+            let _ = room_pack.props.door_open(phase);
+            let _ = room_pack.props.vending_active(phase);
+            let _ = room_pack.props.cooler_active(phase);
+        }
     }
 }

@@ -157,6 +157,33 @@ pub enum Routine {
     Away,
 }
 
+/// Four-way world facing used by 3D claymation multi-facing sprites and interactive props.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Facing {
+    /// Facing toward the camera (`+Y` on the 320×180 studio floor).
+    #[default]
+    Front,
+    /// Facing away from the camera toward desks / vending / cooler (`-Y`).
+    Back,
+    /// Facing left toward the EXIT door (`-X`).
+    Left,
+    /// Facing right toward the hardware corner (`+X`).
+    Right,
+}
+
+impl Facing {
+    /// Picks the dominant cardinal facing from a non-zero movement or look vector `(dx, dy)`.
+    pub fn from_delta(dx: f32, dy: f32) -> Self {
+        if dx.abs() >= dy.abs() {
+            if dx >= 0.0 { Self::Right } else { Self::Left }
+        } else if dy >= 0.0 {
+            Self::Front
+        } else {
+            Self::Back
+        }
+    }
+}
+
 /// Runtime animation state for one running agent on the studio floor.
 #[derive(Clone, Debug)]
 pub struct Actor {
@@ -172,6 +199,10 @@ pub struct Actor {
     pub away_label: &'static str,
     /// Mirrored: it last walked to the right. The sprites are drawn looking left.
     pub faces_right: bool,
+    /// Four-way world facing for 3D claymation locomotion and desk/prop interactions.
+    pub facing: Facing,
+    /// Continuous normalized stride phase (`0.0..1.0`) while walking (`0.0` at rest).
+    pub stride_phase: f32,
 }
 
 impl Actor {
@@ -183,8 +214,10 @@ impl Actor {
         if (self.x - home.0).hypot(self.y - home.1) <= 2.0 {
             (self.x, self.y) = home;
             self.waypoints.clear();
-            // Seated, it looks the way it was drawn.
+            // Seated at work, faces its desk CRT (`Back` in 3D clay; `faces_right = false` in pixel mode).
             self.faces_right = false;
+            self.facing = Facing::Back;
+            self.stride_phase = 0.0;
         } else if self.waypoints.last() != Some(&home) {
             self.waypoints = plan_route((self.x, self.y), home);
         }
@@ -196,6 +229,10 @@ impl Actor {
             0 => Routine::YouTube,
             1 => Routine::Phone,
             _ => Routine::Desk,
+        };
+        let facing = match initial_routine {
+            Routine::Phone => Facing::Front,
+            _ => Facing::Back,
         };
         Self {
             item_id,
@@ -209,9 +246,10 @@ impl Actor {
             carrying: Carry::None,
             away_label: "ON BREAK",
             faces_right: false,
+            facing,
+            stride_phase: 0.0,
         }
     }
-
     pub fn is_at_desk(&self) -> bool {
         let (hx, hy) = seat_pos(self.desk);
         self.waypoints.is_empty() && (self.x - hx).hypot(self.y - hy) < 3.0
@@ -293,6 +331,10 @@ pub struct State {
     /// Frames since the start: `FRAMES_PER_STEP` of them make one step (`tick`).
     frame: u64,
     rng: u64,
+    /// Smoothly animated interactive room prop intensities (`0.0` idle .. `1.0` active).
+    pub door_open: f32,
+    pub vending_active: f32,
+    pub cooler_active: f32,
     /// RPG typewriter dialogue buffer.
     dialogue_source: String,
     dialogue_full: String,
@@ -313,6 +355,9 @@ impl Default for State {
             tick: 0,
             frame: 0,
             rng: 0x9e37_79b9_7f4a_7c15,
+            door_open: 0.0,
+            vending_active: 0.0,
+            cooler_active: 0.0,
             dialogue_source: String::new(),
             dialogue_full: String::new(),
             dialogue_chars: 0,
@@ -650,18 +695,41 @@ impl State {
                 if dx.abs() > 0.01 {
                     actor.faces_right = dx > 0.0;
                 }
+                if dist > 0.01 {
+                    actor.facing = Facing::from_delta(dx, dy);
+                    actor.stride_phase = (actor.stride_phase + speed / 7.5).fract();
+                }
                 if dist <= speed {
                     actor.x = wx;
                     actor.y = wy;
                     actor.waypoints.remove(0);
+                    if actor.waypoints.is_empty() {
+                        actor.stride_phase = 0.0;
+                    }
                     if actor.waypoints.is_empty() && (wx, wy) == seat_pos(actor.desk) {
-                        // Seated, it looks the way it was drawn.
                         actor.faces_right = false;
+                        actor.facing = match activity {
+                            Activity::Asking => Facing::Front,
+                            Activity::Working | Activity::Thinking => Facing::Back,
+                            Activity::Waiting => match actor.routine {
+                                Routine::Phone => Facing::Front,
+                                _ => Facing::Back,
+                            },
+                        };
                     }
                     if actor.waypoints.is_empty() && !activity.is_active() {
                         match actor.routine {
-                            Routine::Vending => actor.carrying = Carry::Can,
-                            Routine::Cooler => actor.carrying = Carry::Cup,
+                            Routine::Vending => {
+                                actor.carrying = Carry::Can;
+                                actor.facing = Facing::Back;
+                            }
+                            Routine::Cooler => {
+                                actor.carrying = Carry::Cup;
+                                actor.facing = Facing::Back;
+                            }
+                            Routine::Away => {
+                                actor.facing = Facing::Left;
+                            }
                             Routine::Chat => arrived_chat.push(idx),
                             _ => {}
                         }
@@ -670,16 +738,31 @@ impl State {
                     actor.x += (dx / dist) * speed;
                     actor.y += (dy / dist) * speed;
                 }
-            } else if beat && !activity.is_active() {
-                if actor.routine_timer > 0 {
-                    actor.routine_timer -= 1;
-                } else {
-                    needs_next_routine.push(idx);
+            } else {
+                actor.stride_phase = 0.0;
+                if actor.is_at_desk() {
+                    actor.facing = match activity {
+                        Activity::Asking => Facing::Front,
+                        Activity::Working | Activity::Thinking => Facing::Back,
+                        Activity::Waiting => match actor.routine {
+                            Routine::Phone => Facing::Front,
+                            Routine::Chat if actor.chat_partner.is_some() => actor.facing,
+                            _ => Facing::Back,
+                        },
+                    };
+                }
+                if beat && !activity.is_active() {
+                    if actor.routine_timer > 0 {
+                        actor.routine_timer -= 1;
+                    } else {
+                        needs_next_routine.push(idx);
+                    }
                 }
             }
         }
 
-        // Complete chat pairings only once the visitor arrives beside a stationary, free partner.
+        // Complete chat pairings only once the visitor arrives beside a stationary, free partner,
+        // turning both buddies to face each other!
         for idx in arrived_chat {
             let my_id = self.actors[idx].item_id.clone();
             let Some(partner_id) = self.actors[idx].chat_partner.clone() else {
@@ -697,6 +780,9 @@ impl State {
                     && (self.actors[p].x - ax).hypot(self.actors[p].y - ay) < 32.0
             });
             if let Some(p_idx) = partner_ok {
+                let (px, py) = (self.actors[p_idx].x, self.actors[p_idx].y);
+                self.actors[idx].facing = Facing::from_delta(px - ax, py - ay);
+                self.actors[p_idx].facing = Facing::from_delta(ax - px, ay - py);
                 self.actors[p_idx].chat_partner = Some(my_id);
                 self.actors[p_idx].routine_timer = self.actors[p_idx].routine_timer.max(12);
             } else {
@@ -706,7 +792,38 @@ impl State {
             }
         }
 
-        // Assign fresh cozy breakroom routines to any waiting actor whose timer expired.
+        // Update interactive room props (EXIT door opens when an actor approaches/enters/exits;
+        // vending & cooler glow/dispense while a buddy is actively using them).
+        let want_door = self.actors.iter().enumerate().any(|(i, a)| {
+            let dist_door = (a.x - DOOR_SPOT.0).hypot(a.y - DOOR_SPOT.1);
+            let activity = activities.get(i).copied().unwrap_or(Activity::Waiting);
+            let approaching_or_leaving = dist_door < 36.0 && !a.waypoints.is_empty();
+            let doorway_transition = a.is_stepped_out(activity) && (a.routine_timer <= 2 || a.routine_timer >= 16);
+            approaching_or_leaving || doorway_transition
+        });
+        let want_vending = self.actors.iter().enumerate().any(|(i, a)| {
+            activities.get(i) == Some(&Activity::Waiting)
+                && a.routine == Routine::Vending
+                && a.waypoints.is_empty()
+                && (a.x - VENDING_SPOT.0).hypot(a.y - VENDING_SPOT.1) < 6.0
+        });
+        let want_cooler = self.actors.iter().enumerate().any(|(i, a)| {
+            activities.get(i) == Some(&Activity::Waiting)
+                && a.routine == Routine::Cooler
+                && a.waypoints.is_empty()
+                && (a.x - COOLER_SPOT.0).hypot(a.y - COOLER_SPOT.1) < 6.0
+        });
+        let ramp = |cur: &mut f32, on: bool| {
+            let step = 0.25;
+            *cur = if on {
+                (*cur + step).min(1.0)
+            } else {
+                (*cur - step).max(0.0)
+            };
+        };
+        ramp(&mut self.door_open, want_door);
+        ramp(&mut self.vending_active, want_vending);
+        ramp(&mut self.cooler_active, want_cooler);
         let expiring: HashSet<usize> = needs_next_routine.iter().copied().collect();
         for idx in needs_next_routine {
             let current = self.actors[idx].routine;
@@ -1273,5 +1390,46 @@ mod tests {
         state.sync(&[]);
         assert!(!state.is_typing());
         assert!(!state.has_dialogue());
+    }
+
+    #[test]
+    fn four_way_facing_stride_and_interactive_props_track_world_interactions() {
+        let mut state = State::default();
+        let items = vec![agent_item("antigravity:a1", false), agent_item("claude:a2", false)];
+        state.sync(&items);
+
+        state.actors[0].routine = Routine::Away;
+        state.actors[0].routine_timer = 18;
+        state.actors[0].waypoints = plan_route((state.actors[0].x, state.actors[0].y), DOOR_SPOT);
+        let mut saw_stride = false;
+        let mut saw_door_open = false;
+        for _ in 0..600 {
+            state.frame(&items);
+            if state.actors[0].stride_phase > 0.0 {
+                saw_stride = true;
+            }
+            if state.door_open > 0.5 {
+                saw_door_open = true;
+            }
+            if state.actors[0].is_stepped_out(Activity::Waiting) {
+                break;
+            }
+        }
+        assert!(saw_stride, "walking actor never advanced continuous stride_phase");
+        assert!(saw_door_open, "EXIT door never opened when actor approached DOOR_SPOT");
+        assert_eq!(state.actors[0].facing, Facing::Left);
+
+        state.actors[1].routine = Routine::Vending;
+        state.actors[1].routine_timer = 14;
+        state.actors[1].waypoints = plan_route((state.actors[1].x, state.actors[1].y), VENDING_SPOT);
+        for _ in 0..600 {
+            state.frame(&items);
+            if state.actors[1].waypoints.is_empty() && state.vending_active >= 1.0 {
+                break;
+            }
+        }
+        assert_eq!(state.actors[1].facing, Facing::Back);
+        assert_eq!(state.actors[1].carrying, Carry::Can);
+        assert!(state.vending_active >= 1.0);
     }
 }

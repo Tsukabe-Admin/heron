@@ -222,8 +222,8 @@ fn scene(state: &State, solar: SolarBlend, items: &[Item], seen: &HashMap<Want, 
                 at_desk: actor.is_at_desk(),
                 walking: !actor.waypoints.is_empty(),
                 flip: actor.faces_right,
-                // A walking sprite's legs go by the faster clock, so that they move with
-                // every frame the window draws of its walk.
+                facing: actor.facing,
+                stride_phase: actor.stride_phase,
                 clock: if actor.pose(activity) == Pose::Walking {
                     state.stride()
                 } else {
@@ -248,6 +248,9 @@ fn scene(state: &State, solar: SolarBlend, items: &[Item], seen: &HashMap<Want, 
         primary_id: state.primary_id(items),
         agents,
         hardware,
+        door_open: state.door_open,
+        vending_active: state.vending_active,
+        cooler_active: state.cooler_active,
     }
 }
 

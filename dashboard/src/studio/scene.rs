@@ -27,8 +27,8 @@ use crate::{
         room::{
             self, COOLER, COOLER_SPOT, DESKS, DOOR, DOOR_SPOT, PLANT, RACK, STATION, VENDING, VENDING_SPOT, VH, VW,
         },
-        sim::{Activity, Routine, TrackingMode},
-        sprites::{Carry, Pose, SpriteKind, draw_decor, draw_sprite, px},
+        sim::{Activity, Facing, Routine, TrackingMode},
+        sprites::{Carry, Pose, SpriteKind, draw_overhead, draw_sprite, px},
     },
 };
 
@@ -48,6 +48,10 @@ pub struct AgentView {
     pub walking: bool,
     /// Mirrored, because it last walked to the right.
     pub flip: bool,
+    /// Four-way world facing for 3D claymation locomotion and prop interaction.
+    pub facing: Facing,
+    /// Continuous normalized stride phase (`0.0..1.0`) while walking.
+    pub stride_phase: f32,
     /// The clock its sprite moves by (`draw_sprite`'s `tick`).
     pub clock: u64,
     pub stepped_out: bool,
@@ -77,6 +81,10 @@ pub struct Scene {
     pub primary_id: Option<String>,
     pub agents: Vec<AgentView>,
     pub hardware: HardwareView,
+    /// Smoothly animated interactive room prop intensities (`0.0..=1.0`).
+    pub door_open: f32,
+    pub vending_active: f32,
+    pub cooler_active: f32,
 }
 
 /// Animated mascot portrait for the RPG dialogue box, Wall cards, and Agent detail sheet.
@@ -1128,12 +1136,47 @@ fn draw_clay_image(
     );
 }
 
-fn draw_blended_room(frame: &mut Frame, bounds: Rectangle, solar: SolarBlend) {
+fn draw_blended_room(frame: &mut Frame, bounds: Rectangle, solar: SolarBlend, scene: &Scene) {
     let pack = clay::rooms();
     draw_clay_image(frame, bounds, pack.room(solar.base), iced::Radians(0.0), 1.0);
     if let Some((over, alpha)) = solar.overlay {
         draw_clay_image(frame, bounds, pack.room(over), iced::Radians(0.0), alpha);
     }
+    let origin = bounds.position();
+    let scale = bounds.width / VW;
+    let mut draw_prop =
+        |intensity: f32,
+         (vx, vy, vw, vh): (f32, f32, f32, f32),
+         get: fn(&clay::InteractiveProps, SkyPhase) -> iced::widget::image::Handle| {
+            if intensity <= 0.01 {
+                return;
+            }
+            let rect = Rectangle::new(
+                Point::new(origin.x + vx * scale, origin.y + vy * scale),
+                Size::new(vw * scale, vh * scale),
+            );
+            draw_clay_image(frame, rect, get(&pack.props, solar.base), iced::Radians(0.0), intensity);
+            if let Some((over, alpha)) = solar.overlay {
+                draw_clay_image(
+                    frame,
+                    rect,
+                    get(&pack.props, over),
+                    iced::Radians(0.0),
+                    intensity * alpha,
+                );
+            }
+        };
+    draw_prop(scene.door_open, clay::DOOR_OPEN_RECT, clay::InteractiveProps::door_open);
+    draw_prop(
+        scene.vending_active,
+        clay::VENDING_ACTIVE_RECT,
+        clay::InteractiveProps::vending_active,
+    );
+    draw_prop(
+        scene.cooler_active,
+        clay::COOLER_ACTIVE_RECT,
+        clay::InteractiveProps::cooler_active,
+    );
 }
 
 fn draw_blended_desks_front(frame: &mut Frame, bounds: Rectangle, solar: SolarBlend) {
@@ -1141,6 +1184,25 @@ fn draw_blended_desks_front(frame: &mut Frame, bounds: Rectangle, solar: SolarBl
     draw_clay_image(frame, bounds, pack.desks_front(solar.base), iced::Radians(0.0), 1.0);
     if let Some((over, alpha)) = solar.overlay {
         draw_clay_image(frame, bounds, pack.desks_front(over), iced::Radians(0.0), alpha);
+    }
+}
+
+fn draw_blended_handle(
+    frame: &mut Frame,
+    bounds: Rectangle,
+    day: iced::widget::image::Handle,
+    night: iced::widget::image::Handle,
+    solar: SolarBlend,
+    rotation: iced::Radians,
+) {
+    let n = solar.nightness.clamp(0.0, 1.0);
+    if n <= 0.02 {
+        draw_clay_image(frame, bounds, day, rotation, 1.0);
+    } else if n >= 0.98 {
+        draw_clay_image(frame, bounds, night, rotation, 1.0);
+    } else {
+        draw_clay_image(frame, bounds, day, rotation, 1.0);
+        draw_clay_image(frame, bounds, night, rotation, n);
     }
 }
 
@@ -1153,27 +1215,71 @@ fn draw_blended_sprite(
     rotation: iced::Radians,
 ) {
     let pack = clay::sprites();
-    let n = solar.nightness.clamp(0.0, 1.0);
-    if n <= 0.02 {
-        draw_clay_image(
-            frame,
-            bounds,
-            pack.sprite(kind, Mode::LightGrey).handle(flip),
-            rotation,
-            1.0,
+    draw_blended_handle(
+        frame,
+        bounds,
+        pack.sprite(kind, Mode::LightGrey).handle(flip),
+        pack.sprite(kind, Mode::Dark).handle(flip),
+        solar,
+        rotation,
+    );
+}
+
+fn draw_clay_agent(frame: &mut Frame, agent: &AgentView, origin: Point, scale: f32, solar: SolarBlend, tick: u64) {
+    let pack = clay::sprites();
+    let mode = solar.pixel_mode();
+    let (cx, fy) = agent_clay_foot(agent);
+    let h_vx = clay::height_vx(agent.sprite);
+
+    let (bob, rect) = if let (Some(day_sheet), Some(night_sheet)) = (
+        pack.anim_sheet(agent.sprite, Mode::LightGrey),
+        pack.anim_sheet(agent.sprite, Mode::Dark),
+    ) {
+        let (f_idx, flip) = clay::anim_frame(agent.facing, agent.pose, agent.stride_phase, tick);
+        let bob = clay::anim_bob(agent.pose, agent.stride_phase, tick);
+        let spr = day_sheet.frame(f_idx);
+        let w_vx = h_vx * spr.aspect();
+        let rect = Rectangle::new(
+            Point::new(
+                origin.x + (cx - w_vx * 0.5) * scale,
+                origin.y + (fy + bob - h_vx) * scale,
+            ),
+            Size::new(w_vx * scale, h_vx * scale),
         );
-    } else if n >= 0.98 {
-        draw_clay_image(frame, bounds, pack.sprite(kind, Mode::Dark).handle(flip), rotation, 1.0);
+        draw_blended_handle(
+            frame,
+            rect,
+            day_sheet.frame(f_idx).handle(flip),
+            night_sheet.frame(f_idx).handle(flip),
+            solar,
+            iced::Radians(0.0),
+        );
+        (bob, rect)
     } else {
-        // Smooth linear Day -> Night cross-fade with no abrupt snap at the 0.98 threshold.
-        draw_clay_image(
-            frame,
-            bounds,
-            pack.sprite(kind, Mode::LightGrey).handle(flip),
-            rotation,
-            1.0,
-        );
-        draw_clay_image(frame, bounds, pack.sprite(kind, Mode::Dark).handle(flip), rotation, n);
+        let (bob, rot) = clay::motion(agent.pose, agent.clock);
+        let rect = clay::sprite_rect(agent.sprite, mode, origin, scale, cx, fy, bob);
+        draw_blended_sprite(frame, rect, agent.sprite, agent.flip, solar, rot);
+        (bob, rect)
+    };
+
+    // Draw sculpted 3D Blender Cycles held prop right beside the mascot's hand (depth-sorted!).
+    if let Some(prop_handle) = pack.held_prop(agent.carry, agent.pose) {
+        let side = match agent.facing {
+            Facing::Left => -1.0,
+            Facing::Right => 1.0,
+            _ => {
+                if agent.flip {
+                    -1.0
+                } else {
+                    1.0
+                }
+            }
+        };
+        let prop_sz = (h_vx * 0.36).clamp(5.5, 7.2) * scale;
+        let px_x = rect.x + rect.width * (0.5 + side * 0.36) - prop_sz * 0.5;
+        let px_y = rect.y + rect.height * 0.56 + bob * scale * 0.4 - prop_sz * 0.5;
+        let prop_rect = Rectangle::new(Point::new(px_x, px_y), Size::new(prop_sz, prop_sz));
+        draw_clay_image(frame, prop_rect, prop_handle, iced::Radians(0.0), 1.0);
     }
 }
 
@@ -1388,10 +1494,7 @@ impl ClayLayer {
         for (_, subject) in visible {
             match subject {
                 Subject::Agent(agent) => {
-                    let (cx, fy) = agent_clay_foot(agent);
-                    let (bob, rot) = clay::motion(agent.pose, agent.clock);
-                    let rect = clay::sprite_rect(agent.sprite, mode, origin, scale, cx, fy, bob);
-                    draw_blended_sprite(frame, rect, agent.sprite, agent.flip, self.scene.solar, rot);
+                    draw_clay_agent(frame, agent, origin, scale, self.scene.solar, self.scene.tick);
                 }
                 Subject::Llama => {
                     let (bob, rot) = clay::motion(Pose::Working, self.scene.tick);
@@ -1410,9 +1513,9 @@ impl ClayLayer {
         }
     }
 
-    /// Draws decor (handheld items + overhead status emblems) for one depth slice, vertically
-    /// anchored to each 3D clay mascot's true sculpted height (`clay::height_vx`) so emblems never
-    /// collide with tall mascots (`Mythos`, `Argon`, `Neon`).
+    /// Draws overhead status emblems (`?`, thinking dots, chat bubble, music note) anchored above
+    /// each 3D clay mascot's true sculpted height (`clay::height_vx`). Handheld items are rendered
+    /// as real 3D clay props inside `draw_clay_agent` instead of 2D pixel boxes.
     fn draw_decor_slice(&self, frame: &mut Frame, origin: Point, scale: f32, front_only: bool) {
         for agent in self.scene.agents.iter().filter(|a| !a.stepped_out) {
             let in_slice = if front_only {
@@ -1425,19 +1528,7 @@ impl ClayLayer {
             }
             let (_, fy) = agent_clay_foot(agent);
             let clay_top_vy = fy - clay::height_vx(agent.sprite);
-            let (bob, _) = clay::motion(agent.pose, agent.clock);
-            draw_decor(
-                frame,
-                origin,
-                agent.x,
-                clay_top_vy,
-                agent.clock,
-                scale,
-                agent.pose,
-                agent.carry,
-                agent.flip,
-                bob,
-            );
+            draw_overhead(frame, origin, agent.x, clay_top_vy, agent.clock, scale, agent.pose);
         }
     }
 
@@ -1518,7 +1609,7 @@ impl canvas::Program<Act> for ClayLayer {
                 let mut bg = Frame::new(renderer, bounds.size());
                 bg.fill_rectangle(Point::ORIGIN, bounds.size(), solar_matte(solar));
                 let mut room_f = Frame::new(renderer, bounds.size());
-                room_f.with_clip(view.rect, |f| draw_blended_room(f, room_bounds, solar));
+                room_f.with_clip(view.rect, |f| draw_blended_room(f, room_bounds, solar, &self.scene));
                 vec![bg.into_geometry(), room_f.into_geometry()]
             }
             ClayPass::BackFx => {
@@ -1582,7 +1673,7 @@ impl canvas::Program<Act> for ClayLayer {
                 pic.with_clip(lens.body, |f| {
                     let origin = lens.origin();
                     let z_bounds = Rectangle::new(origin, Size::new(VW * lens.zoom, VH * lens.zoom));
-                    draw_blended_room(f, z_bounds, solar);
+                    draw_blended_room(f, z_bounds, solar, &self.scene);
                 });
                 vec![pic.into_geometry()]
             }
@@ -1758,6 +1849,8 @@ mod tests {
             at_desk: (x, y) == room::seat_pos(desk),
             walking: false,
             flip: false,
+            facing: Facing::Front,
+            stride_phase: 0.0,
             clock: 0,
             stepped_out: false,
             pose: Pose::Working,
@@ -1826,6 +1919,9 @@ mod tests {
             primary_id: Some("a2".to_owned()),
             agents: vec![a0, a1, a2, a3],
             hardware: HardwareView::default(),
+            door_open: 0.0,
+            vending_active: 0.0,
+            cooler_active: 0.0,
         };
 
         // A click on the standing sprite hits it, not the desk it stands in front of.
