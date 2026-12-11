@@ -122,6 +122,91 @@ pub fn output_within(program: &str, args: &[&str], timeout: Duration) -> io::Res
     Ok(Output { status, stdout, stderr })
 }
 
+/// Runs `program` with `args` within `timeout`, retaining at most the final `max_stdout` bytes of
+/// stdout (and 4 KiB of stderr) in memory so noisy or hung subprocesses can never OOM or wedge a
+/// caller. Kills the child's entire process group if the deadline passes.
+pub fn output_within_tail(program: &str, args: &[&str], timeout: Duration, max_stdout: usize) -> io::Result<Output> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: runs in the child before `exec` and only invokes async-signal-safe `setpgid`.
+    unsafe {
+        command.pre_exec(|| {
+            let _ = libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    let out_thread = read_pipe_tail(child.stdout.take(), max_stdout);
+    let err_thread = read_pipe_tail(child.stderr.take(), 4096);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+                // SAFETY: `pgid` is the child's process group created via `setpgid(0, 0)`.
+                unsafe {
+                    libc::killpg(pgid, libc::SIGKILL);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{program} did not finish within {timeout:?}"),
+            ));
+        };
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    };
+    let stdout = out_thread
+        .join()
+        .map_err(|_| io::Error::other("stdout reader panicked"))??;
+    let stderr = err_thread
+        .join()
+        .map_err(|_| io::Error::other("stderr reader panicked"))??;
+    Ok(Output { status, stdout, stderr })
+}
+
+fn read_pipe_tail(
+    pipe: Option<impl Read + Send + 'static>,
+    max_bytes: usize,
+) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        let Some(mut pipe) = pipe else {
+            return Ok(Vec::new());
+        };
+        let cap = max_bytes.max(1);
+        let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = pipe.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if n >= cap {
+                buf.clear();
+                buf.extend_from_slice(&chunk[n - cap..n]);
+            } else {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > cap * 2 {
+                    let drop_n = buf.len() - cap;
+                    buf.drain(..drop_n);
+                }
+            }
+        }
+        if buf.len() > cap {
+            let drop_n = buf.len() - cap;
+            buf.drain(..drop_n);
+        }
+        Ok(buf)
+    })
+}
+
 fn read_pipe(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<io::Result<Vec<u8>>> {
     thread::spawn(move || {
         let Some(mut pipe) = pipe else {
@@ -152,6 +237,27 @@ mod tests {
             "took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn output_within_tail_bounds_memory_and_enforces_timeout() {
+        // Oversized output (~100 KiB) must retain only the final 256 bytes without error.
+        let out = output_within_tail(
+            "sh",
+            &["-c", "head -c 100000 /dev/zero | tr '\\0' 'A'; printf 'TAIL_MARKER'"],
+            Duration::from_secs(2),
+            256,
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 256);
+        assert!(out.stdout.ends_with(b"TAIL_MARKER"));
+
+        // Slow command times out and kills its process group promptly.
+        let started = Instant::now();
+        let err = output_within_tail("sh", &["-c", "sleep 5"], Duration::from_millis(100), 256).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

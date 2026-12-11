@@ -1035,10 +1035,18 @@ enum ClayPass {
     Backdrop,
     BackFx,
     BackCast,
+    BackDecor,
+    FrontDesks,
     FrontFx,
     FrontCast,
     Overlay,
-    LensImages,
+    LensBack,
+    LensBackFx,
+    LensBackCast,
+    LensBackDecor,
+    LensFrontDesks,
+    LensFrontFx,
+    LensFrontCast,
     Chrome,
 }
 
@@ -1047,9 +1055,10 @@ struct ClayLayer {
     pass: ClayPass,
 }
 
-/// Builds the multi-layer 3D Clay Heron Studio stage using `iced::widget::stack` so every
-/// raster layer (3D room, back sprites, transparent front-desk cutout, front sprites, 2x Focus
-/// Lock lens) interleaves cleanly with live vector CRT screens, shadows, CCTV boxes, and chrome.
+/// Builds the multi-layer 3D Clay Heron Studio stage using `iced::widget::stack` so every raster
+/// layer (3D room, back sprites + llama sorted by feet depth, transparent front-desk cutout, front
+/// sprites, and the 2x Focus Lock lens) interleaves cleanly with live vector CRT screens, contact
+/// shadows, depth-sorted decor, CCTV boxes, and HUD chrome.
 pub fn clay_stage<'a>(scene: Scene) -> Element<'a, Act> {
     let shared = Arc::new(scene);
     let layer = |pass: ClayPass| -> Element<'a, Act> {
@@ -1065,10 +1074,18 @@ pub fn clay_stage<'a>(scene: Scene) -> Element<'a, Act> {
         layer(ClayPass::Backdrop),
         layer(ClayPass::BackFx),
         layer(ClayPass::BackCast),
+        layer(ClayPass::BackDecor),
+        layer(ClayPass::FrontDesks),
         layer(ClayPass::FrontFx),
         layer(ClayPass::FrontCast),
         layer(ClayPass::Overlay),
-        layer(ClayPass::LensImages),
+        layer(ClayPass::LensBack),
+        layer(ClayPass::LensBackFx),
+        layer(ClayPass::LensBackCast),
+        layer(ClayPass::LensBackDecor),
+        layer(ClayPass::LensFrontDesks),
+        layer(ClayPass::LensFrontFx),
+        layer(ClayPass::LensFrontCast),
         layer(ClayPass::Chrome),
     ]
     .width(Fill)
@@ -1112,7 +1129,7 @@ fn draw_clay_image(
 }
 
 fn draw_blended_room(frame: &mut Frame, bounds: Rectangle, solar: SolarBlend) {
-    let pack = clay::assets();
+    let pack = clay::rooms();
     draw_clay_image(frame, bounds, pack.room(solar.base), iced::Radians(0.0), 1.0);
     if let Some((over, alpha)) = solar.overlay {
         draw_clay_image(frame, bounds, pack.room(over), iced::Radians(0.0), alpha);
@@ -1120,7 +1137,7 @@ fn draw_blended_room(frame: &mut Frame, bounds: Rectangle, solar: SolarBlend) {
 }
 
 fn draw_blended_desks_front(frame: &mut Frame, bounds: Rectangle, solar: SolarBlend) {
-    let pack = clay::assets();
+    let pack = clay::rooms();
     draw_clay_image(frame, bounds, pack.desks_front(solar.base), iced::Radians(0.0), 1.0);
     if let Some((over, alpha)) = solar.overlay {
         draw_clay_image(frame, bounds, pack.desks_front(over), iced::Radians(0.0), alpha);
@@ -1135,7 +1152,7 @@ fn draw_blended_sprite(
     solar: SolarBlend,
     rotation: iced::Radians,
 ) {
-    let pack = clay::assets();
+    let pack = clay::sprites();
     let n = solar.nightness.clamp(0.0, 1.0);
     if n <= 0.02 {
         draw_clay_image(
@@ -1148,7 +1165,7 @@ fn draw_blended_sprite(
     } else if n >= 0.98 {
         draw_clay_image(frame, bounds, pack.sprite(kind, Mode::Dark).handle(flip), rotation, 1.0);
     } else {
-        // Draw opaque Day clay body first, then cross-fade Night clay lighting right over it.
+        // Smooth linear Day -> Night cross-fade with no abrupt snap at the 0.98 threshold.
         draw_clay_image(
             frame,
             bounds,
@@ -1156,13 +1173,7 @@ fn draw_blended_sprite(
             rotation,
             1.0,
         );
-        draw_clay_image(
-            frame,
-            bounds,
-            pack.sprite(kind, Mode::Dark).handle(flip),
-            rotation,
-            n * 0.88,
-        );
+        draw_clay_image(frame, bounds, pack.sprite(kind, Mode::Dark).handle(flip), rotation, n);
     }
 }
 
@@ -1348,13 +1359,19 @@ fn draw_clay_rack_leds(frame: &mut Frame, hardware: &HardwareView, tick: u64, or
 }
 
 impl ClayLayer {
+    /// Draws either the back depth slice (`feet < FRONT_DEPTH_CUTOFF`, sorted together with the
+    /// Ollama llama at `LLAMA_FOOT.1 = 102.8`) or the front depth slice (`feet >= FRONT_DEPTH_CUTOFF`).
     fn draw_sprites_slice(&self, frame: &mut Frame, origin: Point, scale: f32, front_only: bool) {
-        let mut visible: Vec<(f32, &AgentView)> = self
+        enum Subject<'a> {
+            Agent(&'a AgentView),
+            Llama,
+        }
+        let mut visible: Vec<(f32, Subject<'_>)> = self
             .scene
             .agents
             .iter()
             .filter(|a| !a.stepped_out)
-            .map(|a| (agent_feet_depth(a), a))
+            .map(|a| (agent_feet_depth(a), Subject::Agent(a)))
             .filter(|(feet, _)| {
                 if front_only {
                     *feet >= clay::FRONT_DEPTH_CUTOFF
@@ -1363,36 +1380,103 @@ impl ClayLayer {
                 }
             })
             .collect();
+        if !front_only && self.scene.hardware.local_label.is_some() {
+            visible.push((clay::LLAMA_FOOT.1, Subject::Llama));
+        }
         visible.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mode = self.scene.solar.pixel_mode();
-        for (_, agent) in visible {
-            let (cx, fy) = agent_clay_foot(agent);
-            let (bob, rot) = clay::motion(agent.pose, agent.clock);
-            let rect = clay::sprite_rect(agent.sprite, mode, origin, scale, cx, fy, bob);
-            draw_blended_sprite(frame, rect, agent.sprite, agent.flip, self.scene.solar, rot);
+        for (_, subject) in visible {
+            match subject {
+                Subject::Agent(agent) => {
+                    let (cx, fy) = agent_clay_foot(agent);
+                    let (bob, rot) = clay::motion(agent.pose, agent.clock);
+                    let rect = clay::sprite_rect(agent.sprite, mode, origin, scale, cx, fy, bob);
+                    draw_blended_sprite(frame, rect, agent.sprite, agent.flip, self.scene.solar, rot);
+                }
+                Subject::Llama => {
+                    let (bob, rot) = clay::motion(Pose::Working, self.scene.tick);
+                    let rect = clay::sprite_rect(
+                        SpriteKind::Local,
+                        mode,
+                        origin,
+                        scale,
+                        clay::LLAMA_FOOT.0,
+                        clay::LLAMA_FOOT.1,
+                        bob,
+                    );
+                    draw_blended_sprite(frame, rect, SpriteKind::Local, false, self.scene.solar, rot);
+                }
+            }
         }
     }
 
-    fn draw_llama(&self, frame: &mut Frame, origin: Point, scale: f32) {
-        if self.scene.hardware.local_label.is_none() {
-            return;
+    /// Draws decor (handheld items + overhead status emblems) for one depth slice, vertically
+    /// anchored to each 3D clay mascot's true sculpted height (`clay::height_vx`) so emblems never
+    /// collide with tall mascots (`Mythos`, `Argon`, `Neon`).
+    fn draw_decor_slice(&self, frame: &mut Frame, origin: Point, scale: f32, front_only: bool) {
+        for agent in self.scene.agents.iter().filter(|a| !a.stepped_out) {
+            let in_slice = if front_only {
+                agent_feet_depth(agent) >= clay::FRONT_DEPTH_CUTOFF
+            } else {
+                agent_feet_depth(agent) < clay::FRONT_DEPTH_CUTOFF
+            };
+            if !in_slice {
+                continue;
+            }
+            let (_, fy) = agent_clay_foot(agent);
+            let clay_top_vy = fy - clay::height_vx(agent.sprite);
+            let (bob, _) = clay::motion(agent.pose, agent.clock);
+            draw_decor(
+                frame,
+                origin,
+                agent.x,
+                clay_top_vy,
+                agent.clock,
+                scale,
+                agent.pose,
+                agent.carry,
+                agent.flip,
+                bob,
+            );
         }
-        let (bob, rot) = clay::motion(Pose::Working, self.scene.tick);
-        let rect = clay::sprite_rect(
-            SpriteKind::Local,
-            self.scene.solar.pixel_mode(),
-            origin,
-            scale,
-            clay::LLAMA_FOOT.0,
-            clay::LLAMA_FOOT.1,
-            bob,
-        );
-        draw_blended_sprite(frame, rect, SpriteKind::Local, false, self.scene.solar, rot);
     }
+
     fn draw_crts_range(&self, frame: &mut Frame, desks: std::ops::Range<usize>, origin: Point, scale: f32) {
         for desk in desks {
             let occupant = self.scene.agents.iter().find(|a| a.desk == desk);
             draw_clay_crt(frame, desk, occupant, self.scene.tick, origin, scale);
+        }
+    }
+
+    fn draw_back_fx(&self, frame: &mut Frame, origin: Point, scale: f32, solar: SolarBlend) {
+        self.draw_crts_range(frame, 0..3, origin, scale);
+        draw_clay_rack_leds(frame, &self.scene.hardware, self.scene.tick, origin, scale);
+        for agent in self.scene.agents.iter().filter(|a| !a.stepped_out) {
+            if agent_feet_depth(agent) < clay::FRONT_DEPTH_CUTOFF {
+                let (cx, fy) = agent_clay_foot(agent);
+                draw_clay_shadow(frame, origin, scale, cx, fy, agent.sprite, solar.nightness);
+            }
+        }
+        if self.scene.hardware.local_label.is_some() {
+            draw_clay_shadow(
+                frame,
+                origin,
+                scale,
+                clay::LLAMA_FOOT.0,
+                clay::LLAMA_FOOT.1,
+                SpriteKind::Local,
+                solar.nightness,
+            );
+        }
+    }
+
+    fn draw_front_fx(&self, frame: &mut Frame, origin: Point, scale: f32, solar: SolarBlend) {
+        self.draw_crts_range(frame, 3..6, origin, scale);
+        for agent in self.scene.agents.iter().filter(|a| !a.stepped_out) {
+            if agent_feet_depth(agent) >= clay::FRONT_DEPTH_CUTOFF {
+                let (cx, fy) = agent_clay_foot(agent);
+                draw_clay_shadow(frame, origin, scale, cx, fy, agent.sprite, solar.nightness);
+            }
         }
     }
 }
@@ -1439,55 +1523,37 @@ impl canvas::Program<Act> for ClayLayer {
             }
             ClayPass::BackFx => {
                 let mut fx = Frame::new(renderer, bounds.size());
-                fx.with_clip(view.rect, |f| {
-                    self.draw_crts_range(f, 0..3, view.origin, view.scale);
-                    draw_clay_rack_leds(f, &self.scene.hardware, self.scene.tick, view.origin, view.scale);
-                    for agent in self.scene.agents.iter().filter(|a| !a.stepped_out) {
-                        if agent_feet_depth(agent) < clay::FRONT_DEPTH_CUTOFF {
-                            let (cx, fy) = agent_clay_foot(agent);
-                            draw_clay_shadow(f, view.origin, view.scale, cx, fy, agent.sprite, solar.nightness);
-                        }
-                    }
-                });
+                fx.with_clip(view.rect, |f| self.draw_back_fx(f, view.origin, view.scale, solar));
                 vec![fx.into_geometry()]
             }
             ClayPass::BackCast => {
                 let mut cast = Frame::new(renderer, bounds.size());
                 cast.with_clip(view.rect, |f| {
                     self.draw_sprites_slice(f, view.origin, view.scale, false);
-                    draw_blended_desks_front(f, room_bounds, solar);
                 });
                 vec![cast.into_geometry()]
             }
+            ClayPass::BackDecor => {
+                let mut dec = Frame::new(renderer, bounds.size());
+                dec.with_clip(view.rect, |f| {
+                    self.draw_decor_slice(f, view.origin, view.scale, false);
+                });
+                vec![dec.into_geometry()]
+            }
+            ClayPass::FrontDesks => {
+                let mut desks = Frame::new(renderer, bounds.size());
+                desks.with_clip(view.rect, |f| draw_blended_desks_front(f, room_bounds, solar));
+                vec![desks.into_geometry()]
+            }
             ClayPass::FrontFx => {
                 let mut fx = Frame::new(renderer, bounds.size());
-                fx.with_clip(view.rect, |f| {
-                    self.draw_crts_range(f, 3..6, view.origin, view.scale);
-                    for agent in self.scene.agents.iter().filter(|a| !a.stepped_out) {
-                        if agent_feet_depth(agent) >= clay::FRONT_DEPTH_CUTOFF {
-                            let (cx, fy) = agent_clay_foot(agent);
-                            draw_clay_shadow(f, view.origin, view.scale, cx, fy, agent.sprite, solar.nightness);
-                        }
-                    }
-                    if self.scene.hardware.local_label.is_some() {
-                        draw_clay_shadow(
-                            f,
-                            view.origin,
-                            view.scale,
-                            clay::LLAMA_FOOT.0,
-                            clay::LLAMA_FOOT.1,
-                            SpriteKind::Local,
-                            solar.nightness,
-                        );
-                    }
-                });
+                fx.with_clip(view.rect, |f| self.draw_front_fx(f, view.origin, view.scale, solar));
                 vec![fx.into_geometry()]
             }
             ClayPass::FrontCast => {
                 let mut cast = Frame::new(renderer, bounds.size());
                 cast.with_clip(view.rect, |f| {
                     self.draw_sprites_slice(f, view.origin, view.scale, true);
-                    self.draw_llama(f, view.origin, view.scale);
                 });
                 vec![cast.into_geometry()]
             }
@@ -1495,21 +1561,7 @@ impl canvas::Program<Act> for ClayLayer {
                 let mut layers = Vec::with_capacity(2);
                 let mut ov = Frame::new(renderer, bounds.size());
                 ov.with_clip(view.rect, |f| {
-                    for agent in self.scene.agents.iter().filter(|a| !a.stepped_out) {
-                        let (bob, _) = clay::motion(agent.pose, agent.clock);
-                        draw_decor(
-                            f,
-                            view.origin,
-                            agent.x,
-                            agent.y,
-                            agent.clock,
-                            view.scale,
-                            agent.pose,
-                            agent.carry,
-                            agent.flip,
-                            bob,
-                        );
-                    }
+                    self.draw_decor_slice(f, view.origin, view.scale, true);
                     if self.scene.tracking != TrackingMode::Off {
                         overlay::draw(&self.scene, f, &view, lens.as_ref().map(|(_, l)| l), &hud);
                     }
@@ -1522,7 +1574,7 @@ impl canvas::Program<Act> for ClayLayer {
                 }
                 layers
             }
-            ClayPass::LensImages => {
+            ClayPass::LensBack => {
                 let Some((_, lens)) = &lens else {
                     return Vec::new();
                 };
@@ -1531,25 +1583,73 @@ impl canvas::Program<Act> for ClayLayer {
                     let origin = lens.origin();
                     let z_bounds = Rectangle::new(origin, Size::new(VW * lens.zoom, VH * lens.zoom));
                     draw_blended_room(f, z_bounds, solar);
-                    self.draw_sprites_slice(f, origin, lens.zoom, false);
-                    draw_blended_desks_front(f, z_bounds, solar);
-                    self.draw_sprites_slice(f, origin, lens.zoom, true);
-                    self.draw_llama(f, origin, lens.zoom);
                 });
                 vec![pic.into_geometry()]
+            }
+            ClayPass::LensBackFx => {
+                let Some((_, lens)) = &lens else {
+                    return Vec::new();
+                };
+                let mut fx = Frame::new(renderer, bounds.size());
+                fx.with_clip(lens.body, |f| self.draw_back_fx(f, lens.origin(), lens.zoom, solar));
+                vec![fx.into_geometry()]
+            }
+            ClayPass::LensBackCast => {
+                let Some((_, lens)) = &lens else {
+                    return Vec::new();
+                };
+                let mut cast = Frame::new(renderer, bounds.size());
+                cast.with_clip(lens.body, |f| {
+                    self.draw_sprites_slice(f, lens.origin(), lens.zoom, false);
+                });
+                vec![cast.into_geometry()]
+            }
+            ClayPass::LensBackDecor => {
+                let Some((_, lens)) = &lens else {
+                    return Vec::new();
+                };
+                let mut dec = Frame::new(renderer, bounds.size());
+                dec.with_clip(lens.body, |f| {
+                    self.draw_decor_slice(f, lens.origin(), lens.zoom, false);
+                });
+                vec![dec.into_geometry()]
+            }
+            ClayPass::LensFrontDesks => {
+                let Some((_, lens)) = &lens else {
+                    return Vec::new();
+                };
+                let mut desks = Frame::new(renderer, bounds.size());
+                desks.with_clip(lens.body, |f| {
+                    let origin = lens.origin();
+                    let z_bounds = Rectangle::new(origin, Size::new(VW * lens.zoom, VH * lens.zoom));
+                    draw_blended_desks_front(f, z_bounds, solar);
+                });
+                vec![desks.into_geometry()]
+            }
+            ClayPass::LensFrontFx => {
+                let Some((_, lens)) = &lens else {
+                    return Vec::new();
+                };
+                let mut fx = Frame::new(renderer, bounds.size());
+                fx.with_clip(lens.body, |f| self.draw_front_fx(f, lens.origin(), lens.zoom, solar));
+                vec![fx.into_geometry()]
+            }
+            ClayPass::LensFrontCast => {
+                let Some((_, lens)) = &lens else {
+                    return Vec::new();
+                };
+                let mut cast = Frame::new(renderer, bounds.size());
+                cast.with_clip(lens.body, |f| {
+                    self.draw_sprites_slice(f, lens.origin(), lens.zoom, true);
+                });
+                vec![cast.into_geometry()]
             }
             ClayPass::Chrome => {
                 let mut layers = Vec::with_capacity(3);
                 if let Some((agent, lens)) = &lens {
                     let mut inside = Frame::new(renderer, bounds.size());
                     inside.with_clip(lens.body, |f| {
-                        let origin = lens.origin();
-                        self.draw_crts_range(f, 0..6, origin, lens.zoom);
-                        draw_clay_rack_leds(f, &self.scene.hardware, self.scene.tick, origin, lens.zoom);
-                        for a in self.scene.agents.iter().filter(|a| !a.stepped_out) {
-                            let (bob, _) = clay::motion(a.pose, a.clock);
-                            draw_decor(f, origin, a.x, a.y, a.clock, lens.zoom, a.pose, a.carry, a.flip, bob);
-                        }
+                        self.draw_decor_slice(f, lens.origin(), lens.zoom, true);
                         lens.draw_sight(f, self.scene.scanlines.then_some(p.scanline));
                     });
                     layers.push(inside.into_geometry());
@@ -1573,7 +1673,7 @@ impl<Message> canvas::Program<Message> for Portrait {
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         if self.clay {
-            let spr = clay::assets().sprite(self.kind, self.mode);
+            let spr = clay::sprites().sprite(self.kind, self.mode);
             let (bob_vx, rot) = if self.tick > 0 {
                 clay::motion(self.pose, self.tick)
             } else {

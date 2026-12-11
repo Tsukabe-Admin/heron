@@ -69,27 +69,38 @@ impl ClaySprite {
     }
 }
 
-/// Complete decoded 3D Clay Studio asset pack (rooms, front-desk depth layers, and 12 mascots in
-/// both Day and Night lighting).
-pub struct ClayAssets {
+/// Lazily decoded 3D Clay Studio room backgrounds and front-desk occlusion cutouts.
+/// Kept separate from `ClaySprites` so opening the Monitor Wall (which only renders 22×18 mascot
+/// portraits) never decodes 1280×720 room PNGs (~22 MB RGBA) until Heron Studio actually opens.
+pub struct ClayRooms {
     pub room_day: image::Handle,
     pub room_sunset: image::Handle,
     pub room_night: image::Handle,
     pub desks_front_day: image::Handle,
     pub desks_front_sunset: image::Handle,
     pub desks_front_night: image::Handle,
+}
+
+/// Lazily decoded 12 Day + 12 Night 3D clay mascot sprites (used by Wall portraits and Studio).
+pub struct ClaySprites {
     day_sprites: [ClaySprite; 12],
     night_sprites: [ClaySprite; 12],
 }
 
-static ASSETS: LazyLock<ClayAssets> = LazyLock::new(ClayAssets::decode_all);
+static ROOMS: LazyLock<ClayRooms> = LazyLock::new(ClayRooms::decode_all);
+static SPRITES: LazyLock<ClaySprites> = LazyLock::new(ClaySprites::decode_all);
 
-/// Returns the lazily decoded 3D Clay Studio asset pack.
-pub fn assets() -> &'static ClayAssets {
-    &ASSETS
+/// Returns the lazily decoded 3D Clay Studio rooms & front-desk depth layers.
+pub fn rooms() -> &'static ClayRooms {
+    &ROOMS
 }
 
-impl ClayAssets {
+/// Returns the lazily decoded 3D clay mascot sprite pack (does NOT decode Studio rooms).
+pub fn sprites() -> &'static ClaySprites {
+    &SPRITES
+}
+
+impl ClayRooms {
     pub fn room(&self, phase: SkyPhase) -> image::Handle {
         match phase {
             SkyPhase::Day => self.room_day.clone(),
@@ -106,6 +117,19 @@ impl ClayAssets {
         }
     }
 
+    fn decode_all() -> Self {
+        Self {
+            room_day: decode_handle(include_bytes!("../../assets/studio/room_day.png")),
+            room_sunset: decode_handle(include_bytes!("../../assets/studio/room_sunset.png")),
+            room_night: decode_handle(include_bytes!("../../assets/studio/room_night.png")),
+            desks_front_day: decode_handle(include_bytes!("../../assets/studio/desks_front_day.png")),
+            desks_front_sunset: decode_handle(include_bytes!("../../assets/studio/desks_front_sunset.png")),
+            desks_front_night: decode_handle(include_bytes!("../../assets/studio/desks_front_night.png")),
+        }
+    }
+}
+
+impl ClaySprites {
     pub fn sprite(&self, kind: SpriteKind, mode: Mode) -> &ClaySprite {
         let idx = sprite_index(kind);
         match mode {
@@ -116,12 +140,6 @@ impl ClayAssets {
 
     fn decode_all() -> Self {
         Self {
-            room_day: decode_handle(include_bytes!("../../assets/studio/room_day.png")),
-            room_sunset: decode_handle(include_bytes!("../../assets/studio/room_sunset.png")),
-            room_night: decode_handle(include_bytes!("../../assets/studio/room_night.png")),
-            desks_front_day: decode_handle(include_bytes!("../../assets/studio/desks_front_day.png")),
-            desks_front_sunset: decode_handle(include_bytes!("../../assets/studio/desks_front_sunset.png")),
-            desks_front_night: decode_handle(include_bytes!("../../assets/studio/desks_front_night.png")),
             day_sprites: [
                 decode_sprite(include_bytes!("../../assets/studio/sprites/hydrogen_day.png")),
                 decode_sprite(include_bytes!("../../assets/studio/sprites/carbon_day.png")),
@@ -264,7 +282,7 @@ pub fn sprite_rect(
     foot_y_vx: f32,
     bob_vx: f32,
 ) -> Rectangle {
-    let spr = assets().sprite(kind, mode);
+    let spr = sprites().sprite(kind, mode);
     let h_vx = height_vx(kind);
     let w_vx = h_vx * spr.aspect();
     let w = w_vx * scale;
@@ -280,14 +298,15 @@ mod tests {
 
     #[test]
     fn all_bundled_3d_clay_rooms_and_24_mascots_decode_cleanly() {
-        let pack = assets();
+        let room_pack = rooms();
         for phase in SkyPhase::ALL {
-            let _ = pack.room(phase);
-            let _ = pack.desks_front(phase);
+            let _ = room_pack.room(phase);
+            let _ = room_pack.desks_front(phase);
         }
+        let spr_pack = sprites();
         for kind in SpriteKind::ALL {
             for mode in [Mode::LightGrey, Mode::Dark] {
-                let s = pack.sprite(kind, mode);
+                let s = spr_pack.sprite(kind, mode);
                 assert!(s.width >= 64 && s.height >= 64, "{kind:?} {mode:?}");
                 assert!(s.aspect() > 0.5 && s.aspect() < 2.2, "{kind:?} aspect");
             }

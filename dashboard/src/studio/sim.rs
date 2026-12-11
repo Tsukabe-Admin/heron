@@ -357,8 +357,24 @@ impl State {
                         self.style = style;
                     }
                 }
-                "yolo_props" => self.yolo_props = value.trim() == "true",
-                "scanlines" => self.scanlines = value.trim() == "true",
+                "yolo_props" => {
+                    if let Some(on) = match value.trim() {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        _ => None,
+                    } {
+                        self.yolo_props = on;
+                    }
+                }
+                "scanlines" => {
+                    if let Some(on) = match value.trim() {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        _ => None,
+                    } {
+                        self.scanlines = on;
+                    }
+                }
                 _ => {}
             }
         }

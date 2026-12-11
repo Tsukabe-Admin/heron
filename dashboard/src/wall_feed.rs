@@ -48,11 +48,22 @@ pub struct WallFeed {
 }
 
 impl WallFeed {
-    /// Whether the periodic live-capture scheduler should subscribe to a timer at all.
-    /// Returns `false` whenever the window is unfocused, not on the Agents tab, or no Tern panes
-    /// are visible — guaranteeing zero polling wakeups while parked.
-    pub fn is_polling(&self, focused: bool, on_agents_wall: bool, has_tern_panes: bool) -> bool {
-        focused && on_agents_wall && has_tern_panes
+    /// Whether the periodic live-capture scheduler needs an active timer subscription.
+    /// Returns `false` when unfocused, off the Agents wall, or when every visible candidate pane
+    /// is quiet and already captured with an unchanged `last_output` — avoiding idle wakeups.
+    pub fn is_polling(&self, focused: bool, on_agents_wall: bool, candidates: &[PaneTarget]) -> bool {
+        if !focused || !on_agents_wall || candidates.is_empty() {
+            return false;
+        }
+        let capped = &candidates[..candidates.len().min(VISIBLE_LIMIT)];
+        capped.iter().any(|target| match self.entries.get(&target.pane) {
+            None => true,
+            Some(entry) => {
+                target.active
+                    || entry.last_output_seen.is_none()
+                    || (target.last_output.is_some() && target.last_output != entry.last_output_seen)
+            }
+        })
     }
 
     /// Picks at most one due Tern pane to capture now, respecting unfocused pause, single-flight
@@ -90,18 +101,32 @@ impl WallFeed {
         if now.saturating_duration_since(entry.captured_at) < min_gap {
             return false;
         }
-        // Quiet pane whose `last_output` hasn't moved since our last capture: skip subprocess!
+        // Quiet pane whose `last_output` hasn't moved since our last successful capture: skip!
         if !target.active && target.last_output.is_some() && target.last_output == entry.last_output_seen {
             return false;
         }
         true
     }
 
-    /// Records the result of a capture attempt (`None` on transient error backs off cleanly
-    /// while preserving previously captured lines).
-    pub fn finish(&mut self, pane: u64, now: Instant, last_output: Option<u64>, lines: Option<Vec<String>>) {
+    /// Records the result of a capture attempt.
+    /// - If `is_live` is `false` (pane closed while in flight), clears `in_flight` without
+    ///   resurrecting a dead cache entry.
+    /// - On transient error (`lines == None`), backs off via `captured_at = now` while keeping
+    ///   `last_output_seen` unchanged (or `None` if unseen), so quiet panes retry cleanly instead
+    ///   of staying blank forever.
+    pub fn finish(
+        &mut self,
+        pane: u64,
+        now: Instant,
+        last_output: Option<u64>,
+        lines: Option<Vec<String>>,
+        is_live: bool,
+    ) {
         if self.in_flight == Some(pane) {
             self.in_flight = None;
+        }
+        if !is_live {
+            return;
         }
         match (self.entries.get_mut(&pane), lines) {
             (Some(entry), Some(fresh)) => {
@@ -128,7 +153,7 @@ impl WallFeed {
                     PaneEntry {
                         lines: Vec::new(),
                         captured_at: now,
-                        last_output_seen: last_output,
+                        last_output_seen: None,
                     },
                 );
             }
@@ -172,16 +197,13 @@ mod tests {
         let now = Instant::now();
         let panes = [target(10, true, Some(100)), target(11, false, Some(90))];
 
-        assert!(!feed.is_polling(false, true, true));
-        assert!(!feed.is_polling(true, false, true));
-        assert!(!feed.is_polling(true, true, false));
-        assert!(feed.is_polling(true, true, true));
+        assert!(!feed.is_polling(false, true, &panes));
+        assert!(!feed.is_polling(true, false, &panes));
+        assert!(!feed.is_polling(true, true, &[]));
+        assert!(feed.is_polling(true, true, &panes));
 
-        // Unfocused: never schedules a capture even for unseen active panes.
         assert_eq!(feed.next_due(now, false, true, &panes), None);
-        // Focused on another tab/overlay: never schedules.
         assert_eq!(feed.next_due(now, true, false, &panes), None);
-        // Focus returns on Agents wall: immediately picks first unseen pane.
         let picked = feed.next_due(now, true, true, &panes);
         assert_eq!(picked, Some(target(10, true, Some(100))));
     }
@@ -192,33 +214,46 @@ mod tests {
         let t0 = Instant::now();
         let panes = [target(1, true, Some(50)), target(2, false, Some(40))];
 
-        // First pick: pane 1, and single-flight blocks pane 2 until pane 1 finishes.
         assert_eq!(feed.next_due(t0, true, true, &panes), Some(panes[0]));
         assert_eq!(feed.next_due(t0, true, true, &panes), None);
 
-        feed.finish(1, t0, Some(50), Some(vec!["cargo test".to_owned()]));
+        feed.finish(1, t0, Some(50), Some(vec!["cargo test".to_owned()]), true);
         assert_eq!(feed.lines(1), Some(&["cargo test".to_owned()][..]));
 
-        // Next pick round-robins to unseen pane 2.
         assert_eq!(feed.next_due(t0, true, true, &panes), Some(panes[1]));
-        feed.finish(2, t0, Some(40), Some(vec!["quiet".to_owned()]));
+        feed.finish(2, t0, Some(40), Some(vec!["quiet".to_owned()]), true);
 
-        // Within ACTIVE_INTERVAL (2s < 3s): neither pane is due.
         let t1 = t0 + Duration::from_secs(2);
         assert_eq!(feed.next_due(t1, true, true, &panes), None);
 
-        // After ACTIVE_INTERVAL (4s): active pane 1 is due again, idle pane 2 is not.
         let t2 = t0 + Duration::from_secs(4);
         assert_eq!(feed.next_due(t2, true, true, &panes), Some(panes[0]));
-        feed.finish(1, t2, Some(51), Some(vec!["ok 560 passed".to_owned()]));
+        feed.finish(1, t2, Some(51), Some(vec!["ok 560 passed".to_owned()]), true);
 
-        // After IDLE_INTERVAL (20s), idle pane 2 STILL skips because last_output == 40 didn't move.
+        assert!(!feed.is_polling(true, true, &[panes[1]]));
         let t3 = t0 + Duration::from_secs(20);
         assert_eq!(feed.next_due(t3, true, true, &[panes[1]]), None);
 
-        // Once pane 2's last_output moves to 60, it becomes due!
         let moved = target(2, false, Some(60));
+        assert!(feed.is_polling(true, true, &[moved]));
         assert_eq!(feed.next_due(t3, true, true, &[moved]), Some(moved));
+    }
+
+    #[test]
+    fn transient_first_error_retries_and_closed_panes_are_not_resurrected() {
+        let mut feed = WallFeed::default();
+        let t0 = Instant::now();
+        let idle = [target(9, false, Some(77))];
+
+        assert_eq!(feed.next_due(t0, true, true, &idle), Some(idle[0]));
+        feed.finish(9, t0, Some(77), None, true);
+        assert!(feed.is_polling(true, true, &idle));
+        assert_eq!(feed.next_due(t0 + Duration::from_secs(5), true, true, &idle), None);
+        assert_eq!(feed.next_due(t0 + IDLE_INTERVAL, true, true, &idle), Some(idle[0]));
+
+        feed.prune(&[]);
+        feed.finish(9, t0 + IDLE_INTERVAL, Some(77), Some(vec!["ghost".to_owned()]), false);
+        assert!(feed.lines(9).is_none());
     }
 
     #[test]
@@ -235,6 +270,7 @@ mod tests {
                 t0,
                 next.last_output,
                 Some(vec![format!("pane {}", next.pane)]),
+                true,
             );
         }
         assert_eq!(picked, vec![1, 2, 3, 4, 5, 6]);

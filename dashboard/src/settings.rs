@@ -266,8 +266,10 @@ impl DayNight {
             };
             match key.trim() {
                 "studio_sky_auto" => {
-                    self.studio_sky_auto = value.trim() == "true";
-                    has_new_studio_auto = true;
+                    if let Some(on) = parse_bool(value) {
+                        self.studio_sky_auto = on;
+                        has_new_studio_auto = true;
+                    }
                 }
                 "studio_sky" | "studio_manual" => {
                     if let Some(phase) = SkyPhase::from_key(value) {
@@ -275,8 +277,10 @@ impl DayNight {
                     }
                 }
                 "window_sync" => {
-                    self.window_sync = value.trim() == "true";
-                    has_new_window_sync = true;
+                    if let Some(on) = parse_bool(value) {
+                        self.window_sync = on;
+                        has_new_window_sync = true;
+                    }
                 }
                 "sync_source" => {
                     if let Some(source) = SyncSource::from_key(value) {
@@ -294,8 +298,16 @@ impl DayNight {
                     }
                 }
                 // Backwards compatibility with earlier settings file format.
-                "day_night_sync" => legacy_enabled = Some(value.trim() == "true"),
-                "sync_scope" => legacy_scope_window = Some(value.trim() == "window"),
+                "day_night_sync" => {
+                    if let Some(on) = parse_bool(value) {
+                        legacy_enabled = Some(on);
+                    }
+                }
+                "sync_scope" => match value.trim() {
+                    "window" => legacy_scope_window = Some(true),
+                    "studio" => legacy_scope_window = Some(false),
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -547,6 +559,14 @@ pub fn parse_hhmm(raw: &str) -> Option<u16> {
         Some(hour * 60 + min)
     } else {
         None
+    }
+}
+
+fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
     }
 }
 
