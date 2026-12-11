@@ -84,7 +84,8 @@ MOST_INKS = {
     "deep": 2,
     "rise": 1,
     "dial lit": 2,
-    "crt": 3,
+    # Paper + muted slate + up to 3 Rule 2 status accents (mint, pink, yellow) across monitors sharing #121823.
+    "crt": 5,
 }
 MOST_INKS_ELSEWHERE = 1
 SHADES = [(0x10, 0x15, 0x12), (0x00, 0x00, 0x00)]  # what shadows are made of, in each mode

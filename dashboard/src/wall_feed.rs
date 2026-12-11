@@ -13,10 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Maximum number of visible Tern panes captured on the Monitor Wall.
-pub const VISIBLE_LIMIT: usize = 6;
+/// Maximum number of visible Tern panes captured on the Monitor Wall (4×2 = 8 at 1280×800).
+pub const VISIBLE_LIMIT: usize = 8;
 /// Number of sanitized tail lines kept per Tern pane.
-pub const CAPTURE_LINES: usize = 4;
+pub const CAPTURE_LINES: usize = 6;
 /// Minimum interval between captures of the same active pane.
 pub const ACTIVE_INTERVAL: Duration = Duration::from_secs(3);
 /// Minimum interval between captures of the same quiet pane when its output stamp changes.
@@ -273,8 +273,8 @@ mod tests {
                 true,
             );
         }
-        assert_eq!(picked, vec![1, 2, 3, 4, 5, 6]);
-        assert!(feed.lines(7).is_none());
+        assert_eq!(picked, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(feed.lines(9).is_none());
 
         feed.prune(&[1, 3]);
         assert!(feed.lines(1).is_some());

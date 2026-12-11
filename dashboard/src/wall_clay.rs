@@ -39,9 +39,12 @@ pub const CRT_INK: Color = look::PAPER;
 const CRT_TOP_SHADOW: Color = color!(0x0b0f17);
 
 /// Inner padding around card contents inside the sculpted 3D clay monitor housing.
-pub const CLAY_PAD_V: f32 = 12.0;
-pub const CLAY_PAD_H: f32 = 14.0;
-
+pub const CLAY_PAD_V: f32 = 10.0;
+pub const CLAY_PAD_H: f32 = 12.0;
+/// Fixed CRT viewport height on uniform (`even`) near-square monitor cards (`~296×234 px`, 1.26:1).
+pub const CRT_HEIGHT: f32 = 152.0;
+/// Compact CRT viewport height on non-uniform (`Not running`) cards.
+pub const CRT_HEIGHT_COMPACT: f32 = 90.0;
 /// Status-matched phosphor accent inside the `#121823` CRT viewport (all ≥ 8.2:1 contrast).
 pub fn crt_accent(of: Square) -> Color {
     match of {
@@ -295,22 +298,31 @@ impl<Message> canvas::Program<Message> for CrtBezel {
 }
 
 /// Recessed dark phosphor CRT monitor viewport (`#121823`) layered cleanly under native Iced text.
+/// Passing `fixed_height: Some(h)` locks every card in a row to identical monitor height while
+/// clipping wrapped text cleanly inside the dark CRT glass.
 pub fn crt_viewport<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     of: Square,
     mode: Mode,
     cctv: bool,
+    fixed_height: Option<f32>,
 ) -> Element<'a, Message> {
-    let inner = container(content).padding([8.0, 10.0]).width(Length::Fill).clip(true);
-    Stack::new()
+    let mut inner = container(content).padding([8.0, 10.0]).width(Length::Fill).clip(true);
+    if let Some(h) = fixed_height {
+        inner = inner.height(Length::Fixed(h));
+    }
+    let mut stack = Stack::new()
         .push(inner)
         .push_under(
             canvas(CrtBezel { of, mode, cctv })
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
-        .width(Length::Fill)
-        .into()
+        .width(Length::Fill);
+    if let Some(h) = fixed_height {
+        stack = stack.height(Length::Fixed(h));
+    }
+    stack.into()
 }
 
 /// Tactile 3D-clay monitor card: Blender Cycles 9-slice polymer-clay housing layered beneath

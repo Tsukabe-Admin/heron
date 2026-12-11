@@ -287,6 +287,9 @@ pub const LARGE: f32 = tokens::SIZE_LARGE;
 /// How tall a line of the small size is, typed or not: on the spacing scale below, so that lines
 /// stacked with no gap between them keep the rhythm.
 pub const SMALL_LINE: f32 = 20.0;
+/// Tighter line height inside the Monitor Wall's recessed CRT viewport so 6 wrapped lines fit
+/// cleanly in a near-square monitor while keeping clear vertical separation between rows.
+pub const CRT_LINE: f32 = 18.0;
 
 /// Every distance in the window is one of these steps, four pixels apart, so that things line
 /// up and the same kind of gap is the same everywhere (LOOK.md rule 17). Each is named by its
@@ -633,11 +636,22 @@ pub fn typed<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Te
     toned(typed_linked(text), tone.into())
 }
 
-/// Terminal output or command line drawn in strict execution order (`in_order`, which also applies
-/// `drawable`) in `MONO` at `SMALL`: used inside the Monitor Wall's recessed dark CRT screens so
-/// bidi spoofing and hidden control characters can never mislead the reader.
-pub fn ordered_typed<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
-    toned(set(in_order(text), SMALL, SMALL_LINE, MONO), tone.into())
+/// Wrapped monospace prose inside a Monitor Wall CRT viewport (`drawable`, `WordOrGlyph`).
+pub fn crt_text<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
+    toned(
+        set(drawable(text), SMALL, CRT_LINE, MONO).wrapping(Wrapping::WordOrGlyph),
+        tone.into(),
+    )
+}
+
+/// Wrapped monospace command/terminal line inside a Monitor Wall CRT viewport (`in_order`,
+/// `WordOrGlyph`): neutralizes bidi overrides and keeps RTL characters in strict execution order
+/// even when Iced breaks a long line across multiple rows.
+pub fn crt_ordered<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
+    toned(
+        set(in_order(text), SMALL, CRT_LINE, MONO).wrapping(Wrapping::WordOrGlyph),
+        tone.into(),
+    )
 }
 
 /// A path or a command that can be clicked. Takes its colour from `link`, like `linked`.

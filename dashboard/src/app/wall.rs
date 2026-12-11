@@ -9,9 +9,10 @@ use super::*;
 // The macros by name: a glob does not take them over the ones every file is given.
 use iced::widget::{column, row};
 
-/// The narrowest a card of the grid gets before the grid takes a column fewer: three cards
-/// across in the window Heron opens with, two beside an open view and in the narrowest window.
-const CARD_LEAST: f32 = 340.0;
+/// The narrowest a monitor card gets before the grid takes a column fewer: four near-square
+/// monitors across (`~296×234 px`, `1.26:1`) in the 1280×800 window Heron opens with, and two
+/// beside an open side-view or in the 900×560 smallest window.
+const CARD_LEAST: f32 = 280.0;
 /// The most cards the grid has in a row, however wide the window.
 const ACROSS_MOST: usize = 4;
 /// How wide the name of what asks is in a row of "Asks you", so that the questions line up;
@@ -105,6 +106,11 @@ fn across(width: f32) -> (usize, f32) {
     let room = width - 2.0 * MARGIN;
     let count = (((room + GUTTER) / (CARD_LEAST + GUTTER)).floor() as usize).clamp(1, ACROSS_MOST);
     (count, ((room - GUTTER * (count as f32 - 1.0)) / count as f32).floor())
+}
+
+#[cfg(test)]
+pub(super) fn across_for_test(width: f32) -> (usize, f32) {
+    across(width)
 }
 
 impl App {

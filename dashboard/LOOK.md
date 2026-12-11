@@ -43,12 +43,13 @@ Heron's own.
    | red `#e2452b` | ended by itself. Only ever the dash before a name, never a ground for words |
    | the wall and its ink | nothing: the wall, and what is written on it (rule 16) |
 
-3. **One ink on each clay housing; up to three high-contrast phosphor inks inside the CRT.**
+3. **One ink on each clay housing; two text strengths plus each monitor's status accent inside the CRT.**
    On the status-coloured clay housing itself: paper-coloured (`#eeefec`) on the dark ones (green,
    navy), ink (`#1f2421`) on the light ones (yellow, pink, mint), and the wall's softer or full
    ink on what is not running. Inside the recessed dark phosphor CRT viewport (`#121823`): primary
-   paper (`#eeefec`), muted slate (`#b9c3dc`), and the card's status accent (`#58bfae`, `#f5b61a`,
-   or `#f3a0b6`) — every ink exceeding `8 : 1` contrast on `#121823`.
+   paper (`#eeefec`), muted slate (`#b9c3dc`), and each monitor's own Rule 2 status header accent
+   (`#58bfae`, `#f5b61a`, or `#f3a0b6`) — up to five inks across a mixed-status wall, every single
+   one exceeding `8 : 1` contrast on `#121823`.
 4. **Every text can be read.** Each ink has a contrast of at least 4.5 to 1 against what it
    stands on, as it is drawn, also under the pointer. That is why red carries no words:
    neither ink reaches that on it.
@@ -344,13 +345,14 @@ Heron's own.
     next thing that needs you: open questions first, an agent's or a sandbox's, then agents
     that wait for you.
 
-    **The cards of the open tab stand in a grid**, as many in a row as fit at 340 pixels or
-    more each (three in the window Heron opens with, two beside an open view and in the
-    narrowest window, four at most), under one line in the softer ink that says how far the
-    tab's things are kept apart from the rest of the PC ("On this PC: an agent sees your files
-    and your network."). Every card of what runs keeps room for three lines of facts and a
-    row of plates, used or not, so the cards of a row are equally tall and a thing is found by
-    where it stands. Cards never change places by themselves. An agent that ended by itself
+    **The cards of the open tab stand in a grid**, as many in a row as fit at 280 pixels or
+    more each (four near-square monitor cards across in the 1280×800 window Heron opens with,
+    two beside an open view and in the narrowest 900×560 window, four at most), under one line
+    in the softer ink that says how far the tab's things are kept apart from the rest of the PC
+    ("On this PC: an agent sees your files and your network."). Every card of what runs holds a
+    fixed-height clipped dark CRT screen (`152 px` tall, up to six wrapped lines of live agent
+    activity) and a compact bottom strip so every monitor in a row stands equally tall and a thing
+    is found by where it stands. Cards never change places by themselves. An agent that ended by itself
     stays among the agents; a container or a virtual machine that does not run steps back
     under "Not running", as a card of one line. A tab with nothing on it says in one line what
     would show up there and how ("No virtual machine. One shows up here when an agent asks the
