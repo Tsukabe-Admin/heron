@@ -1213,8 +1213,8 @@ fn draw_clay_agent(frame: &mut Frame, agent: &AgentView, origin: Point, scale: f
 
     let day_sheet = pack.sheet(agent.sprite, Mode::LightGrey);
     let night_sheet = pack.sheet(agent.sprite, Mode::Dark);
-    let (f_idx, flip) = clay::anim_frame(agent.facing, agent.pose, agent.stride_phase, tick);
-    let bob = clay::anim_bob(agent.pose, agent.stride_phase, tick);
+    let (f_idx, flip) = clay::anim_frame(agent.sprite, agent.facing, agent.pose, agent.stride_phase, tick);
+    let bob = clay::anim_bob(agent.sprite, agent.pose, agent.stride_phase, tick);
     let spr = day_sheet.frame(f_idx);
     let w_vx = h_vx * spr.aspect();
     let rect = Rectangle::new(

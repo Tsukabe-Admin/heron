@@ -362,10 +362,21 @@ impl ClayAnimSheets {
     }
 }
 
+/// Returns true for the 5 Anthropic crab mascots (`Haiku`, `Sonnet`, `Fable`, `Opus`, `Mythos`),
+/// which walk with a snappy lateral crab scuttle instead of a slow biped stride.
+pub fn is_crab(kind: SpriteKind) -> bool {
+    matches!(
+        kind,
+        SpriteKind::Haiku | SpriteKind::Sonnet | SpriteKind::Fable | SpriteKind::Opus | SpriteKind::Mythos
+    )
+}
+
 /// Selects the `(frame_idx 0..8, flip_horizontal)` from an 8-pose claymation strip for a given
-/// `(facing, pose, stride_phase, tick)`.
-pub fn anim_frame(facing: Facing, pose: Pose, stride_phase: f32, tick: u64) -> (usize, bool) {
-    let walk_beat = usize::from(!((stride_phase * 2.0) as usize).is_multiple_of(2));
+/// `(kind, facing, pose, stride_phase, tick)`.
+pub fn anim_frame(kind: SpriteKind, facing: Facing, pose: Pose, stride_phase: f32, tick: u64) -> (usize, bool) {
+    // Crabs scuttle twice as fast with a crisp skittering leg cadence!
+    let beats = if is_crab(kind) { 4.0 } else { 2.0 };
+    let walk_beat = usize::from(!((stride_phase * beats) as usize).is_multiple_of(2));
     match facing {
         Facing::Front => match pose {
             Pose::Walking => (1 + walk_beat, false),
@@ -373,6 +384,7 @@ pub fn anim_frame(facing: Facing, pose: Pose, stride_phase: f32, tick: u64) -> (
         },
         Facing::Back => match pose {
             Pose::Working | Pose::Thinking => (if tick.is_multiple_of(2) { 4 } else { 3 }, false),
+            Pose::Walking if is_crab(kind) => (1 + walk_beat, true),
             Pose::Walking => (3 + walk_beat, false),
             _ => (3, false),
         },
@@ -387,10 +399,11 @@ pub fn anim_frame(facing: Facing, pose: Pose, stride_phase: f32, tick: u64) -> (
     }
 }
 
-/// Subtle continuous vertical bounce in virtual px for animated claymation frames (without flat
-/// cutout tilt wobble since the 3D Cycles meshes already articulate legs, torso, and claws).
-pub fn anim_bob(pose: Pose, stride_phase: f32, tick: u64) -> f32 {
+/// Subtle continuous vertical bounce in virtual px for animated claymation frames.
+/// Crabs perform a snappy double-time sideways skitter; other mascots use a smooth walk bounce.
+pub fn anim_bob(kind: SpriteKind, pose: Pose, stride_phase: f32, tick: u64) -> f32 {
     match pose {
+        Pose::Walking if is_crab(kind) => -(stride_phase * std::f32::consts::TAU * 2.0).sin().abs() * 0.7,
         Pose::Walking => -(stride_phase * std::f32::consts::TAU).sin().abs() * 0.9,
         Pose::Asking if tick.is_multiple_of(2) => -0.9,
         _ => 0.0,
@@ -541,5 +554,39 @@ mod tests {
             let _ = room_pack.props.vending_active(phase);
             let _ = room_pack.props.cooler_active(phase);
         }
+    }
+
+    #[test]
+    fn crabs_scuttle_sideways_at_double_cadence() {
+        // Walking right: Opus alternates frames 6 & 7 every 0.25 stride (4 beats/cycle) vs 0.5 for Neon.
+        assert_eq!(
+            anim_frame(SpriteKind::Opus, Facing::Right, Pose::Walking, 0.10, 0),
+            (6, true)
+        );
+        assert_eq!(
+            anim_frame(SpriteKind::Opus, Facing::Right, Pose::Walking, 0.30, 0),
+            (7, true)
+        );
+        assert_eq!(
+            anim_frame(SpriteKind::Opus, Facing::Right, Pose::Walking, 0.60, 0),
+            (6, true)
+        );
+        assert_eq!(
+            anim_frame(SpriteKind::Neon, Facing::Right, Pose::Walking, 0.30, 0),
+            (6, true)
+        );
+        assert_eq!(
+            anim_frame(SpriteKind::Neon, Facing::Right, Pose::Walking, 0.60, 0),
+            (7, true)
+        );
+        // Walking up toward back wall: crabs scuttle sideways rather than marching head-first.
+        assert_eq!(
+            anim_frame(SpriteKind::Opus, Facing::Back, Pose::Walking, 0.10, 0),
+            (1, true)
+        );
+        assert_eq!(
+            anim_frame(SpriteKind::Neon, Facing::Back, Pose::Walking, 0.10, 0),
+            (3, false)
+        );
     }
 }
