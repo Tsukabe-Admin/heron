@@ -7,7 +7,7 @@
 
 use std::sync::LazyLock;
 
-use iced::{Radians, Rectangle, widget::image};
+use iced::{Radians, widget::image};
 
 use crate::{
     look::Mode,
@@ -175,31 +175,41 @@ pub struct ClayRooms {
     pub props: InteractiveProps,
 }
 
-/// Lazily decoded 12 Day + 12 Night 3D clay mascot sprites, Phase 3 vertical-slice 8-pose
-/// claymation strips (`Neon` & `Opus`), and 4 sculpted 3D clay held props.
+/// Lazily decoded 12 Day + 12 Night single-frame mascot portraits (used by Monitor Wall cards,
+/// History, and the Studio dialogue portrait). Kept separate from `ClayAnimSheets` and `ClayRooms`
+/// so opening the Monitor Wall decodes ONLY the 24 tiny portrait PNGs (~2.6 MB RGBA) and never
+/// decodes the 24 multi-pose Studio claymation strips or six 1280×720 rooms until Studio opens!
 pub struct ClaySprites {
     day_sprites: [ClaySprite; 12],
     night_sprites: [ClaySprite; 12],
-    neon_day: AnimatedSheet,
-    neon_night: AnimatedSheet,
-    opus_day: AnimatedSheet,
-    opus_night: AnimatedSheet,
+}
+
+/// Lazily decoded 12 Day + 12 Night 8-pose multi-facing claymation strips and 4 sculpted 3D clay
+/// held props (decoded ONLY once Heron Studio opens).
+pub struct ClayAnimSheets {
+    day_sheets: [AnimatedSheet; 12],
+    night_sheets: [AnimatedSheet; 12],
     pub held: HeldProps,
 }
 
 static ROOMS: LazyLock<ClayRooms> = LazyLock::new(ClayRooms::decode_all);
 static SPRITES: LazyLock<ClaySprites> = LazyLock::new(ClaySprites::decode_all);
+static ANIM_SHEETS: LazyLock<ClayAnimSheets> = LazyLock::new(ClayAnimSheets::decode_all);
 
 /// Returns the lazily decoded 3D Clay Studio rooms, front-desk depth layers, and prop overlays.
 pub fn rooms() -> &'static ClayRooms {
     &ROOMS
 }
 
-/// Returns the lazily decoded 3D clay mascot sprite pack (does NOT decode Studio rooms).
+/// Returns the lazily decoded 3D clay mascot portrait pack (does NOT decode rooms or anim sheets).
 pub fn sprites() -> &'static ClaySprites {
     &SPRITES
 }
 
+/// Returns the lazily decoded 12-mascot 8-pose claymation strips and 3D held props (Studio only).
+pub fn anim_sheets() -> &'static ClayAnimSheets {
+    &ANIM_SHEETS
+}
 impl ClayRooms {
     pub fn room(&self, phase: SkyPhase) -> image::Handle {
         match phase {
@@ -255,30 +265,6 @@ impl ClaySprites {
         }
     }
 
-    /// Returns the multi-facing 8-pose claymation sheet when available (`Neon` & `Opus` vertical slice).
-    pub fn anim_sheet(&self, kind: SpriteKind, mode: Mode) -> Option<&AnimatedSheet> {
-        match (kind, mode) {
-            (SpriteKind::Neon, Mode::LightGrey) => Some(&self.neon_day),
-            (SpriteKind::Neon, Mode::Dark) => Some(&self.neon_night),
-            (SpriteKind::Opus, Mode::LightGrey) => Some(&self.opus_day),
-            (SpriteKind::Opus, Mode::Dark) => Some(&self.opus_night),
-            _ => None,
-        }
-    }
-
-    /// Resolves the 3D clay held prop image for `(carry, pose)`, if any.
-    pub fn held_prop(&self, carry: Carry, pose: Pose) -> Option<image::Handle> {
-        if pose == Pose::Phone {
-            return Some(self.held.phone.clone());
-        }
-        match carry {
-            Carry::Can => Some(self.held.can.clone()),
-            Carry::Cup => Some(self.held.cup.clone()),
-            Carry::Bento => Some(self.held.bento.clone()),
-            Carry::None => None,
-        }
-    }
-
     fn decode_all() -> Self {
         Self {
             day_sprites: [
@@ -309,10 +295,63 @@ impl ClaySprites {
                 decode_sprite(include_bytes!("../../assets/studio/sprites/codex_night.png")),
                 decode_sprite(include_bytes!("../../assets/studio/sprites/local_night.png")),
             ],
-            neon_day: AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/neon_sheet_day.png")),
-            neon_night: AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/neon_sheet_night.png")),
-            opus_day: AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/opus_sheet_day.png")),
-            opus_night: AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/opus_sheet_night.png")),
+        }
+    }
+}
+
+impl ClayAnimSheets {
+    /// Returns the 8-pose multi-facing claymation sheet for any of the 12 mascots.
+    pub fn sheet(&self, kind: SpriteKind, mode: Mode) -> &AnimatedSheet {
+        let idx = sprite_index(kind);
+        match mode {
+            Mode::LightGrey => &self.day_sheets[idx],
+            Mode::Dark => &self.night_sheets[idx],
+        }
+    }
+
+    /// Resolves the 3D clay held prop image for `(carry, pose)`, if any.
+    pub fn held_prop(&self, carry: Carry, pose: Pose) -> Option<image::Handle> {
+        if pose == Pose::Phone {
+            return Some(self.held.phone.clone());
+        }
+        match carry {
+            Carry::Can => Some(self.held.can.clone()),
+            Carry::Cup => Some(self.held.cup.clone()),
+            Carry::Bento => Some(self.held.bento.clone()),
+            Carry::None => None,
+        }
+    }
+
+    fn decode_all() -> Self {
+        Self {
+            day_sheets: [
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/hydrogen_sheet_day.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/carbon_sheet_day.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/neon_sheet_day.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/argon_sheet_day.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/haiku_sheet_day.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/sonnet_sheet_day.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/fable_sheet_day.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/opus_sheet_day.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/mythos_sheet_day.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/deepseek_sheet_day.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/codex_sheet_day.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/local_sheet_day.png")),
+            ],
+            night_sheets: [
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/hydrogen_sheet_night.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/carbon_sheet_night.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/neon_sheet_night.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/argon_sheet_night.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/haiku_sheet_night.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/sonnet_sheet_night.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/fable_sheet_night.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/opus_sheet_night.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/mythos_sheet_night.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/deepseek_sheet_night.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/codex_sheet_night.png")),
+                AnimatedSheet::from_strip(include_bytes!("../../assets/studio/anim/local_sheet_night.png")),
+            ],
             held: HeldProps {
                 can: decode_handle(include_bytes!("../../assets/studio/props/prop_can.png")),
                 cup: decode_handle(include_bytes!("../../assets/studio/props/prop_cup.png")),
@@ -457,27 +496,6 @@ pub fn motion(pose: Pose, tick: u64) -> (f32, Radians) {
     }
 }
 
-/// Computes the canvas destination rectangle for a 3D clay mascot whose logical feet sit at
-/// `(foot_cx_vx, foot_y_vx)` in virtual room coordinates.
-pub fn sprite_rect(
-    kind: SpriteKind,
-    mode: Mode,
-    origin: iced::Point,
-    scale: f32,
-    foot_cx_vx: f32,
-    foot_y_vx: f32,
-    bob_vx: f32,
-) -> Rectangle {
-    let spr = sprites().sprite(kind, mode);
-    let h_vx = height_vx(kind);
-    let w_vx = h_vx * spr.aspect();
-    let w = w_vx * scale;
-    let h = h_vx * scale;
-    let x = origin.x + (foot_cx_vx - w_vx * 0.5) * scale;
-    let y = origin.y + (foot_y_vx + bob_vx - h_vx) * scale;
-    Rectangle::new(iced::Point::new(x, y), iced::Size::new(w, h))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,13 +520,19 @@ mod tests {
         assert!(height_vx(SpriteKind::Sonnet) < height_vx(SpriteKind::Fable));
         assert!(height_vx(SpriteKind::Fable) < height_vx(SpriteKind::Opus));
         assert!(height_vx(SpriteKind::Opus) < height_vx(SpriteKind::Mythos));
-        for kind in [SpriteKind::Neon, SpriteKind::Opus] {
+        let anim_pack = anim_sheets();
+        for kind in SpriteKind::ALL {
             for mode in [Mode::LightGrey, Mode::Dark] {
-                let sheet = spr_pack.anim_sheet(kind, mode).expect("vertical slice sheet");
+                let sheet = anim_pack.sheet(kind, mode);
                 for f in 0..ANIM_FRAMES {
                     let frame = sheet.frame(f);
-                    assert_eq!(frame.height, 160);
-                    assert!(frame.width >= 80 && frame.aspect() > 0.5 && frame.aspect() < 2.2);
+                    assert_eq!(frame.height, 160, "{kind:?} {mode:?} frame {f}");
+                    assert!(
+                        frame.width >= 80 && frame.aspect() > 0.5 && frame.aspect() < 2.2,
+                        "{kind:?} {mode:?} frame {f} dims {}x{}",
+                        frame.width,
+                        frame.height
+                    );
                 }
             }
         }

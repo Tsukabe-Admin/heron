@@ -1206,61 +1206,32 @@ fn draw_blended_handle(
     }
 }
 
-fn draw_blended_sprite(
-    frame: &mut Frame,
-    bounds: Rectangle,
-    kind: SpriteKind,
-    flip: bool,
-    solar: SolarBlend,
-    rotation: iced::Radians,
-) {
-    let pack = clay::sprites();
-    draw_blended_handle(
-        frame,
-        bounds,
-        pack.sprite(kind, Mode::LightGrey).handle(flip),
-        pack.sprite(kind, Mode::Dark).handle(flip),
-        solar,
-        rotation,
-    );
-}
-
 fn draw_clay_agent(frame: &mut Frame, agent: &AgentView, origin: Point, scale: f32, solar: SolarBlend, tick: u64) {
-    let pack = clay::sprites();
-    let mode = solar.pixel_mode();
+    let pack = clay::anim_sheets();
     let (cx, fy) = agent_clay_foot(agent);
     let h_vx = clay::height_vx(agent.sprite);
 
-    let (bob, rect) = if let (Some(day_sheet), Some(night_sheet)) = (
-        pack.anim_sheet(agent.sprite, Mode::LightGrey),
-        pack.anim_sheet(agent.sprite, Mode::Dark),
-    ) {
-        let (f_idx, flip) = clay::anim_frame(agent.facing, agent.pose, agent.stride_phase, tick);
-        let bob = clay::anim_bob(agent.pose, agent.stride_phase, tick);
-        let spr = day_sheet.frame(f_idx);
-        let w_vx = h_vx * spr.aspect();
-        let rect = Rectangle::new(
-            Point::new(
-                origin.x + (cx - w_vx * 0.5) * scale,
-                origin.y + (fy + bob - h_vx) * scale,
-            ),
-            Size::new(w_vx * scale, h_vx * scale),
-        );
-        draw_blended_handle(
-            frame,
-            rect,
-            day_sheet.frame(f_idx).handle(flip),
-            night_sheet.frame(f_idx).handle(flip),
-            solar,
-            iced::Radians(0.0),
-        );
-        (bob, rect)
-    } else {
-        let (bob, rot) = clay::motion(agent.pose, agent.clock);
-        let rect = clay::sprite_rect(agent.sprite, mode, origin, scale, cx, fy, bob);
-        draw_blended_sprite(frame, rect, agent.sprite, agent.flip, solar, rot);
-        (bob, rect)
-    };
+    let day_sheet = pack.sheet(agent.sprite, Mode::LightGrey);
+    let night_sheet = pack.sheet(agent.sprite, Mode::Dark);
+    let (f_idx, flip) = clay::anim_frame(agent.facing, agent.pose, agent.stride_phase, tick);
+    let bob = clay::anim_bob(agent.pose, agent.stride_phase, tick);
+    let spr = day_sheet.frame(f_idx);
+    let w_vx = h_vx * spr.aspect();
+    let rect = Rectangle::new(
+        Point::new(
+            origin.x + (cx - w_vx * 0.5) * scale,
+            origin.y + (fy + bob - h_vx) * scale,
+        ),
+        Size::new(w_vx * scale, h_vx * scale),
+    );
+    draw_blended_handle(
+        frame,
+        rect,
+        day_sheet.frame(f_idx).handle(flip),
+        night_sheet.frame(f_idx).handle(flip),
+        solar,
+        iced::Radians(0.0),
+    );
 
     // Draw sculpted 3D Blender Cycles held prop right beside the mascot's hand (depth-sorted!).
     if let Some(prop_handle) = pack.held_prop(agent.carry, agent.pose) {
@@ -1490,24 +1461,35 @@ impl ClayLayer {
             visible.push((clay::LLAMA_FOOT.1, Subject::Llama));
         }
         visible.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mode = self.scene.solar.pixel_mode();
+        let pack = clay::anim_sheets();
         for (_, subject) in visible {
             match subject {
                 Subject::Agent(agent) => {
                     draw_clay_agent(frame, agent, origin, scale, self.scene.solar, self.scene.tick);
                 }
                 Subject::Llama => {
-                    let (bob, rot) = clay::motion(Pose::Working, self.scene.tick);
-                    let rect = clay::sprite_rect(
-                        SpriteKind::Local,
-                        mode,
-                        origin,
-                        scale,
-                        clay::LLAMA_FOOT.0,
-                        clay::LLAMA_FOOT.1,
-                        bob,
+                    let day_sheet = pack.sheet(SpriteKind::Local, Mode::LightGrey);
+                    let night_sheet = pack.sheet(SpriteKind::Local, Mode::Dark);
+                    let f_idx = if self.scene.tick.is_multiple_of(2) { 0 } else { 1 };
+                    let bob = if self.scene.tick.is_multiple_of(2) { 0.0 } else { -0.35 };
+                    let h_vx = clay::height_vx(SpriteKind::Local);
+                    let spr = day_sheet.frame(f_idx);
+                    let w_vx = h_vx * spr.aspect();
+                    let rect = Rectangle::new(
+                        Point::new(
+                            origin.x + (clay::LLAMA_FOOT.0 - w_vx * 0.5) * scale,
+                            origin.y + (clay::LLAMA_FOOT.1 + bob - h_vx) * scale,
+                        ),
+                        Size::new(w_vx * scale, h_vx * scale),
                     );
-                    draw_blended_sprite(frame, rect, SpriteKind::Local, false, self.scene.solar, rot);
+                    draw_blended_handle(
+                        frame,
+                        rect,
+                        day_sheet.frame(f_idx).handle(false),
+                        night_sheet.frame(f_idx).handle(false),
+                        self.scene.solar,
+                        iced::Radians(0.0),
+                    );
                 }
             }
         }
