@@ -44,7 +44,7 @@ something, Heron turns its card yellow and tells your desktop.
 | --- | --- |
 | ![The wall in dark mode](screenshots/wall-night.png) | ![A sandbox's view with its question](screenshots/sandbox-asks.png) |
 | **This PC** | **Studio** |
-| ![Graphs and dials for this PC](screenshots/this-pc.png) | ![Agents at desks in the pixel-art studio](screenshots/studio.png) |
+| ![Graphs and dials for this PC](screenshots/this-pc.png) | ![Agents at their desks in Heron Studio](screenshots/studio.png) |
 
 The pictures are drawn from made-up agents and containers.
 

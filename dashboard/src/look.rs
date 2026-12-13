@@ -33,7 +33,8 @@ mod tokens {
     include!(concat!(env!("OUT_DIR"), "/tokens.rs"));
 }
 
-// The eight colours of the icon. Each says one thing (see `Square`).
+// The eight colours of the window: the seven of the icon's squares, and ink. Each says one
+// thing (see `Square`).
 pub const PAPER: Color = tokens::PAPER;
 pub const INK: Color = tokens::INK;
 pub const NAVY: Color = tokens::NAVY;
@@ -334,11 +335,18 @@ pub const MONO: Font = Font {
     weight: tokens::CODE_WEIGHT,
     ..Font::DEFAULT
 };
-/// The product's own name, "Heron" at the top of the wall: Skerrie Caps, the typeface in
-/// which every Skerrie product writes its name. It has capitals, numbers and a few marks only,
-/// and shows small letters as capitals; nothing that is read as a sentence is set in it.
+/// The product's own name, "Heron" at the top of the wall, in capitals and small letters:
+/// Skerrie Round, the typeface in which every Skerrie product writes its name. It comes in one
+/// weight, regular; nothing that is read as a sentence is set in it.
 pub const NAME: Font = Font {
     family: Family::Name(tokens::NAME_FAMILY),
+    ..Font::DEFAULT
+};
+/// A short maker's mark in capitals, such as the plate on the bezel of a view: Skerrie Caps,
+/// Skerrie's compact name typeface. It has capitals, numbers and a few marks only, and shows
+/// small letters as capitals; nothing that is read as a sentence is set in it.
+pub const COMPACT: Font = Font {
+    family: Family::Name(tokens::COMPACT_FAMILY),
     ..Font::DEFAULT
 };
 
@@ -626,6 +634,11 @@ pub fn product<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> 
     toned(words(text, BODY, 24.0, NAME), tone.into())
 }
 
+/// A maker's mark on a piece of the window's hardware (see `COMPACT`), in the small size.
+pub fn maker<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
+    toned(words(text, SMALL, SMALL_LINE, COMPACT), tone.into())
+}
+
 /// The name of a part of the wall, or the one name a view is about.
 pub fn title<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
     toned(words(text, LARGE, 31.0, HEAD), tone.into())
@@ -659,8 +672,8 @@ pub fn typed_linked<'a>(text: impl text::IntoFragment<'a>) -> Text<'a> {
     words(text, SMALL, SMALL_LINE, MONO)
 }
 
-/// The dash of the logo's name, before the name of a thing: filled for what runs, an
-/// outline for what does not. `lit` is how far it shows, from 0 to 1.
+/// The dash of the logo's old, drawn name, before the name of a thing: filled for what runs,
+/// an outline for what does not. `lit` is how far it shows, from 0 to 1.
 fn dash<'a, Message: 'a>(tone: Tone, filled: bool, lit: f32) -> Element<'a, Message> {
     container(space())
         .width(Length::Fixed(S12))
@@ -1652,20 +1665,41 @@ pub(crate) mod tests {
     }
 
     /// Iced draws a name in some other typeface, without a word, when no loaded font has the
-    /// family asked for: so the font file built into the window must call itself what the
-    /// tokens call the name typeface.
+    /// family asked for: so each font file built into the window must call itself what the
+    /// tokens call its typeface, and hold every letter the window sets in it.
     #[test]
-    fn the_name_typeface_is_found_by_the_family_the_tokens_name() {
+    fn the_name_typefaces_are_found_by_the_families_the_tokens_name() {
+        use iced::advanced::graphics::text::cosmic_text;
         let mut fonts = iced::advanced::graphics::text::font_system()
             .write()
             .expect("the font system");
-        fonts.load_font(include_bytes!("../assets/fonts/SkerrieCaps.ttf").as_slice().into());
-        let found = fonts
-            .raw()
-            .db()
-            .faces()
-            .any(|face| face.families.iter().any(|(family, _)| family == tokens::NAME_FAMILY));
-        assert!(found, "no loaded font is called {:?}", tokens::NAME_FAMILY);
+        for (file, family, words) in [
+            (
+                include_bytes!("../assets/fonts/SkerrieRound.ttf").as_slice(),
+                tokens::NAME_FAMILY,
+                "Heron",
+            ),
+            (
+                include_bytes!("../assets/fonts/SkerrieCaps.ttf").as_slice(),
+                tokens::COMPACT_FAMILY,
+                "HERON PVM-90 // CRT MONITOR",
+            ),
+        ] {
+            fonts.load_font(file.into());
+            let face = fonts
+                .raw()
+                .db()
+                .faces()
+                .find(|face| face.families.iter().any(|(name, _)| name == family))
+                .unwrap_or_else(|| panic!("no loaded font is called {family:?}"))
+                .id;
+            let font = fonts.raw().get_font(face, cosmic_text::Weight::NORMAL);
+            let font = font.unwrap_or_else(|| panic!("{family:?} cannot be read"));
+            let letters = font.as_swash().charmap();
+            for letter in words.chars() {
+                assert_ne!(letters.map(letter), 0, "{family:?} has no {letter:?}");
+            }
+        }
     }
 
     /// `text` laid out as Iced lays out plain text (a `text`, a field's value, a pick list's

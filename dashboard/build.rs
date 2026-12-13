@@ -50,7 +50,7 @@ fn main() {
     }
     list(&mut out, "SPACE", &tokens["space"]["scale"]);
     list(&mut out, "CORNER", &tokens["corner"]["scale"]);
-    for role in ["name", "text", "code"] {
+    for role in ["name", "compact", "text", "code"] {
         let family = word(&tokens["type"][role]["family"], "a typeface's family");
         writeln!(out, "pub const {}_FAMILY: &str = {family:?};", role.to_uppercase()).unwrap();
     }

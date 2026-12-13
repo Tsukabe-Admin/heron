@@ -10,7 +10,7 @@ in both.
 
 Heron is made by Skerrie, as Skua and Init Launcher are, and shares with them what makes the
 three read as one family: the colours of rule 2 and the two walls, the three text sizes, the
-four-pixel steps, the corner ladder and the typeface a product writes its name in. Those are
+four-pixel steps, the corner ladder and the typefaces a product writes its name in. Those are
 Skerrie's design tokens. Heron keeps its own copy, `assets/skerrie/tokens.json`, and `build.rs`
 turns it into the constants `src/look.rs` names when the window is built; change a shared value
 there, not in the code. The tones Heron mixes from those colours, and every rule below, are
@@ -60,16 +60,18 @@ Heron's own.
    status lines and buttons, paired with Nunito SemiBold for facts — clean and geometric to match
    Heron Studio's workstation voice. JetBrains Mono Medium for what is typed into a shell:
    commands, paths, file names and numeric tables. All weights are a step heavier than book text
-   so small words stay readable on every colour. Skerrie Caps for one thing only: the product's
-   own name, "Heron", at the top of the wall. It is the typeface every Skerrie product writes
-   its name in; it has capitals and numbers only, and nothing that is read as a sentence is set
-   in it, no heading either. The lettering of the logo's name stays in the logo.
+   so small words stay readable on every colour. Skerrie Round for one thing only: the
+   product's own name, "Heron" in a capital and small letters, at the top of the wall. It is the
+   typeface every Skerrie product writes its name in, and the logo's name is set in it too.
+   Skerrie Caps, Skerrie's compact capitals, for one other: the maker's plate on the bezel of a
+   view, "HERON PVM-90 // CRT MONITOR". Nothing that is read as a sentence is set in either, no
+   heading, and no name that changes (a thing's name, a view's channel tag).
 7. **Things line up.** In every card the dash and the hollow sit on one left edge, the name
    on a second; headings, cards, the top line and the key share the wall's left edge.
-8. **A dash stands before every name**: the dash of the logo's name. Filled for what runs, an
-   outline for what does not, red for what ended by itself. So what runs and what does not
-   are told apart by shape too, not by colour alone. While a thing is in use (rule 10), its
-   dash fades out and back.
+8. **A dash stands before every name**: the dash of the logo's old, drawn name. Filled for
+   what runs, an outline for what does not, red for what ended by itself. So what runs and
+   what does not are told apart by shape too, not by colour alone. While a thing is in use
+   (rule 10), its dash fades out and back.
 9. **What can be clicked answers the pointer.** A card or a button gets a little lighter and
    rises (its shadow grows) under the pointer, and gets darker and sinks while it is pressed.
    A card keeps its colour through this: the colour is what the thing is doing. A dial of the
@@ -381,8 +383,8 @@ Heron's own.
 - A coloured shadow; a glow anywhere; a shadow under something that cannot be clicked, other
   than the view, the card over the window, the panel and the plates in a card's hollow/strip and
   on a tab; grain or wobble behind readable text.
-- The logo's lettering in the window. (Skerrie Caps, which sets the product's name, is not that
-  lettering: rule 6.) Skerrie Caps anywhere but on the product's name.
+- Skerrie Round anywhere but on the product's name; Skerrie Caps anywhere but on the maker's
+  plate (rule 6).
 - Kanji or kana as decoration; sun, wave or blossom motifs; brush typefaces.
 - ASCII boxes, brackets as buttons, meters drawn with characters.
 - Decorative icons unrelated to Heron Studio's mascots or the app icon.
@@ -489,9 +491,10 @@ uses": the views of rule 12 and the Markdown of rule 20.
 - **Typefaces:** Fredoka semibold; Nunito semibold, and extra bold for a card's first fact;
   both made from their variable fonts at one weight with `fonttools varLib.instancer` and
   cut down to their Latin letters with `pyftsubset`. JetBrains Mono medium, from its own
-  release. Skerrie Caps, a copy of the file the Skerrie repository builds
-  (`assets/fonts/skerrie-caps.py` there); its capitals are as tall as Nunito's at the same
-  size. All four under the SIL Open Font License (`assets/fonts/OFL-*.txt`).
+  release. Skerrie Round and Skerrie Caps, copies of the files the Skerrie repository builds
+  (`assets/fonts/skerrie-round.py` and `assets/fonts/skerrie-caps.py` there); their capitals
+  are as tall as Nunito's at the same size. Skerrie Round comes in one weight, regular. All
+  five under the SIL Open Font License (`assets/fonts/OFL-*.txt`).
 - **How a thing is raised:** Iced draws one shadow for each shape, so a raised thing is two
   shapes. The one behind throws the wide shadow and is one pixel taller than the face in
   front; that pixel, in a lighter tone of the face, is the light along the top. The face
@@ -559,24 +562,34 @@ is not there to be read.
 The app icon and the name beside it (`assets/logo/`) came first, and the window takes its
 colours from them. The brief was Japanese graphic design of the 1980s and 90s: few shapes and
 a lot of colour. The heron stands on nine flat colour squares, after Ikko Tanaka's 1981 poster
-"Nihon Buyo", and changes ink with the square it is on. The window shows the icon small at
-the top of the wall (`assets/heron-icon-64.png`, made with `rsvg-convert -w 64 -h 64` from
+"Nihon Buyo", and changes ink with the square it is on. Since 2026-12-13 the bird is the one
+the user picked from the Skerrie family's Shoreline study ("nine squares"): a few plain curves
+with an eye, a long crest and a long bill, cream `#f6efd9` on the red square, ink `#172324`
+from the yellow square down to the mint one. The squares are as before; the bird's cream and
+ink are a step off the window's paper and ink. The window shows the icon small at the top of
+the wall (`assets/heron-icon-64.png`, made with `rsvg-convert -w 64 -h 64` from
 `assets/logo/heron-icon.svg`).
 
-The name HERON is drawn, not set in a typeface. It follows the title lettering of the anime
-Plastic Memories: wide capitals with one heavy stroke, pieces set apart by small gaps like a
-stencil, and two short bars that stand in for a stroke (the middle of the E, the top left of
-the R). Since 2026-11-22 its ends and corners are round, after the typeface Goji, which the
-user pointed at (`pictures/studies/logo-round-*.png`); before, its corners were cut at an
-angle. The bars are as thick as the letters, round at both ends, and line up with them: the
-E's ends where the E's arms end, the R's starts where the R's stem starts. They take two
-colours from the icon's squares, the same on light and dark pages: the E's is the yellow
-`#f5b61a`, which shows on both, and the R's is the pine green `#23603f`, which is dim on a
-dark page, where the R reads without it. The window borrows only the dash, before every
-name. For one day its headings were set in a typeface built from the first, cut lettering;
-it is in the repository's history (commit `7af67a0`, `dashboard/assets/fonts/heron-caps.py`).
+Since 2026-12-13 the name beside the icon is "Heron" in Skerrie Round, the typeface every
+Skerrie product writes its name in and the one the window sets it in at the top of the wall:
+the letters of the font file, with its kerning, turned into plain outlines, so that no
+typeface is needed to draw them. Its capitals are 40 of the icon's 100 tall and centred on
+it, 18 to the right of the icon; ink `#1f2421` on light pages, paper `#eeefec` on dark ones.
+The poster on the wall of Studio's clay room (`assets/studio/room_*.png`) carries the same
+name in the same typeface, in the ink and light of each time of day.
+
+Until then the name HERON was drawn. It followed the title lettering of the anime Plastic
+Memories: wide capitals with one heavy stroke, pieces set apart by small gaps like a stencil,
+and two short bars in the icon's yellow and pine green that stood in for a stroke (the middle
+of the E, the top left of the R); from 2026-11-22 its ends and corners were round, after the
+typeface Goji (`pictures/studies/logo-round-*.png`). It is in the repository's history, and
+so is the typeface built from its first, cut version, which set the window's headings for one
+day (commit `7af67a0`, `dashboard/assets/fonts/heron-caps.py`). The window still borrows the
+dash of that lettering, before every name.
 
 The files are plain shapes only (no clipping, masks or filters), so GTK's and Qt's SVG code
-draw the same picture. `heron-icon.svg` is the app icon, `heron-mark.svg` the bird alone in
-the colour of the text around it, `heron-logo-light.svg` and `heron-logo-dark.svg` the icon
-with the name for light and dark pages.
+draw the same picture. `heron-icon.svg` is the app icon (`heron-icon-512.png` a picture of
+it), `heron-mark.svg` the bird alone in the colour of the text around it with its eye cut out,
+`heron-logo-light.svg` and `heron-logo-dark.svg` the icon with the name for light and dark
+pages, and `heron-banner.svg` (`heron-banner.png`) the icon with the name on a dark ground,
+three times as large and centred, 1280 by 640.

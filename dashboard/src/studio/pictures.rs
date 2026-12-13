@@ -43,11 +43,12 @@ use crate::{
     },
 };
 
-const FONTS: [&[u8]; 5] = [
+const FONTS: [&[u8]; 6] = [
     include_bytes!("../../assets/fonts/Nunito-SemiBold.ttf"),
     include_bytes!("../../assets/fonts/Nunito-ExtraBold.ttf"),
     include_bytes!("../../assets/fonts/Fredoka-SemiBold.ttf"),
     include_bytes!("../../assets/fonts/JetBrainsMono-Medium.ttf"),
+    include_bytes!("../../assets/fonts/SkerrieRound.ttf"),
     include_bytes!("../../assets/fonts/SkerrieCaps.ttf"),
 ];
 

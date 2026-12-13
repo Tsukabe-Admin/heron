@@ -2380,9 +2380,9 @@ impl App {
         });
     }
 
-    /// "Heron", in the typeface every Skerrie product writes its name in, with the live sign
-    /// after it while something is in use: the user picked this place over the panel's heading,
-    /// since the sign says the whole window has work going on.
+    /// "Heron", in Skerrie Round, the typeface every Skerrie product writes its name in, with the
+    /// live sign after it while something is in use: the user picked this place over the panel's
+    /// heading, since the sign says the whole window has work going on.
     fn named(&self) -> Element<'_, Message> {
         let heading = look::product("Heron", Tone::Ink);
         match self.blinking() {
@@ -3431,7 +3431,7 @@ impl App {
             .width(Fill)
             .height(Fill)
             .style(look::scroll(ON_VIEW_SOFT));
-        let model_plate = look::typed("HERON PVM-90 // CRT MONITOR", chassis_ink);
+        let model_plate = look::maker("HERON PVM-90 // CRT MONITOR", chassis_ink);
 
         crate::wall_clay::monitor_modal(
             head,
