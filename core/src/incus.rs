@@ -698,6 +698,17 @@ pub struct Usage {
 }
 
 pub async fn usage() -> Result<Usage> {
+    let json = admin(
+        &["project", "info", PROJECT, "--format", "json"],
+        None,
+        SHORT,
+        "could not read the budget in use",
+    )
+    .await?;
+    parse_usage(&json)
+}
+
+fn parse_usage(json: &str) -> Result<Usage> {
     #[derive(Deserialize)]
     struct Info {
         resources: Resources,
@@ -711,17 +722,11 @@ pub async fn usage() -> Result<Usage> {
     }
     #[derive(Deserialize)]
     struct Counter {
-        #[serde(rename = "Usage")]
+        // Incus 7.7 writes `usage`; 7.6 and before wrote `Usage`.
+        #[serde(alias = "Usage")]
         usage: u64,
     }
-    let json = admin(
-        &["project", "info", PROJECT, "--format", "json"],
-        None,
-        SHORT,
-        "could not read the budget in use",
-    )
-    .await?;
-    let Info { resources } = serde_json::from_str(&json).context("unexpected `incus project info` output")?;
+    let Info { resources } = serde_json::from_str(json).context("unexpected `incus project info` output")?;
     Ok(Usage {
         sandboxes: resources.instances.usage,
         cpus: resources.cpu.usage,
@@ -3852,6 +3857,20 @@ mod tests {
         );
         let bad = r#"[{"hostname": "x", "hwaddr": "aa", "address": "not-an-ip", "type": "dynamic"}]"#;
         assert!(parse_leases(bad).is_err());
+    }
+
+    #[test]
+    fn the_budget_in_use_reads_both_spellings_of_incus_project_info() {
+        let expected = Usage { sandboxes: 2, cpus: 4, memory_mib: 4096, disk_gib: 20 };
+        // Incus 7.7, as `incus project info ai-sandbox --format json` printed it on 2026-12-16.
+        let new = r#"{"resources":{"containers":{"limit":-1,"usage":1},"cpu":{"limit":8,"usage":4},
+            "disk":{"limit":128849018880,"usage":21474836480},"instances":{"limit":6,"usage":2},
+            "memory":{"limit":12884901888,"usage":4294967296},"networks":{"limit":-1,"usage":0}}}"#;
+        assert_eq!(parse_usage(new).unwrap(), expected);
+        let old = r#"{"resources":{"cpu":{"Limit":8,"Usage":4},"disk":{"Limit":128849018880,"Usage":21474836480},
+            "instances":{"Limit":6,"Usage":2},"memory":{"Limit":12884901888,"Usage":4294967296}}}"#;
+        assert_eq!(parse_usage(old).unwrap(), expected);
+        assert!(parse_usage(r#"{"resources":{}}"#).is_err());
     }
 
     /// A copy out of a sandbox takes no more than its limit: the guest decides what the file is,
