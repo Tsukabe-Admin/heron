@@ -65,6 +65,14 @@ fi
 
 step "6. Start Incus now and at boot"
 systemctl enable --now incus.socket incus.service
+# A package upgrade (step 2, or any `pacman -Syu`) replaces Incus's files while the old daemon
+# keeps running; that pair cannot run a command in a guest ("Failed to retrieve PID of executing
+# child process"), so every smoke test below times out. This unit's stop shuts down every
+# instance first; Incus starts again the ones that were running.
+if [[ $(incus version | awk '/^Client/{c=$3} /^Server/{s=$3} END{print (c==s)}') != 1 ]]; then
+  echo "Incus was upgraded but its daemon is still the old version: restarting it (running instances are stopped and started again)."
+  systemctl restart incus.service
+fi
 
 step "7. Initialize: LVM-thin pool in a 200 GiB sparse file, NAT bridge, default profile"
 if ! incus storage show default >/dev/null 2>&1; then
