@@ -2465,15 +2465,14 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
     // Only the targets that name no site but the one checked here, as `http2::checked` demands of
     // HTTP/2: a path, `*` for OPTIONS, an http:// or https:// URI (held to `Host` below), and a
     // host and port for CONNECT, which is never passed on as a tunnel. Any other, such as
-    // `ws://other.example/`, `//other.example/` or a GET of `other.example:443`, names a site a
-    // server may go by instead of `Host`, which alone would have been checked.
+    // `ws://other.example/` or a GET of `other.example:443`, names a site a server may go by
+    // instead of `Host`, which alone would have been checked. A path may start with `//`
+    // (`curl http://site//simple/` sends it so): a server reads that as a path, never as a site.
     let connect = method.eq_ignore_ascii_case("CONNECT");
     let plain_target = match connect {
         true => !target.contains(['/', '?', '#']),
         false => {
-            (target.starts_with('/') && !target.starts_with("//"))
-                || (target == "*" && method == "OPTIONS")
-                || strip_http_scheme(target).is_some()
+            target.starts_with('/') || (target == "*" && method == "OPTIONS") || strip_http_scheme(target).is_some()
         }
     };
     if !plain_target {
@@ -4631,14 +4630,13 @@ fe800000000000000211223344556677 02 40 20 80     eth0
     }
 
     /// Request lines that name a site otherwise than by a path under `Host` or an http(s) URI
-    /// held to it: another scheme, `//`, a host and port for any method but CONNECT, `*` for any
+    /// held to it: another scheme, a host and port for any method but CONNECT, `*` for any
     /// method but OPTIONS. Each passed the check of `Host` and went to the site as it came, which
     /// may go by the line instead.
-    const ODD_TARGETS: [&str; 7] = [
+    const ODD_TARGETS: [&str; 6] = [
         "GET ws://other.test/ HTTP/1.1",
         "GET wss://other.test/ HTTP/1.1",
         "GET ftp://other.test/ HTTP/1.1",
-        "GET //other.test/ HTTP/1.1",
         "GET other.test:443 HTTP/1.1",
         "GET * HTTP/1.1",
         "CONNECT http://other.test/ HTTP/1.1",
@@ -4653,6 +4651,8 @@ fe800000000000000211223344556677 02 40 20 80     eth0
         for line in [
             "GET / HTTP/1.1",
             "GET /a//b?c HTTP/1.1",
+            "GET //simple//pkg/ HTTP/1.1",
+            "GET /redirect?to=ws://other.test/ HTTP/1.1",
             "OPTIONS * HTTP/1.1",
             "GET http://allowed.test/ HTTP/1.1",
             "GET HTTPS://allowed.test HTTP/1.1",
