@@ -41,7 +41,7 @@ pub(crate) fn open_plain(path: &Path, follow: bool) -> Option<(File, u64)> {
         .open(path)
         .ok()?;
     let about = file.metadata().ok()?;
-    about.is_file().then(|| (file, about.len()))
+    about.is_file().then_some((file, about.len()))
 }
 
 /// What the tests of the files read here share.

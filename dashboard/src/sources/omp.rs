@@ -5,7 +5,6 @@
 //! answer to a question, which model it runs on, and what it said last.
 
 use std::{
-    fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
@@ -15,6 +14,7 @@ use serde_json::Value;
 
 use crate::{
     model::{Ask, Prompt},
+    sources::open_plain,
     worker::questions::{self, Choice, Question},
 };
 
@@ -274,17 +274,10 @@ pub(crate) fn clean_thought(raw: &str) -> Option<String> {
 /// The last `bytes` of a file as text, from the first whole line on. Nothing when it is not a
 /// plain file: a session file can be named by another program's command (`--restore`), and a
 /// device there never ends ("/dev/zero") while a pipe never answers. No more than `bytes` is
-/// read, however much is written to the file meanwhile.
+/// read, however much is written to the file meanwhile. A link is followed: what it leads to
+/// is asked the same.
 fn tail(path: &Path, bytes: u64) -> String {
-    let Some(size) = path
-        .metadata()
-        .ok()
-        .filter(|about| about.is_file())
-        .map(|about| about.len())
-    else {
-        return String::new();
-    };
-    let Ok(mut file) = File::open(path) else {
+    let Some((mut file, size)) = open_plain(path, true) else {
         return String::new();
     };
     let from = size.saturating_sub(bytes);
@@ -543,6 +536,21 @@ mod tests {
         let file = heron_core::test_tmp().join(format!("heron-tail-{}.jsonl", std::process::id()));
         std::fs::write(&file, "first\nsecond\nthird\n").unwrap();
         assert_eq!(tail(&file, 8), "third\n");
+        let link = file.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(tail(&link, 8), "third\n");
+        std::fs::remove_file(&link).unwrap();
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn a_pipe_is_not_waited_on() {
+        let pipe = heron_core::test_tmp().join(format!("heron-tail-pipe-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&pipe);
+        crate::sources::tests::pipe_at(&pipe);
+        let read = pipe.clone();
+        assert_eq!(crate::sources::tests::promptly(move || tail(&read, TAIL_BYTES)), "");
+        std::fs::remove_file(&pipe).unwrap();
     }
 }

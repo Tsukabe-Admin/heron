@@ -23,7 +23,10 @@ use serde_json::Value;
 
 use crate::{
     model::{Ask, Prompt},
-    sources::omp::{Deed, Words},
+    sources::{
+        omp::{Deed, Words},
+        open_plain,
+    },
     worker::questions::{self, Choice, Question},
 };
 
@@ -619,15 +622,7 @@ pub fn now_secs() -> u64 {
 /// The last `bytes` of a file as text, from the first whole line on: of a plain file only, and
 /// no more than `bytes` however much is written to it meanwhile (as `omp::tail`).
 fn tail(path: &Path, bytes: u64) -> String {
-    let Some(size) = path
-        .metadata()
-        .ok()
-        .filter(|about| about.is_file())
-        .map(|about| about.len())
-    else {
-        return String::new();
-    };
-    let Ok(mut file) = File::open(path) else {
+    let Some((mut file, size)) = open_plain(path, true) else {
         return String::new();
     };
     let from = size.saturating_sub(bytes);
@@ -921,6 +916,24 @@ mod tests {
         assert_eq!(convs[0].id, "wal-live-1");
         assert!(!wal.exists(), "must not create -wal sidecar on closed WAL DB");
         assert!(!shm.exists(), "must not create -shm sidecar on closed WAL DB");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn only_the_end_of_a_plain_transcript_is_read_and_a_pipe_is_not_waited_on() {
+        let base = heron_core::test_tmp().join(format!("heron-ag-tail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("transcript.jsonl");
+        fs::write(&file, "first\nsecond\nthird\n").unwrap();
+        assert_eq!(tail(&file, 8), "third\n");
+        assert_eq!(tail(Path::new("/dev/zero"), TAIL_BYTES), "");
+        let link = base.join("link.jsonl");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(tail(&link, 8), "third\n");
+        let pipe = base.join("pipe.jsonl");
+        crate::sources::tests::pipe_at(&pipe);
+        assert_eq!(crate::sources::tests::promptly(move || tail(&pipe, TAIL_BYTES)), "");
         fs::remove_dir_all(&base).unwrap();
     }
 }

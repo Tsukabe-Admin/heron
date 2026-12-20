@@ -9,7 +9,7 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, File},
+    fs,
     io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -21,7 +21,7 @@ use serde::Deserialize;
 use crate::{
     model::{Loaded, rate},
     sources::{
-        gpu, http, llama_server, procs,
+        gpu, http, llama_server, open_plain, procs,
         runtimes::{self, Installed, Report},
     },
 };
@@ -216,16 +216,13 @@ fn key_in(config: &str, variable: impl Fn(&str) -> Option<String>) -> Option<Str
 
 /// What a config file says, `MOST_CONFIG` bytes of it at most, and nothing when it is not a
 /// plain file: its path comes from another program's command, and a device there never ends
-/// ("/dev/zero" filled the memory of the PC) while a pipe never answers.
+/// ("/dev/zero" filled the memory of the PC) while a pipe never answers. A link is followed, as
+/// configs are often linked from a folder of their own.
 fn config_text(file: &Path) -> String {
     let read = || {
         let mut text = String::new();
-        fs::metadata(file).ok().filter(|about| about.is_file())?;
-        File::open(file)
-            .ok()?
-            .take(MOST_CONFIG)
-            .read_to_string(&mut text)
-            .ok()?;
+        let (opened, _) = open_plain(file, true)?;
+        opened.take(MOST_CONFIG).read_to_string(&mut text).ok()?;
         Some(text)
     };
     read().unwrap_or_default()
@@ -391,7 +388,19 @@ groups:
         let file = heron_core::test_tmp().join(format!("heron-config-{}.yaml", std::process::id()));
         fs::write(&file, vec![b'#'; MOST_CONFIG as usize + 5]).unwrap();
         assert_eq!(config_text(&file).len() as u64, MOST_CONFIG);
-        fs::remove_file(&file).unwrap();
+        // A config linked from elsewhere is read; a pipe is not waited on.
+        let link = file.with_extension("link");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(config_text(&link).len() as u64, MOST_CONFIG);
+        let pipe = file.with_extension("pipe");
+        let _ = fs::remove_file(&pipe);
+        crate::sources::tests::pipe_at(&pipe);
+        let read = pipe.clone();
+        assert_eq!(crate::sources::tests::promptly(move || config_text(&read)), "");
+        for made in [&link, &pipe, &file] {
+            fs::remove_file(made).unwrap();
+        }
     }
 
     #[test]
