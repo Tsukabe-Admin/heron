@@ -23,7 +23,8 @@ something, Heron turns its card yellow and tells your desktop.
   Studio, vLLM) hold which models.
 - **History.** Every past OMP, Claude Code and Antigravity session, searchable, with what it cost
   in tokens. Pick one up again in a terminal.
-- **Studio.** The same agents as little pixel people at desks in an office.
+- **Studio.** The same agents as clay mascots at desks, one for each agent (crabs, a whale, a
+  llama and more), in a room that fills the window.
 - **Sandboxes for agents (optional).** `heron-server` is an MCP server (the way AI agents are
   given extra tools) that hands an agent throwaway Incus machines to run code in, with no network,
   only the web sites you allow, or, after asking you, the whole internet. A container sandbox
@@ -52,15 +53,18 @@ The pictures are drawn from made-up agents and containers.
 
 ### What it needs
 
-- **Linux with a Wayland desktop.** Heron is built for niri and Hyprland and has no X11 support.
+- **Linux with a systemd user session.** `install.sh` sets up its timers and services with
+  `systemctl --user`.
+- **A Wayland desktop.** Heron is built for niri and Hyprland and has no X11 support.
 - **A graphics driver with Vulkan.** The window is drawn with Vulkan only.
-- **Rust** to build it ([rustup.rs](https://rustup.rs)) and a C compiler (`gcc`).
+- **Rust 1.90 or newer** to build it ([rustup.rs](https://rustup.rs)) and a C compiler (`gcc`).
 - **NVIDIA cards only, for graphics card readings.** They come from `nvidia-smi`. With another
   card, or none, the rest works and the window says why the cards are missing.
 
 Everything else is optional: Heron shows what is there. A tab says quietly when Docker, Incus,
 Tern or `nvidia-smi` is not installed, and an agent or model runtime that is not there just has
-no card.
+no card. Desktop notices need `notify-send` (from libnotify). Sandboxes for agents need Incus,
+set up by a script written for Arch-family systems with Btrfs and UFW (see below).
 Without Tern, "Open a shell" and History's "Resume in a terminal" use your desktop's terminal:
 the one `xdg-terminal-exec` or `$TERMINAL` names, else the first installed of kitty, foot,
 alacritty, wezterm, ghostty, gnome-terminal, konsole, xfce4-terminal and xterm.
@@ -76,7 +80,8 @@ cd heron
 ./install.sh
 ```
 
-This builds Heron (a few minutes the first time), puts `heron` in `~/.cargo/bin`, adds "Heron" to
+This builds Heron (a few minutes the first time), puts `heron` in `~/.cargo/bin` (or in the `bin`
+folder of `$CARGO_INSTALL_ROOT` or `$CARGO_HOME`, when you set one), adds "Heron" to
 your application launcher, and starts a small timer that notes how busy the PC is each minute for
 the longer graphs. No `sudo`. Run `./install.sh` again after pulling new code.
 
@@ -85,14 +90,40 @@ window.
 
 ### Add sandboxes for agents (optional)
 
-The sandbox setup script is written for **Arch Linux**: it installs Incus with `pacman`, keeps
-Incus's data in a **Btrfs** subvolume, and fences the sandboxes off with **UFW** firewall rules.
-On another system, read `setup-incus.sh` first and do its steps your own way.
+The sandbox setup script is written for **Arch Linux and the systems built on it**: it installs
+Incus with `pacman`, keeps Incus's data in a **Btrfs** subvolume, and fences the sandboxes off
+with **UFW** firewall rules. It checks for these first and stops, with nothing changed, when one
+is missing. On another system, read `setup-incus.sh` first and do its steps your own way.
 
 ```sh
 sudo bash ./setup-incus.sh      # once; then log out and back in
 ./install.sh --sandboxes
 ```
+
+Before it changes anything, `setup-incus.sh` lists what this run will change on your PC, read
+from the PC itself, and waits for Enter. Without a terminal it stops instead; to agree ahead,
+run `sudo HERON_YES=1 bash ./setup-incus.sh`. Only what applies is listed. All of it is:
+
+- the Btrfs subvolume `/var/lib/incus`, and the packages `incus`, `lvm2`, `cdrtools` and `jq`;
+- sub-user and sub-group IDs for root (so that root in a container is nobody on this PC), and
+  you in the group `incus-admin`, which controls Incus and so is as powerful as root;
+- with Docker: `"ip-forward-no-drop": true` in `/etc/docker/daemon.json`, and a restart of
+  Docker, which stops its running containers (those without a restart policy stay stopped);
+- a restart of Incus when its daemon is older than its program, which stops and starts again
+  every running Incus machine;
+- on a new Incus: a storage pool in a sparse 200 GiB file (it takes space only as it fills), the
+  bridge `incusbr0` and the default profile;
+- on `incusbr0`, for your own Incus machines on it too: IPv6 turned off; the ACL `no-private` (a
+  list of firewall rules Incus applies) added to its ACLs, so no machine there reaches a private
+  address such as the LAN, Docker or Tailscale, or anything over IPv6, while traffic no ACL names
+  passes; and port isolation in the default profile, so the machines using it cannot reach each
+  other;
+- a second bridge `heronbr1` with the ACL `heron-sites`, UFW rules for both bridges, and the
+  system service `heron-redirect` with an nftables table of its own;
+- test machines made from Debian 13 images and deleted again: `smoke-ct`, `smoke-vm`,
+  `smoke-sites` and `smoke-web`.
+
+`./uninstall.sh` prints the commands that undo these.
 
 Then give your agent the server. For Claude Code:
 
@@ -101,8 +132,18 @@ claude mcp add --scope user sandbox -- ~/.cargo/bin/heron-server
 ```
 
 For another agent, add an MCP server of type `stdio` whose command is
-`~/.cargo/bin/heron-server`. Allow its calls a long timeout (about an hour): a command can run
-that long, and some calls wait while you answer in Heron's window.
+`~/.cargo/bin/heron-server` (or the path `./install.sh --sandboxes` printed). Allow its calls a
+long timeout (about an hour): a command can run that long, and some calls wait while you answer
+in Heron's window.
+
+### Limits you should know
+
+- **Snapshots take disk space that no limit counts.** A sandbox may have 5 snapshots (set by
+  `max_per_sandbox` under `[snapshots]` in `config.toml`), but the space they keep counts toward
+  no limit, so an agent that rewrites its disk between snapshots can fill the storage pool all
+  sandboxes share.
+- **Any program running as you can answer a sandbox's question.** The answer is not tied to
+  Heron's window; such a program could already change Heron's settings in `~/.config/heron`.
 
 ### Take it away
 
@@ -111,7 +152,8 @@ that long, and some calls wait while you answer in Heron's window.
 ./uninstall.sh --everything  # also ~/.config/heron, ~/.local/state/heron and ~/.cache/heron
 ```
 
-It prints what `setup-incus.sh` left on the PC and how to remove that.
+It prints what `setup-incus.sh` left on the PC, as the commands that remove it, in an order that
+works. It runs none of them: your own Incus machines, Docker and firewall may rely on some of it.
 
 ## Make it yours
 
