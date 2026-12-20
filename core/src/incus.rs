@@ -984,13 +984,14 @@ impl Instance {
     }
 }
 
-/// A size as Incus writes it, `2048MiB` or `10GiB`, in MiB.
+/// A size as Incus writes it, `2048MiB` or `10GiB`, in MiB. One too large to count in MiB is
+/// none, not what is left of it.
 fn mib(size: &str) -> Option<u64> {
     let (number, unit) = size.split_at(size.find(|c: char| !c.is_ascii_digit())?);
     let number: u64 = number.parse().ok()?;
     match unit {
         "MiB" => Some(number),
-        "GiB" => Some(number << 10),
+        "GiB" => number.checked_mul(1024),
         _ => None,
     }
 }
@@ -2486,6 +2487,15 @@ mod tests {
         assert_eq!(mib("2048MiB"), Some(2048));
         assert_eq!(mib("10GiB"), Some(10_240));
         assert_eq!(mib("10GB"), None);
+    }
+
+    /// 2^54 GiB is 2^64 MiB: shifted, it was 0 MiB, and a copy out of such a sandbox could
+    /// hold nothing. Too large to count, it is no size, and a copy is held to the budget's.
+    #[test]
+    fn a_size_too_large_to_count_in_mib_is_none() {
+        assert_eq!(mib("18014398509481984GiB"), None);
+        assert_eq!(mib("18014398509481983GiB"), Some(u64::MAX - 1023));
+        assert_eq!(mib("10GiB"), Some(10_240));
     }
 
     /// Runs `work`, which never waits: the Incus in these tests answers at once.
