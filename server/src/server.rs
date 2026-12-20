@@ -209,7 +209,8 @@ fn check_order(what: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// A spawn's turn, held from its budget check until its sandbox is in Incus: see `turn`.
+/// A spawn's turn, held from its budget check until its sandbox is in Incus, or a snapshot's,
+/// from its count until it is taken: see `turn`.
 struct Turn<'a> {
     _in_process: tokio::sync::MutexGuard<'a, ()>,
     /// Locked for as long as it is open.
@@ -250,13 +251,12 @@ pub struct Sandbox {
     /// The sandboxes found to be this agent's own, or nobody's on record, by env_id: who made a
     /// sandbox does not change, so they are not looked up again.
     own: Mutex<HashSet<String>>,
-    /// This server's spawns take their turns here first, then with every other server's.
+    /// This server's spawns and snapshots take their turns here first, then with every other
+    /// server's.
     spawning: tokio::sync::Mutex<()>,
-    /// The file every server's spawns take turns through: beside the action log, in Heron's
-    /// state folder.
+    /// The file every server's spawns and snapshots take turns through: beside the action log,
+    /// in Heron's state folder.
     turns: PathBuf,
-    /// Snapshots are taken one at a time: calls at once would each find room for one more.
-    snapshotting: tokio::sync::Mutex<()>,
     /// Per-sandbox wake locks, so two parallel calls on the same paused or idle sandbox serialize
     /// without blocking calls on other sandboxes.
     waking: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
@@ -805,7 +805,6 @@ impl Sandbox {
             own: Mutex::new(HashSet::new()),
             spawning: tokio::sync::Mutex::new(()),
             turns: place.log.with_file_name("spawn.lock"),
-            snapshotting: tokio::sync::Mutex::new(()),
             waking: Mutex::new(HashMap::new()),
             retried: Mutex::new(HashSet::new()),
             rules: Mutex::new(rules),
@@ -1516,7 +1515,9 @@ impl Sandbox {
 
     async fn save(&self, env_id: &str, name: &str) -> Result<String> {
         incus::check_snapshot_name(name)?;
-        let _one_at_a_time = self.snapshotting.lock().await;
+        // Counted and taken in one turn, shared with every server on this PC: each agent has a
+        // server of its own, and two at once would each find room for one more.
+        let _one_at_a_time = self.turn().await?;
         let instance = incus::instance(env_id).await?;
         let taken = incus::snapshots_of(&instance).await.map(|taken| taken.len());
         check_snapshot_room(env_id, taken, self.config.snapshots.max_per_sandbox)?;
@@ -1565,8 +1566,9 @@ impl Sandbox {
         })
     }
 
-    /// This spawn's turn: until it is dropped, no other spawn of this server or of any other on
-    /// this PC checks the budget or launches. Each agent has a server of its own.
+    /// This spawn's or snapshot's turn: until it is dropped, no other spawn or snapshot of this
+    /// server or of any other on this PC checks the budget or launches, or counts the snapshots
+    /// or takes one. Each agent has a server of its own.
     async fn turn(&self) -> Result<Turn<'_>> {
         let in_process = self.spawning.lock().await;
         let path = self.turns.clone();
@@ -3476,6 +3478,23 @@ mod tests {
         let _lock_c = server.wake_lock("env-c");
         assert_eq!(lock(&server.waking).len(), 1);
         assert!(lock(&server.waking).contains_key("env-c"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two servers taking a snapshot of one sandbox at once would each count room for one more:
+    /// a snapshot is counted and taken in the turn every server's spawns take too.
+    #[tokio::test]
+    async fn a_snapshot_waits_for_the_turn_of_another_server_before_it_counts() {
+        let dir = folder();
+        let (one, two) = (sandbox(&dir, rules::DEFAULTS), sandbox(&dir, rules::DEFAULTS));
+        let first = one.turn().await.unwrap();
+        // It waits before anything reaches Incus: none is asked here.
+        let meanwhile = tokio::time::timeout(Duration::from_millis(300), two.save("debian-13-abcdef", "before")).await;
+        assert!(
+            meanwhile.is_err(),
+            "the snapshot waits while another server has its turn"
+        );
+        drop(first);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
