@@ -116,7 +116,9 @@ fn main() -> iced::Result {
         ["--history", "search", ref words @ ..] => {
             (Some(app::Open::History), Some(app::Start::Search(words.join(" "))))
         }
-        ["--history", file] => (Some(app::Open::History), Some(app::Start::Session(file.into()))),
+        ["--history", file] if !file.starts_with('-') => {
+            (Some(app::Open::History), Some(app::Start::Session(file.into())))
+        }
         ["--studio"] => (Some(app::Open::Studio), None),
         ["--settings"] => (Some(app::Open::Settings), None),
         ["--task"] => (Some(app::Open::NewTask), None),
