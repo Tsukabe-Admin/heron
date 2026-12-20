@@ -7,6 +7,26 @@ USER_NAME=${SUDO_USER:?Run via sudo from your normal account}
 HERE=$(cd "$(dirname "$0")" && pwd)
 step() { printf '\n==> %s\n' "$*"; }
 
+# Written for Arch-family systems with Btrfs and UFW: check that before anything is changed,
+# rather than stop half-way with a tool's own error.
+missing=()
+command -v pacman >/dev/null || missing+=(pacman)
+command -v ufw >/dev/null || missing+=(ufw)
+command -v dig >/dev/null || command -v python3 >/dev/null || missing+=("dig (or python3)")
+if [[ -e /var/lib/incus ]]; then
+  incus_fs=$(findmnt -no FSTYPE -T /var/lib/incus)
+else
+  incus_fs=$(findmnt -no FSTYPE -T /var/lib)
+  [[ $incus_fs == btrfs ]] || missing+=("Btrfs under /var/lib (it is ${incus_fs:-unknown})")
+  command -v btrfs >/dev/null || missing+=(btrfs-progs)
+fi
+[[ $incus_fs != btrfs ]] || command -v chattr >/dev/null || missing+=("chattr (e2fsprogs)")
+if [[ ${#missing[@]} -gt 0 ]]; then
+  list=$(printf '%s, ' "${missing[@]}")
+  echo "Stopped before changing anything: setup-incus.sh is written for Arch-family systems with Btrfs and UFW, and this PC has no ${list%, }."
+  exit 1
+fi
+
 cleanup_smoke() {
   rm -f /etc/docker/daemon.json.new
   if command -v incus >/dev/null 2>&1; then
@@ -28,12 +48,18 @@ fi
 step "1. Separate btrfs subvolume for Incus data (keeps VM disks out of snapper root snapshots)"
 if [[ ! -e /var/lib/incus ]]; then
   btrfs subvolume create /var/lib/incus
+else
+  echo "/var/lib/incus is already there: no new subvolume."
 fi
 mkdir -p /var/lib/incus/disks
-chattr +C /var/lib/incus/disks   # no copy-on-write for the storage loop file
+if [[ $incus_fs == btrfs ]]; then
+  chattr +C /var/lib/incus/disks   # no copy-on-write for the storage loop file
+fi
 
 step "2. Install Incus"
-pacman -S --needed incus jq
+# Incus lists these two only as optional: lvm2 for the storage pool of step 7, and cdrtools
+# (mkisofs) for the disc that gives a virtual machine its agent (step 10).
+pacman -S --needed incus lvm2 cdrtools jq
 
 step "3. Sub-UID/GID range for root (needed for unprivileged containers)"
 grep -q '^root:' /etc/subuid || usermod -v 1000000-1000999999 root
@@ -237,8 +263,8 @@ incus launch images:debian/13 smoke-sites --network heronbr1
 # Every name is the bridge, and nothing else can be reached: not the internet, and not
 # incusbr0's resolver, which would answer any name from the internet.
 wait_exec smoke-sites 60 bash -c 'getent hosts example.org | grep -q "^10\.43\.84\.1 " && echo DNS-OK'
-host_full=$(hostname)
-host_short=$(hostname -s)
+host_full=$(uname -n)
+host_short=${host_full%%.*}
 check_names=("$host_full")
 [[ $host_short == "$host_full" ]] || check_names+=("$host_short")
 for host_label in "${check_names[@]}"; do
