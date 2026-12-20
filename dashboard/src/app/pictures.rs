@@ -177,10 +177,17 @@ fn sandbox(name: &str, vm: bool, task: &str, site: Option<&str>) -> Item {
             socket: String::new(),
             title: format!("Wants to reach {site}"),
             detail: "Its commands get \"access denied\" until you allow it.".to_owned(),
-            choices: vec![Choice {
-                key: "allow".to_owned(),
-                label: "Allow for this sandbox".to_owned(),
-            }],
+            // The three answers the site filter really offers (`server/src/proxy.rs`).
+            choices: [
+                ("allow-sandbox", "Allow for this sandbox"),
+                ("allow-always", "Allow for every sandbox"),
+                ("deny", "Keep it blocked"),
+            ]
+            .map(|(key, label)| Choice {
+                key: key.to_owned(),
+                label: label.to_owned(),
+            })
+            .into(),
             note: false,
             gives_up_at: None,
             tries: Some(3),
