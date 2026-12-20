@@ -7,13 +7,21 @@
 
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
 use serde_json::Value;
 
-use crate::model::{Ask, Prompt};
+use crate::{
+    model::{Ask, Prompt},
+    sources::open_plain,
+};
+
+/// The most of a state file that is read: a few hundred bytes of JSON, as Claude Code writes it.
+/// One longer is cut short, and so not read at all.
+const MOST_STATE: u64 = 64 << 10;
 
 /// What a session of Claude Code is doing, by its own word.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,9 +97,12 @@ pub fn state_file(pid: u32) -> Option<PathBuf> {
 
 /// The state in `file` of the session of process `pid`; `None` where it is missing, cut short,
 /// of another process (a number is given again once its process is gone), or says what is not
-/// known.
+/// known. The file's folder is named by that process's surroundings: a link there, or what is
+/// not a plain file, is not read.
 pub fn read(file: &Path, pid: u32) -> Option<State> {
-    let bytes = fs::read(file).ok()?;
+    let (opened, _) = open_plain(file, false)?;
+    let mut bytes = Vec::new();
+    opened.take(MOST_STATE).read_to_end(&mut bytes).ok()?;
     let state: Value = serde_json::from_slice(&bytes).ok()?;
     if state["pid"].as_u64() != Some(u64::from(pid)) {
         return None;
@@ -160,6 +171,31 @@ mod tests {
         let written = state(r#"{"pid": 4242, "status": "busy"}"#).unwrap();
         assert!(written.since > 1_796_000_000, "the file's own time: {}", written.since);
         assert_eq!(read(&folder.join("gone.json"), 4242), None);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn only_a_short_plain_state_file_is_read() {
+        let folder = heron_core::test_tmp().join(format!("heron-claude-plain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let state = r#"{"pid": 4242, "status": "busy", "statusUpdatedAt": 1796000000000}"#;
+        let plain = folder.join("plain.json");
+        fs::write(&plain, state).unwrap();
+        assert!(read(&plain, 4242).is_some());
+        // A pipe never answers: it is not waited on.
+        let pipe = folder.join("pipe.json");
+        crate::sources::tests::pipe_at(&pipe);
+        assert_eq!(crate::sources::tests::promptly(move || read(&pipe, 4242)), None);
+        // A link is not followed, even to a state that would be read.
+        let link = folder.join("link.json");
+        std::os::unix::fs::symlink(&plain, &link).unwrap();
+        assert_eq!(read(&link, 4242), None);
+        // One longer than `MOST_STATE` is cut short, and so not read.
+        let long = folder.join("long.json");
+        let note = "a".repeat(MOST_STATE as usize);
+        fs::write(&long, format!(r#"{{"pid": 4242, "status": "busy", "note": "{note}"}}"#)).unwrap();
+        assert_eq!(read(&long, 4242), None);
         fs::remove_dir_all(&folder).unwrap();
     }
 }
