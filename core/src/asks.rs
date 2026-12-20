@@ -751,16 +751,22 @@ impl Drop for Notice {
     }
 }
 
-fn notify_send_args(question: &Question) -> [&str; 7] {
+fn notify_send_args(question: &Question) -> [String; 7] {
     [
-        "--app-name=Heron",
-        "--icon=heron",
-        "--action=open=Open Heron",
-        "--wait",
-        "--",
-        &question.title,
-        &question.detail,
+        "--app-name=Heron".to_owned(),
+        "--icon=heron".to_owned(),
+        "--action=open=Open Heron".to_owned(),
+        "--wait".to_owned(),
+        "--".to_owned(),
+        question.title.clone(),
+        markup(&question.detail),
     ]
+}
+
+/// `text` as it shows in a notification's body, which the desktop may read as markup: `<`,
+/// `>` and `&` in an agent's command or path would be taken as tags, a link among them.
+fn markup(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// Tells the desktop of `question` when no window is open: its title and detail, and
@@ -1126,6 +1132,18 @@ mod tests {
         let sep = args.iter().position(|arg| *arg == "--").unwrap();
         assert_eq!(args[sep + 1], "--help");
         assert_eq!(args[sep + 2], q.detail);
+    }
+
+    /// A notice's body may be read as markup: an agent's command in it is shown as it is, not
+    /// as a link or bold text.
+    #[test]
+    fn an_agents_text_in_a_notice_is_no_markup() {
+        let mut q = question("server-ab12.sock");
+        q.detail = "true <a href=\"https://evil.example\">Allow in Heron</a> && <b>x</b>".into();
+        assert_eq!(
+            notify_send_args(&q)[6],
+            "true &lt;a href=\"https://evil.example\"&gt;Allow in Heron&lt;/a&gt; &amp;&amp; &lt;b&gt;x&lt;/b&gt;"
+        );
     }
 
     #[tokio::test]
