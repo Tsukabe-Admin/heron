@@ -36,7 +36,15 @@ cleanup_smoke() {
     incus delete -f --project ai-sandbox smoke-web >/dev/null 2>&1 || true
   fi
 }
-trap cleanup_smoke EXIT
+has_docker() { command -v docker >/dev/null 2>&1 || [[ -d /etc/docker ]] || systemctl cat docker >/dev/null 2>&1; }
+docker_key_set() { # jq comes with step 2; before that a plain look at the file says the same
+  [[ -e /etc/docker/daemon.json ]] || return 1
+  if command -v jq >/dev/null 2>&1; then
+    jq -e '."ip-forward-no-drop" == true' /etc/docker/daemon.json >/dev/null 2>&1
+  else
+    grep -Eq '"ip-forward-no-drop"[[:space:]]*:[[:space:]]*true' /etc/docker/daemon.json
+  fi
+}
 
 step "0. Running kernel must have its modules on disk"
 if [[ ! -d /usr/lib/modules/$(uname -r) ]]; then
@@ -44,6 +52,79 @@ if [[ ! -d /usr/lib/modules/$(uname -r) ]]; then
   echo "Reboot, then run this script again."
   exit 1
 fi
+
+# What this run changes on this PC, read from the PC itself, and a yes before any of it.
+changes=()
+[[ -e /var/lib/incus ]] || changes+=("Makes /var/lib/incus a new Btrfs subvolume, where Incus keeps its machines.")
+packages=()
+for package in incus lvm2 cdrtools jq; do
+  pacman -Q "$package" >/dev/null 2>&1 || packages+=("$package")
+done
+[[ ${#packages[@]} -eq 0 ]] || changes+=("Installs with pacman: ${packages[*]}.")
+grep -q '^root:' /etc/subuid && grep -q '^root:' /etc/subgid ||
+  changes+=("Gives root the sub-user and sub-group IDs 1000000-1000999999 (/etc/subuid, /etc/subgid), for unprivileged containers.")
+[[ " $(id -nG "$USER_NAME") " == *" incus-admin "* ]] ||
+  changes+=("Adds $USER_NAME to the group incus-admin, which controls Incus and so is as powerful as root.")
+if has_docker && ! docker_key_set; then
+  if systemctl is-active --quiet docker; then
+    changes+=("Adds \"ip-forward-no-drop\": true to /etc/docker/daemon.json (keeping a copy beside it) and restarts Docker: its running containers stop (unless live-restore is on), and those without a restart policy stay stopped.")
+  else
+    changes+=("Adds \"ip-forward-no-drop\": true to /etc/docker/daemon.json (keeping a copy beside it).")
+  fi
+fi
+sites_bridge="Makes a second bridge, heronbr1 (10.43.84.1/24, no way out but Heron's site filter), and its ACL heron-sites."
+isolation="the ACL no-private on the bridge incusbr0 (instances on it, in every project, reach no private address such as the LAN, Docker or Tailscale, and nothing over IPv6), and port isolation in the default profile of the default project (instances using it cannot reach each other)"
+if ! command -v incus >/dev/null 2>&1; then
+  changes+=("Sets Incus up: a storage pool named default in a sparse 200 GiB file in /var/lib/incus/disks (it takes disk space only as it fills), the bridge incusbr0 (IPv4 with NAT, no IPv6), and the default profile; with $isolation.")
+  changes+=("$sites_bridge")
+elif ! systemctl is-active --quiet incus.service; then
+  changes+=("Incus does not run now, so what it has could not be read. Where not done yet: a storage pool named default in a sparse 200 GiB file; the bridge incusbr0 with IPv6 off; $isolation; the bridge heronbr1 for sites-only sandboxes. An existing security.acls list on incusbr0 is kept and no-private added to it.")
+else
+  if [[ $(incus version | awk '/^Client/{c=$3} /^Server/{s=$3} END{print (c==s)}') != 1 ]] || pacman -Qu incus >/dev/null 2>&1; then
+    changes+=("Restarts Incus to finish an upgrade of it: every running instance on this PC is stopped and started again.")
+  fi
+  if ! incus storage show default >/dev/null 2>&1; then
+    changes+=("Sets Incus up: a storage pool named default in a sparse 200 GiB file in /var/lib/incus/disks (it takes disk space only as it fills), the bridge incusbr0 (IPv4 with NAT, no IPv6), and the default profile.")
+  fi
+  if incus network show incusbr0 >/dev/null 2>&1; then
+    ipv6=$(incus network get incusbr0 ipv6.address)
+    [[ -z $ipv6 || $ipv6 == none ]] ||
+      changes+=("Turns IPv6 off on the bridge incusbr0 (it is $ipv6 now): every instance on it, yours too, keeps IPv4 only.")
+    acls=$(incus network get incusbr0 security.acls)
+    [[ ,$acls, == *,no-private,* ]] ||
+      changes+=("Adds the ACL no-private to the bridge incusbr0 (its ACLs now: ${acls:-none}; they are kept): every instance on it, in every project and yours too, reaches no private address such as the LAN, Docker or Tailscale, and nothing over IPv6.")
+    egress=$(incus network get incusbr0 security.acls.default.egress.action)
+    ingress=$(incus network get incusbr0 security.acls.default.ingress.action)
+    [[ -z $acls || ($egress == allow && $ingress == allow) ]] ||
+      changes+=("Sets what incusbr0's ACLs do with traffic none of them names to allow (now: out ${egress:-reject}, in ${ingress:-reject}).")
+  fi
+  if incus network acl show no-private >/dev/null 2>&1 && ! incus network acl show no-private | grep -q '::/0'; then
+    changes+=("Replaces the rules of the ACL no-private with Heron's: private IPv4 ranges and now all of IPv6.")
+  fi
+  [[ $(incus profile device get default eth0 security.port_isolation 2>/dev/null) == true ]] ||
+    changes+=("Turns on port isolation for eth0 in the default profile of the default project: instances using it, yours too, can no longer reach each other.")
+  incus network show heronbr1 >/dev/null 2>&1 || changes+=("$sites_bridge")
+fi
+added=$(ufw show added 2>/dev/null || true)
+[[ $added == *" on incusbr0 "* && $added == *" on heronbr1 "* ]] ||
+  changes+=("Adds UFW rules: guests on incusbr0 and heronbr1 may reach this PC only for DHCP and DNS (heronbr1's also Heron's site filter), and incusbr0's addresses are routed out to the internet.")
+[[ -e /etc/systemd/system/heron-redirect.service ]] ||
+  changes+=("Installs and starts the system service heron-redirect, which loads an nftables table of its own: the web of heronbr1's guests goes to Heron's site filter, and the rest of this PC is shut to them.")
+changes+=("Starts and deletes test machines made from Debian 13 images it downloads: smoke-ct, smoke-vm and smoke-sites in the default project, smoke-web in ai-sandbox. Any of yours with one of those names is deleted.")
+printf '\nThis run will change this PC:\n'
+for change in "${changes[@]}"; do
+  fold -s -w 94 <<<"$change" | sed 's/ *$//; 1s/^/  - /; 2,$s/^/    /'
+done
+echo "Nothing has been changed yet. Later, ./uninstall.sh prints the commands that undo these settings."
+if [[ ${HERON_YES:-} == 1 ]]; then
+  echo "HERON_YES=1: going on."
+elif [[ -t 0 ]]; then
+  read -r -p "Press Enter to go on, or Ctrl+C to stop. " _
+else
+  echo "Stopped: there is no terminal to ask on. To agree to the list above without one: sudo HERON_YES=1 bash ./setup-incus.sh"
+  exit 1
+fi
+trap cleanup_smoke EXIT
 
 step "1. Separate btrfs subvolume for Incus data (keeps VM disks out of snapper root snapshots)"
 if [[ ! -e /var/lib/incus ]]; then
@@ -69,19 +150,23 @@ step "4. Let $USER_NAME control Incus (root-equivalent, same as the docker group
 usermod -aG incus-admin "$USER_NAME"
 
 step "5. Stop Docker from dropping traffic for other bridges"
-if command -v docker >/dev/null 2>&1 || [[ -d /etc/docker ]] || systemctl cat docker >/dev/null 2>&1; then
-  mkdir -p /etc/docker
-  if [[ -e /etc/docker/daemon.json ]]; then
-    [[ -e /etc/docker/daemon.json.bak-pre-incus ]] || cp /etc/docker/daemon.json /etc/docker/daemon.json.bak-pre-incus
-    jq '. + {"ip-forward-no-drop": true}' /etc/docker/daemon.json > /etc/docker/daemon.json.new
+if has_docker; then
+  if docker_key_set; then
+    echo "Already set: Docker and its containers are left running."
   else
-    printf '{}\n' | jq '. + {"ip-forward-no-drop": true}' > /etc/docker/daemon.json.new
-  fi
-  if [[ -e /etc/docker/daemon.json ]] && cmp -s /etc/docker/daemon.json /etc/docker/daemon.json.new; then
-    rm -f /etc/docker/daemon.json.new   # already set: leave Docker and its containers running
-  else
+    mkdir -p /etc/docker
+    if [[ -e /etc/docker/daemon.json ]]; then
+      [[ -e /etc/docker/daemon.json.bak-pre-incus ]] || cp /etc/docker/daemon.json /etc/docker/daemon.json.bak-pre-incus
+      jq '. + {"ip-forward-no-drop": true}' /etc/docker/daemon.json > /etc/docker/daemon.json.new
+      # It may be kept private on purpose: keep its owner and mode.
+      chmod --reference=/etc/docker/daemon.json /etc/docker/daemon.json.new
+      chown --reference=/etc/docker/daemon.json /etc/docker/daemon.json.new
+    else
+      printf '{}\n' | jq '. + {"ip-forward-no-drop": true}' > /etc/docker/daemon.json.new
+    fi
     mv /etc/docker/daemon.json.new /etc/docker/daemon.json
     if systemctl is-active --quiet docker; then
+      echo "Restarting Docker to read it: containers without a restart policy stay stopped."
       systemctl restart docker
     fi
   fi
@@ -175,7 +260,10 @@ egress:
   destination: ::/0
   state: enabled
 EOF
-incus network set incusbr0 security.acls=no-private \
+# Added to the bridge's own list of ACLs, which is kept.
+acls=$(incus network get incusbr0 security.acls)
+[[ ,$acls, == *,no-private,* ]] || acls=${acls:+$acls,}no-private
+incus network set incusbr0 security.acls="$acls" \
   security.acls.default.egress.action=allow security.acls.default.ingress.action=allow
 # The ACL does not filter traffic between two guests on the same bridge; port isolation does.
 incus profile device set default eth0 security.port_isolation=true
