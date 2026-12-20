@@ -115,6 +115,15 @@ CIDR4=$(incus network get incusbr0 ipv4.address | sed 's|\.[0-9]\+/|.0/|')
 ufw route allow in on incusbr0 from "$CIDR4"
 
 step "8b. Isolation: guests cannot reach the LAN, Docker, Tailscale, or each other"
+# Over IPv6 a guest would reach the LAN and this PC's own services, and an Incus set up before
+# this script keeps IPv6 on its bridge. So IPv6 is off, and no-private rejects all of it too, so
+# that turning it on again opens no way around the IPv4 rules. DHCP, DNS and neighbour discovery
+# with the bridge itself pass before any ACL.
+ipv6=$(incus network get incusbr0 ipv6.address)
+if [[ -n $ipv6 && $ipv6 != none ]]; then
+  echo "Turning IPv6 off on incusbr0 (it was $ipv6): instances on it keep IPv4 only."
+  incus network set incusbr0 ipv6.address=none
+fi
 incus network acl show no-private >/dev/null 2>&1 || incus network acl create no-private
 incus network acl edit no-private <<'EOF'
 egress:
@@ -135,6 +144,9 @@ egress:
   state: enabled
 - action: reject
   destination: 198.18.0.0/15
+  state: enabled
+- action: reject
+  destination: ::/0
   state: enabled
 EOF
 incus network set incusbr0 security.acls=no-private \
