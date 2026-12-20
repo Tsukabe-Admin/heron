@@ -246,12 +246,13 @@ fn scene(state: &State, solar: SolarBlend, items: &[Item], seen: &HashMap<Want, 
 
 /// What Studio's readout shows of an open question: its words, and what one click answers.
 pub struct Question {
-    /// The question in a few words.
+    /// The question as it was asked: all of it, however many lines.
     pub headline: String,
-    /// What it would run or change, in the asker's words.
+    /// What it would run or change, in the asker's words: all of it too.
     pub detail: Option<String>,
-    /// The answers one click gives, each with what it sends: none for a question that takes
-    /// more than a click, or one that is answered in a terminal.
+    /// The answers one click could give, each with what it sends: none for a question that
+    /// takes more than a click, or one that is answered in a terminal. The readout offers them
+    /// only while the whole question can be read on it.
     pub answers: Vec<(String, Message)>,
     /// Said in place of the answers, once one is on its way.
     pub note: Option<&'static str>,
@@ -551,8 +552,9 @@ fn readout<'a>(
     let open_view = Message::Open(Open::Thing(item.id.clone()));
     let name = agent.sprite.display_name();
     let desk = format!("Desk {}", agent.desk % DESKS.len() + 1);
-    // How wide a button with these words on it is, about, with what parts it from the next.
-    let button_takes = |words: &str, pad: f32| look::takes(words.chars().count(), look::SMALL) + 2.0 * pad + look::S8;
+    // How wide a button with these words on it is, measured, with what parts it from the next.
+    let button_takes =
+        |words: &str, pad: f32| look::width_of(words, look::SMALL, look::HEAD).ceil() + 2.0 * pad + look::S8;
     // What the words get: the readout without its padding, the portrait, the mark of what
     // asks, the buttons, and what parts them.
     let room =
@@ -568,35 +570,48 @@ fn readout<'a>(
                 note,
             } = question(item, ask);
             let mark = look::S4 + look::S12;
-            let headline = match headline.trim() {
+            // The readout has one line for the question and one for what it would run. Each
+            // is the first line of its text as plain text draws it (`drawable` ends a line at
+            // every mark that ends one); `more` says that lines follow which it does not show.
+            let headline = look::drawable(match headline.trim() {
                 "" => "Waiting for your answer.",
-                line => line,
-            };
-            // The words have one line each when there is a detail, else the headline has two.
-            let letters = |room: f32| match detail {
-                Some(_) => look::fits(room, look::BODY),
-                None => (2 * look::fits(room, look::BODY)).saturating_sub(2),
-            };
+                words => words,
+            });
+            let (headline, headline_more) = first_line(&headline);
+            let detail = detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|detail| !detail.is_empty())
+                .map(look::drawable);
+            let detail = detail.as_deref().map(first_line);
+            // One click answers only a question that is all there to be read: no line of it
+            // left out, each line no wider than its room as it is drawn (measured, in the order
+            // it runs), beside answers of one line each. Whatever else is asked, like whatever
+            // takes more than a click, is answered in the agent's own view: a yes to words
+            // that were cut off is a yes to something nobody read.
+            let drawn_width = |words: &str, size: f32, font| look::width_of(&look::in_order(words), size, font);
             let whole = |room: f32| {
-                headline.chars().count() <= letters(room)
-                    && detail
-                        .as_deref()
-                        .is_none_or(|detail| detail.chars().count() <= look::fits(room, look::SMALL))
+                let room = room - look::S4;
+                !headline_more
+                    && drawn_width(headline, look::BODY, look::HEAD) <= room
+                    && detail.is_none_or(|(line, more)| !more && drawn_width(line, look::SMALL, look::TEXT) <= room)
             };
-            // One click answers a question only where all of it can be read beside the
-            // answers: else it is answered in the agent's own view, like whatever takes more
-            // than a click.
+            let one_line = |answer: &str| !look::drawable(answer).contains(['\n', '\r']);
             let beside = answers
                 .iter()
-                .map(|(answer, _)| button_takes(answer, look::S16))
+                .map(|(answer, _)| button_takes(&look::in_order(answer.as_str()), look::S16))
                 .sum::<f32>()
                 + button_takes("Open view", look::S12);
+            let one_click = note.is_none()
+                && !answers.is_empty()
+                && answers.iter().all(|(answer, _)| one_line(answer))
+                && whole(room(beside, mark));
             let buttons = if let Some(note) = note {
                 controls = controls
                     .push(fact(note, Tone::Soft))
                     .push(switch("Open view", false, Some(open_view)));
-                look::takes(note.len(), look::SMALL) + look::S8 + button_takes("Open view", look::S12)
-            } else if !answers.is_empty() && whole(room(beside, mark)) {
+                look::width_of(note, look::SMALL, look::TEXT).ceil() + look::S8 + button_takes("Open view", look::S12)
+            } else if one_click {
                 // An answer is as large as the next: none is pushed on the user.
                 for (answer, message) in answers {
                     controls = controls.push(crate::app::pressed(look::ordered_label(answer), Press::Main, message));
@@ -608,19 +623,20 @@ fn readout<'a>(
                 button_takes("Open its view", look::S16)
             };
             let room = room(buttons, mark);
-            // A command or a path it asks about is drawn in the order it runs.
-            let headline = look::name(look::in_order(cut(headline, letters(room))), Tone::Ink);
+            // A line that does not fit is cut, and one with more lines after it says so.
+            let shown = |line: &str, more: bool, letters: usize| match (one_click, cut(line, letters)) {
+                (true, _) => line.to_owned(),
+                (false, cut) if more && !cut.ends_with('…') => cut + " …",
+                (false, cut) => cut,
+            };
+            let headline = look::ordered_name(shown(headline, headline_more, look::fits(room, look::BODY)), Tone::Ink);
             let body = match detail {
-                Some(detail) => column![
-                    headline.wrapping(Wrapping::None),
-                    look::ordered_fact(cut(&detail, look::fits(room, look::SMALL)), Tone::Soft)
-                        .wrapping(Wrapping::None),
+                Some((line, more)) => column![
+                    headline,
+                    look::ordered_fact(shown(line, more, look::fits(room, look::SMALL)), Tone::Soft)
                 ]
                 .into(),
-                None => container(headline.wrapping(Wrapping::WordOrGlyph))
-                    .max_height(48.0)
-                    .clip(true)
-                    .into(),
+                None => headline.into(),
             };
             (
                 format!("{name} asks you"),
@@ -711,6 +727,13 @@ fn readout<'a>(
         .height(READOUT.height)
         .style(readout_card)
         .into()
+}
+
+/// The first line of `drawn` text, and whether lines with anything on them follow it.
+fn first_line(drawn: &str) -> (&str, bool) {
+    let mut lines = drawn.split(['\n', '\r']);
+    let first = lines.next().unwrap_or_default();
+    (first, lines.any(|line| !line.trim().is_empty()))
 }
 
 /// A switch in Studio's bar or on its readout: filled with the ink while what it names is on,

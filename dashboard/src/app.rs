@@ -3349,19 +3349,23 @@ impl App {
                 },
             )
         };
-        let (detail, answers) = match &ask.prompt {
-            Prompt::Confirm { message, .. } => (
-                message.lines().next().filter(|line| !line.trim().is_empty()),
+        // The readout is given all of the question, every line of it: it offers an answer
+        // only while it can show all of that.
+        let (headline, detail, answers) = match &ask.prompt {
+            Prompt::Confirm { title, message } => (
+                title.clone(),
+                Some(message.as_str()),
                 vec![
                     answer("Yes", json!({ "confirmed": true })),
                     answer("No", json!({ "confirmed": false })),
                 ],
             ),
-            Prompt::Pick { options, .. }
+            Prompt::Pick { title, options }
                 if options.len() <= FEW
                     && options.iter().map(|option| option.chars().count()).sum::<usize>() <= SHORT =>
             {
                 (
+                    title.clone(),
                     None,
                     options
                         .iter()
@@ -3369,10 +3373,10 @@ impl App {
                         .collect(),
                 )
             }
-            _ => (None, Vec::new()),
+            _ => (self.headline(item, ask), None, Vec::new()),
         };
         studio::Question {
-            headline: self.headline(item, ask),
+            headline,
             detail: detail.map(str::to_owned),
             answers: if ask.id.is_some() && !sent { answers } else { Vec::new() },
             note: sent.then_some("Your answer is on its way."),
@@ -8359,7 +8363,7 @@ mod tests {
     fn studios_readout_answers_a_yes_or_no_and_leads_to_the_view_for_the_rest() {
         let confirming = asking_worker_with(Prompt::Confirm {
             title: "Run the tests?".to_owned(),
-            message: "cargo test --workspace\nand a second line".to_owned(),
+            message: "cargo test --workspace".to_owned(),
         });
         let Detail::Agent { asks, .. } = &confirming.detail else {
             unreachable!("a worker is an agent");
@@ -8394,18 +8398,51 @@ mod tests {
         let _ = app.update(Message::Open(Open::Studio));
         assert!(opens(clicks(&app, "Open its view"), "worker:ab12"));
 
-        // So does a yes or no too long to be read whole beside its answers: one click answers
-        // only what can be read.
+        // So does a yes or no that cannot be read whole on the readout: one click answers only
+        // what was read. Too wide for its line; a second line, which says what a yes grants
+        // (Codex lists the permissions there) or the rest of a command; a second line after a
+        // mark that ends a paragraph, which plain text draws as a line of its own; and an
+        // answer of two lines. Each shows its first line, says that there is more, and leads to
+        // the agent's view.
         let long = "rm -rf ".to_owned() + &"a/very/long/path/".repeat(12);
+        for (title, message, first) in [
+            ("Run this?", long.as_str(), None),
+            (
+                "If you say yes, until it next stops and waits for you:",
+                "It may reach the internet.\nIt may write outside its sandbox.",
+                Some("It may reach the internet. …"),
+            ),
+            ("Run this?\nrm -rf ~", "ls", Some("Run this? …")),
+            ("Run this?", "ls\u{2029}rm -rf ~", Some("ls …")),
+        ] {
+            let mut app = App::new(None, Mode::LightGrey);
+            let _ = app.update(sight_of(vec![asking_worker_with(Prompt::Confirm {
+                title: title.to_owned(),
+                message: message.to_owned(),
+            })]));
+            let _ = app.update(Message::Open(Open::Studio));
+            assert!(!shows(&app, "Yes"), "{title:?} {message:?}");
+            assert!(first.is_none_or(|first| shows(&app, first)), "{title:?} {message:?}");
+            assert!(opens(clicks(&app, "Open its view"), "worker:ab12"));
+        }
+        let mut app = App::new(None, Mode::LightGrey);
+        let _ = app.update(sight_of(vec![asking_worker_with(Prompt::Pick {
+            title: "Run it?".to_owned(),
+            options: vec!["Yes\nand always".to_owned(), "No".to_owned()],
+        })]));
+        let _ = app.update(Message::Open(Open::Studio));
+        assert!(!shows(&app, "No"));
+        assert!(opens(clicks(&app, "Open its view"), "worker:ab12"));
+        // A question in letters that run right to left is drawn in the order it runs, with no
+        // mark written out, and is answered in one click like any other that fits.
         let mut app = App::new(None, Mode::LightGrey);
         let _ = app.update(sight_of(vec![asking_worker_with(Prompt::Confirm {
             title: "Run this?".to_owned(),
-            message: long,
+            message: "rm ~/.cache/מטמון".to_owned(),
         })]));
         let _ = app.update(Message::Open(Open::Studio));
-        assert!(shows(&app, "Run this?"));
-        assert!(!shows(&app, "Yes"));
-        assert!(opens(clicks(&app, "Open its view"), "worker:ab12"));
+        assert_eq!(drawn(&app, "rm ~/"), "rm ~/.cache/מטמון");
+        assert!(shows(&app, "Yes"));
 
         // An agent in a terminal takes its answer only there: no answer is offered here.
         let mut elsewhere = confirming;

@@ -629,6 +629,12 @@ pub fn name<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Tex
     toned(words(text, BODY, 24.0, HEAD), tone.into())
 }
 
+/// What something asks about, as large as a name: a command or a path in it is drawn in the
+/// order it runs (`in_order`), whatever its letters.
+pub fn ordered_name<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
+    toned(set(in_order(text), BODY, 24.0, HEAD), tone.into())
+}
+
 /// The product's own name (see `NAME`), as large and as tall as a name set by `name`.
 pub fn product<'a>(text: impl text::IntoFragment<'a>, tone: impl Into<Tone>) -> Text<'a> {
     toned(words(text, BODY, 24.0, NAME), tone.into())
@@ -1498,6 +1504,28 @@ pub fn fits(width: f32, size: f32) -> usize {
 /// How wide `letters` characters of the proportional typeface are at `size`, about.
 pub fn takes(letters: usize, size: f32) -> f32 {
     letters as f32 * size * LETTER
+}
+
+/// How wide one line of `text` is drawn in `font` at `size`: measured as Iced shapes it, for
+/// where being wrong would hide words from the reader. `fits` and `takes` are only about right.
+pub fn width_of(text: &str, size: f32, font: Font) -> f32 {
+    use iced::advanced::{
+        graphics::text::Paragraph,
+        text::{Alignment, Paragraph as _, Shaping},
+    };
+    Paragraph::with_text(iced::advanced::Text {
+        content: text,
+        bounds: iced::Size::INFINITE,
+        size: size.into(),
+        line_height: LineHeight::default(),
+        font,
+        align_x: Alignment::Default,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: Shaping::default(),
+        wrapping: Wrapping::None,
+    })
+    .min_bounds()
+    .width
 }
 
 /// How many characters of the mono typeface fit in `width` at the small size.
