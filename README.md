@@ -144,6 +144,10 @@ in Heron's window.
   sandboxes share.
 - **Any program running as you can answer a sandbox's question.** The answer is not tied to
   Heron's window; such a program could already change Heron's settings in `~/.config/heron`.
+- **Giving an agent its own copy of a project runs that project's git hooks.** The copy is made
+  with `git worktree add`, as your own git would make it, so a `post-checkout` hook or a filter
+  set in the project's `.git/config` runs as you. Start agents only in projects whose `.git`
+  folder you trust, as you would before running `git checkout` there yourself.
 
 ### Take it away
 
