@@ -1171,6 +1171,19 @@ impl Sandbox {
         match tool {
             "list_templates" | "list_envs" => Ok(()),
             "spawn_env" => {
+                // serde also reads `{"internet": null}` as the word "internet", but the rules and
+                // the question read the network as a string only: they would see no network and
+                // let the call through on the tool's own rule. Only the words pass, so both read
+                // one network. `sites` needs nothing of the kind: a list of strings is all
+                // either side accepts.
+                if arguments
+                    .and_then(|arguments| arguments.get("network"))
+                    .is_some_and(|network| !network.is_string())
+                {
+                    return Err(InvalidCall::Rejected(
+                        "network must be one of the words \"none\", \"sites\" or \"internet\", as a string".to_owned(),
+                    ));
+                }
                 let req: SpawnEnv = parse(arguments)?;
                 check(self.validate_spawn(&req).map(|_| ()))
             }
@@ -3340,6 +3353,39 @@ mod tests {
                 )
                 .is_ok()
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// serde reads `{"internet": null}` as the network "internet", where the rules, reading a
+    /// string, saw none and allowed the sandbox on the tool's own rule. A network that is not
+    /// one of the words is refused before the rules see it; the words pass as before.
+    #[test]
+    fn a_network_that_is_not_a_word_is_refused_before_the_rules_read_it() {
+        let dir = folder();
+        let server = sandbox(&dir, rules::DEFAULTS);
+        for call in [
+            json!({"template": "debian-13", "network": {"internet": null}}),
+            json!({"template": "debian-13", "network": {"sites": null}, "sites": ["example.org"]}),
+            json!({"template": "debian-13", "network": {"none": null}}),
+            json!({"template": "debian-13", "network": null}),
+            json!({"template": "debian-13", "network": ["internet"]}),
+        ] {
+            let network = call["network"].clone();
+            let call = arguments(call);
+            assert!(
+                matches!(
+                    server.validate_call("spawn_env", Some(&call)),
+                    Err(InvalidCall::Rejected(message)) if message.contains("\"none\", \"sites\" or \"internet\"")
+                ),
+                "{network}"
+            );
+        }
+        for network in ["internet", "none"] {
+            let call = arguments(json!({"template": "debian-13", "network": network}));
+            assert!(server.validate_call("spawn_env", Some(&call)).is_ok(), "{network}");
+        }
+        let sites = arguments(json!({"template": "debian-13", "network": "sites", "sites": ["python"]}));
+        assert!(server.validate_call("spawn_env", Some(&sites)).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
