@@ -5,6 +5,8 @@ members = ["core", "server", "dashboard"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+# The oldest Rust that builds every crate the window needs (ordered-float 5.5, under wgpu).
+rust-version = "1.90"
 license = "GPL-3.0-or-later"
 publish = false
 
