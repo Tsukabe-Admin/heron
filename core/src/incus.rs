@@ -3899,7 +3899,12 @@ mod tests {
 
     #[test]
     fn the_budget_in_use_reads_both_spellings_of_incus_project_info() {
-        let expected = Usage { sandboxes: 2, cpus: 4, memory_mib: 4096, disk_gib: 20 };
+        let expected = Usage {
+            sandboxes: 2,
+            cpus: 4,
+            memory_mib: 4096,
+            disk_gib: 20,
+        };
         // Incus 7.7, as `incus project info ai-sandbox --format json` printed it on 2026-12-16.
         let new = r#"{"resources":{"containers":{"limit":-1,"usage":1},"cpu":{"limit":8,"usage":4},
             "disk":{"limit":128849018880,"usage":21474836480},"instances":{"limit":6,"usage":2},
