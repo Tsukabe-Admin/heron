@@ -94,7 +94,10 @@ done
 # to make and is the only place to see why its agent does not answer.
 preserve_vm=1
 [[ $(state) == STOPPED ]] || {
-  echo "not finished after an hour."
+  echo "not finished after an hour: Windows setup most likely failed. heron-setup.ps1 writes what it"
+  echo "did, and why it stopped, to C:\\heron\\setup.log in the machine. To read it, open its screen with"
+  echo "  incus console --project default $VM --type=vga"
+  echo "then press Win+R in Windows and run: notepad C:\\heron\\setup.log"
   exit 1
 }
 
@@ -124,7 +127,8 @@ for _ in $(seq 10); do
 done
 incus exec --project default "$VM" -- cmd.exe /c echo the agent still answers
 # Windows compiles parts of .NET in the background after an installation. Finish that now,
-# or every sandbox would spend its first minutes on it.
+# or every sandbox would spend its first minutes on it. $env:windir is PowerShell's, for Windows.
+# shellcheck disable=SC2016
 incus exec --project default "$VM" -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\heron\run.ps1' 1800 \
   "$(encoded '& "$env:windir\Microsoft.NET\Framework64\v4.0.30319\ngen.exe" executeQueuedItems | Select-Object -Last 2')"
 incus exec --project default "$VM" -- shutdown.exe /s /t 0 /f
