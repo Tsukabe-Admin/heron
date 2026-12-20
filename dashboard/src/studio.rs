@@ -269,6 +269,9 @@ const SWITCHES_IN_BAR: f32 = 1120.0;
 const CREW: f32 = 64.0;
 /// The readout over the foot of the picture: how wide it gets at most, and how tall it is.
 const READOUT: Size = Size::new(800.0, 96.0);
+/// The longest line, in bytes, that the readout measures to see whether it fits: at its widest
+/// it holds under a hundred letters.
+const MOST_MEASURED: usize = 512;
 /// The side of the square a mascot's portrait lies in.
 const PORTRAIT: f32 = 64.0;
 
@@ -590,9 +593,13 @@ fn readout<'a>(
             // takes more than a click, is answered in the agent's own view: a yes to words
             // that were cut off is a yes to something nobody read.
             let drawn_width = |words: &str, size: f32, font| look::width_of(&look::in_order(words), size, font);
+            // A line far longer than the readout is wide is not worth laying out to find that out.
+            let short = |line: &str| line.len() <= MOST_MEASURED;
             let whole = |room: f32| {
                 let room = room - look::S4;
                 !headline_more
+                    && short(headline)
+                    && detail.is_none_or(|(line, _)| short(line))
                     && drawn_width(headline, look::BODY, look::HEAD) <= room
                     && detail.is_none_or(|(line, more)| !more && drawn_width(line, look::SMALL, look::TEXT) <= room)
             };
