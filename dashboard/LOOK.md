@@ -56,7 +56,7 @@ Heron's own.
 5. **Three text sizes at most.** Large is for the name a view is about. Body is for names: of
    things, of the wall's tabs and of its parts. Small is for facts, for the words on a button,
    and for the first fact of a card, which says what the thing is doing in a heavier weight.
-6. **Three crisp typefaces, each with a clear job.** Nunito ExtraBold for names, titles, card
+6. **Four typefaces, each with a clear job.** Nunito ExtraBold for names, titles, card
    status lines and buttons, paired with Nunito SemiBold for facts — clean and geometric to match
    Heron Studio's workstation voice. JetBrains Mono Medium for what is typed into a shell:
    commands, paths, file names and numeric tables. All weights are a step heavier than book text
@@ -418,9 +418,9 @@ Fredoka for names and Nunito for facts (`pictures/studies/type-*.png`), and want
 small text set apart from its name and its facts from one another: the hollow, the heavier
 first fact and the plates of rule 12 (`pictures/studies/hollow-*.png`).
 
-Then the user asked for a designer's pass over every element, with a skill made after
-[unslop](https://github.com/heydamir/unslop) (the `redline` skill, kept with the agent's own
-skills), and for smoother, glassy waves instead of glowing ones. The audit found the totals
+Then the user asked for a designer's pass over every element, with a checklist made after
+[unslop](https://github.com/heydamir/unslop), and for smoother, glassy waves instead of
+glowing ones. The audit found the totals
 of the dials crossing their rings, the legend standing over the dials it does not name, 39
 distances off a four-pixel grid, headings at different distances from their cards, cards cut
 off hard at the key and "GiB" beside "GB". Rule 17 and the two groups of rule 13 came from
@@ -454,9 +454,8 @@ uses": the views of rule 12 and the Markdown of rule 20.
   down the window, and two thirds of the room under the panel went to things that were not
   running (`pictures/wall-before-*.png`, `pictures/studies/wall-*.png`).
   At the foot, the key, the switches ("Notify me", "Keep awake"), and the look switch ("Light
-  grey", "Dark", and "Auto" for Day & Night sync). The view of a clicked thing — or Settings — is
-  a navy sheet at the right, standing higher than the cards; in a window narrower than 1150 pixels
-  it takes the place of the wall.
+  grey", "Dark", and "Auto" for Day & Night sync). The view of a clicked thing, Settings, or a
+  new task opens as a monitor in the middle of the window, over the wall (rule 19).
   The view of a sandbox or a Docker container lists what it may use as fields, with "Save
   changes" under them, and "Delete it" beside its other buttons ("Open a shell" for a running
   Incus machine: in a new Tern tab, or on a PC without Tern in a window of the desktop's
@@ -523,8 +522,8 @@ the weakest contrast, and the number of text sizes. It fails when one is broken.
 does not confuse it: a ground with some of the shadow's colour mixed in is still that
 ground. A view of a virtual machine shows that machine's screen, which has colours of its
 own: such a picture is measured with `--screen`, and so is Studio (rule 24). The pictures are
-taken of the real window with init-native's `tools/shot.py`, in the light grey mode, and the
-dark ones as `*-dark.png`. A state that needs clicks (a question, a refusal) is drawn by
+taken of the real window with the compositor's own screenshot of it, in the light grey mode,
+and the dark ones as `*-dark.png`. A state that needs clicks (a question, a refusal) is drawn by
 Iced's own simulator from real data at twice the size, and halved, four pixels into one,
 before it is measured, since the measurer counts in the window's own pixels. Studio's states
 do not come on cue from real agents: `HERON_PICTURES=<folder> cargo test -p heron
@@ -539,7 +538,7 @@ file names in it, is kept on the PC it was made on and left out of the repositor
 pictures of the real window show real agents, folders and machines; a clone has the staged
 ones the README shows, in `screenshots/`, and draws the rest with the commands above.
 
-Eleven tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
+Tests keep the rules in the code: one in `src/look.rs` works out the contrast of every
 ink on every ground it is used on, in both modes, at rest, under the pointer, pressed and in
 a card's hollow; in `src/app.rs`, one says which colour a thing gets for what it does, one
 that the switch puts the window in the other mode, one that the panel names each wave and
