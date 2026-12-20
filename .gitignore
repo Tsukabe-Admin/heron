@@ -1,3 +1,5 @@
 /target
+# Python leaves these beside dashboard/measure-look.py.
+__pycache__/
 # Pictures of the real window show real agents, folders and machines: they stay on this PC.
 /pictures/
