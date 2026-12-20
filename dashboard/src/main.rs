@@ -55,9 +55,42 @@ mod worker;
 use anyhow::Context;
 use iced::{Size, window};
 
+/// What `heron --help` prints, and what follows the complaint about an option it does not take.
+const USAGE: &str = "\
+Heron: a window that shows everything on this PC that runs AI or is run by one.
+
+  heron                      open the window
+  heron <name>               open it on the view of one thing, by the name `--json` gives it
+  heron --task               open it where a task for a new agent is written
+  heron --studio             open it on Heron Studio
+  heron --settings           open it on Settings
+  heron --history            open it on History; then also one of:
+        usage | sandboxes | search <words> | <session file>
+  heron --log                the same as `--history sandboxes`
+
+  heron --json               print what the window sees, and end
+  heron --view <name>        print what the view of one thing shows, and end
+  heron --sample             note how busy this PC was over the last minute
+                             (the timer heron-sample.timer runs this)
+  heron --help, --version
+
+`heron --worker ...` is how Heron keeps an agent it started; it is not for use by hand.
+";
+
 fn main() -> iced::Result {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    match arguments[..] {
+        ["--help" | "-h"] => {
+            print!("{USAGE}");
+            return Ok(());
+        }
+        ["--version" | "-V"] => {
+            println!("heron {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
+    }
     let done = match arguments[..] {
         ["--json"] => Some(lookout::once().and_then(|sight| {
             println!("{}", serde_json::to_string_pretty(&sight)?);
@@ -87,6 +120,13 @@ fn main() -> iced::Result {
         ["--studio"] => (Some(app::Open::Studio), None),
         ["--settings"] => (Some(app::Open::Settings), None),
         ["--task"] => (Some(app::Open::NewTask), None),
+        // A word that starts with a dash is an option that was mistyped or given the wrong
+        // words after it, never the name of a thing: no agent, sandbox or container has such
+        // a name. Opening the window on it would show "It no longer exists."
+        [option, ..] if option.starts_with('-') => {
+            eprint!("heron: it does not take `{}`.\n\n{USAGE}", arguments.join(" "));
+            std::process::exit(2);
+        }
         [name, ..] => (Some(app::Open::Thing(name.to_owned())), None),
         [] => (None, None),
     };
