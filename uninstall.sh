@@ -82,6 +82,14 @@ fi
 # a bridge before its ACL. Printed only: much of it may serve the user's own machines too.
 incus_ok=false
 command -v incus >/dev/null && incus info >/dev/null 2>&1 && incus_ok=true
+# The list is for a PC that setup-incus.sh ran on: one that has what only it makes. A PC with
+# Incus and Docker of its own, and no Heron sandboxes ever, is told nothing about undoing them.
+setup_ran=false
+if [[ -e /etc/heron/redirect.nft || -e /etc/systemd/system/heron-redirect.service ]]; then
+  setup_ran=true
+elif $incus_ok && { incus project show ai-sandbox || incus network show heronbr1 || incus network acl show heron-sites; } >/dev/null 2>&1; then
+  setup_ran=true
+fi
 undo=()
 if $incus_ok; then
   if incus project show ai-sandbox >/dev/null 2>&1; then
@@ -107,6 +115,8 @@ if $incus_ok; then
       rest=${rest%,}
       if [[ -n $rest ]]; then
         undo+=("incus network set incusbr0 security.acls=$rest")
+        undo+=("incus network unset incusbr0 security.acls.default.egress.action    # setup set both to allow: unset them")
+        undo+=("incus network unset incusbr0 security.acls.default.ingress.action   # if your own ACLs count on the default (reject)")
       else
         undo+=("incus network unset incusbr0 security.acls")
         undo+=("incus network unset incusbr0 security.acls.default.egress.action")
@@ -150,7 +160,7 @@ fi
 if [[ ${#undo[@]} -gt 0 && " $(id -nG) " == *" incus-admin "* ]]; then
   undo+=("sudo gpasswd -d $(id -un) incus-admin   # last: it ends your use of Incus")
 fi
-if [[ ${#undo[@]} -gt 0 ]]; then
+if $setup_ran && [[ ${#undo[@]} -gt 0 ]]; then
   echo
   echo "setup-incus.sh changed this PC for Heron's sandboxes, and that is all still there. You may"
   echo "want to keep some of it: your own Incus machines, Docker and firewall can rely on it. To take"
