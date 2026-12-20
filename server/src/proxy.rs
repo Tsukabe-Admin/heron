@@ -2462,6 +2462,23 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
     {
         return HttpParsed::Invalid;
     }
+    // Only the targets that name no site but the one checked here, as `http2::checked` demands of
+    // HTTP/2: a path, `*` for OPTIONS, an http:// or https:// URI (held to `Host` below), and a
+    // host and port for CONNECT, which is never passed on as a tunnel. Any other, such as
+    // `ws://other.example/`, `//other.example/` or a GET of `other.example:443`, names a site a
+    // server may go by instead of `Host`, which alone would have been checked.
+    let connect = method.eq_ignore_ascii_case("CONNECT");
+    let plain_target = match connect {
+        true => !target.contains(['/', '?', '#']),
+        false => {
+            (target.starts_with('/') && !target.starts_with("//"))
+                || (target == "*" && method == "OPTIONS")
+                || strip_http_scheme(target).is_some()
+        }
+    };
+    if !plain_target {
+        return HttpParsed::Invalid;
+    }
 
     let (abs_host, abs_port) = if let Some(rest) = strip_http_scheme(target) {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -2588,7 +2605,7 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
     HttpParsed::Head(HttpHead {
         host: host.to_owned(),
         port,
-        connect: method.eq_ignore_ascii_case("CONNECT"),
+        connect,
         lines: lines_kept,
         body_offset: end + 4,
         framing,
@@ -4611,6 +4628,71 @@ fe800000000000000211223344556677 02 40 20 80     eth0
             "only the two that passed reached the site"
         );
         std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    /// Request lines that name a site otherwise than by a path under `Host` or an http(s) URI
+    /// held to it: another scheme, `//`, a host and port for any method but CONNECT, `*` for any
+    /// method but OPTIONS. Each passed the check of `Host` and went to the site as it came, which
+    /// may go by the line instead.
+    const ODD_TARGETS: [&str; 7] = [
+        "GET ws://other.test/ HTTP/1.1",
+        "GET wss://other.test/ HTTP/1.1",
+        "GET ftp://other.test/ HTTP/1.1",
+        "GET //other.test/ HTTP/1.1",
+        "GET other.test:443 HTTP/1.1",
+        "GET * HTTP/1.1",
+        "CONNECT http://other.test/ HTTP/1.1",
+    ];
+
+    #[test]
+    fn a_request_line_names_its_site_by_a_path_or_an_http_uri_only() {
+        let host = |line: &str| http_host(format!("{line}\r\nHost: allowed.test\r\n\r\n").as_bytes());
+        for line in ODD_TARGETS {
+            assert_eq!(host(line), Sniffed::Nameless, "{line}");
+        }
+        for line in [
+            "GET / HTTP/1.1",
+            "GET /a//b?c HTTP/1.1",
+            "OPTIONS * HTTP/1.1",
+            "GET http://allowed.test/ HTTP/1.1",
+            "GET HTTPS://allowed.test HTTP/1.1",
+            "CONNECT allowed.test:443 HTTP/1.1",
+        ] {
+            assert_eq!(host(line), Sniffed::Name("allowed.test".into()), "{line}");
+        }
+    }
+
+    /// Such a line is refused as one that names no site, on port 80 and inside read TLS alike,
+    /// and the site hears nothing.
+    #[tokio::test]
+    async fn a_request_line_naming_a_site_by_another_scheme_is_refused_and_nothing_goes_out() {
+        let plain = running(&quick(0)).await;
+        let read = reading().await;
+        for line in ODD_TARGETS {
+            let request = format!("{line}\r\nHost: allowed.test\r\n\r\n");
+            let back = String::from_utf8(exchange(plain.http, request.as_bytes()).await).unwrap();
+            assert!(
+                back.starts_with("HTTP/1.1 403 Forbidden\r\nX-Heron-Blocked: no-name\r\n"),
+                "{back} for {line} on port 80"
+            );
+            let back = exchange_inside(&read, "allowed.test", &read.authority, request.as_bytes()).await;
+            let back = String::from_utf8(back).unwrap();
+            assert!(
+                back.starts_with("HTTP/1.1 403 Forbidden\r\nX-Heron-Blocked: no-name\r\n"),
+                "{back} for {line} inside TLS"
+            );
+        }
+        // Logged once each: the same block again is folded into it.
+        let nameless = |port| ("(no name)".to_owned(), port, "no-name".to_owned());
+        assert_eq!(blocked_in(&plain), [nameless(80)]);
+        assert_eq!(blocked_in(&read), [nameless(443)]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            lock(&plain.heard).is_empty() && lock(&read.heard).is_empty(),
+            "no site heard any"
+        );
+        std::fs::remove_dir_all(&plain.dir).unwrap();
+        std::fs::remove_dir_all(&read.dir).unwrap();
     }
 
     #[tokio::test]
