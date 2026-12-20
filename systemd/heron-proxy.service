@@ -2,7 +2,7 @@
 Description=Heron's site filter: the only way out of a sites-only sandbox
 
 [Service]
-ExecStart=%h/.cargo/bin/heron-server proxy
+ExecStart=@BIN@/heron-server proxy
 Restart=always
 RestartSec=3
 # Each connection it passes on holds two files, and each sandbox may have 256 at once: the

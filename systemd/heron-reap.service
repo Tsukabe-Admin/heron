@@ -4,4 +4,4 @@ Description=Delete AI sandboxes whose time limit has passed
 [Service]
 Type=oneshot
 TimeoutStartSec=5min
-ExecStart=%h/.cargo/bin/heron-server reap
+ExecStart=@BIN@/heron-server reap

@@ -3,5 +3,5 @@ Description=Write down how busy this PC was in the last minute, for Heron's pane
 
 [Service]
 Type=oneshot
-ExecStart=%h/.cargo/bin/heron --sample
+ExecStart=@BIN@/heron --sample
 TimeoutStartSec=30s

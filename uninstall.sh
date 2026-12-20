@@ -14,7 +14,9 @@ set -euo pipefail
 
 units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 data=${XDG_DATA_HOME:-$HOME/.local/share}
-bin=${CARGO_HOME:-$HOME/.cargo}/bin
+# Where ./install.sh had cargo put the programs.
+root=$(realpath -ms -- "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}")
+bin=$root/bin
 kept=(
   "${XDG_CONFIG_HOME:-$HOME/.config}/heron"
   "${XDG_STATE_HOME:-$HOME/.local/state}/heron"
@@ -48,7 +50,7 @@ had_server=false
 for program in heron heron-server; do
   [[ -e "$bin/$program" ]] || continue
   if command -v cargo >/dev/null; then
-    cargo uninstall "$program" 2>/dev/null || rm -f "$bin/$program"
+    cargo uninstall --root "$root" "$program" 2>/dev/null || rm -f "$bin/$program"
   else
     rm -f "$bin/$program"
   fi

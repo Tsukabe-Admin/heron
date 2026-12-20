@@ -13,11 +13,14 @@
 # sandbox server too once it was installed with --sandboxes.
 # ./uninstall.sh takes it all away again.
 set -euo pipefail
+# Where `cargo install` puts the programs, found as cargo finds it (a relative one from here), and
+# passed to it with --root so that its own config's install.root cannot send them elsewhere.
+root=$(realpath -ms -- "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}")
+bin=$root/bin
 cd "$(dirname "$0")"
 
 units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 data=${XDG_DATA_HOME:-$HOME/.local/share}
-bin=${CARGO_HOME:-$HOME/.cargo}/bin
 
 sandboxes=false
 case "${1:-}" in
@@ -31,9 +34,44 @@ command -v cargo >/dev/null || {
   exit 1
 }
 
-cargo install --path dashboard --locked
+# systemd refuses a program whose path holds a quote, a backslash or a control character.
+case $bin in
+  *[\"\'\\[:cntrl:]]*)
+    echo "systemd cannot run programs from $bin: its path holds a quote, a backslash or a control character. Set CARGO_INSTALL_ROOT to another folder." >&2
+    exit 1
+    ;;
+esac
+
+# A unit as systemd takes the program's path in ExecStart: in double quotes, for spaces, and with
+# `%`, which starts one of systemd's specifiers, written `%%`.
+unit_bin=${bin//"%"/"%%"}
+install_units() {
+  local unit line rest program
+  for unit in "$@"; do
+    while IFS= read -r line; do
+      case $line in
+        ExecStart=@BIN@/*)
+          rest=${line#ExecStart=@BIN@/}
+          program=${rest%% *}
+          line="ExecStart=\"$unit_bin/$program\"${rest#"$program"}"
+          ;;
+      esac
+      printf '%s\n' "$line"
+    done < "systemd/$unit" > "$units/$unit"
+  done
+}
+installed() {
+  [[ -x $bin/$1 ]] || {
+    echo "cargo install finished, but $bin/$1 is not there to run, so its services could not start it." >&2
+    exit 1
+  }
+}
+
+cargo install --root "$root" --path dashboard --locked
+installed heron
 mkdir -p "$units" "$data/applications" "$data/icons/hicolor/scalable/apps"
-cp systemd/heron-sample.service systemd/heron-sample.timer "$units/"
+install_units heron-sample.service
+cp systemd/heron-sample.timer "$units/"
 cp assets/logo/heron-icon.svg "$data/icons/hicolor/scalable/apps/heron.svg"
 
 # The path of `heron` as the launcher entry takes it (the Desktop Entry Specification). In Exec:
@@ -64,8 +102,10 @@ while IFS= read -r line; do
 done < dashboard/assets/heron.desktop > "$data/applications/heron.desktop"
 
 if $sandboxes; then
-  cargo install --path server --locked
-  cp systemd/heron-reap.service systemd/heron-reap.timer systemd/heron-proxy.service "$units/"
+  cargo install --root "$root" --path server --locked
+  installed heron-server
+  install_units heron-reap.service heron-proxy.service
+  cp systemd/heron-reap.timer "$units/"
 fi
 
 systemctl --user daemon-reload
