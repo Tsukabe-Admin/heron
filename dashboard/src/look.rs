@@ -189,7 +189,8 @@ pub fn config_dir() -> Option<PathBuf> {
 }
 
 /// What the desktop prefers, as it tells every program through its settings portal. It is
-/// asked once, as the window opens, and not waited on for more than a second.
+/// asked as the window opens and, where the window follows the desktop, whenever it comes to
+/// the front and every ten seconds while it is in front; never waited on for more than a second.
 pub fn desktop() -> Option<Mode> {
     let out = Command::new("busctl")
         .args([

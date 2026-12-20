@@ -2195,7 +2195,9 @@ impl App {
         if self.day_night.is_window_clock_sync() || (self.open == Some(Open::Studio) && self.day_night.studio_sky_auto)
         {
             all.push(Subscription::run_with(SYNC_CLOCK_MS, every).map(|()| Message::DaySyncTick));
-        } else if self.day_night.is_window_desktop_sync() {
+        } else if self.focused && self.day_night.is_window_desktop_sync() {
+            // Asking the desktop starts a program: only while the window is in front. Coming
+            // to the front asks at once (`Message::Focus`), so nothing is missed behind.
             all.push(Subscription::run_with(SYNC_DESKTOP_MS, every).map(|()| Message::DaySyncTick));
         }
         let wall_panes = self.wall_pane_targets();
