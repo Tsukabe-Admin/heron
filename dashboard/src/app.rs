@@ -833,7 +833,9 @@ impl App {
                 if self.day_night.is_window_clock_sync() {
                     self.apply_day_night();
                     Task::none()
-                } else if self.day_night.is_window_desktop_sync() {
+                } else if self.focused && self.day_night.is_window_desktop_sync() {
+                    // Studio's sky keeps this tick going behind other windows: the desktop is
+                    // asked only in front.
                     self.probe_desktop_mode()
                 } else {
                     Task::none()
