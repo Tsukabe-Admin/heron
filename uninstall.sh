@@ -77,12 +77,88 @@ if command -v incus >/dev/null && incus project show ai-sandbox >/dev/null 2>&1;
   echo "Sandboxes are kept in the Incus project ai-sandbox: incus list --project ai-sandbox"
   echo "  Nothing deletes them by their time any more; delete each with: incus delete -f --project ai-sandbox <name>"
 fi
-if [[ -e /etc/heron/redirect.nft ]]; then
-  echo "setup-incus.sh set up this PC for Heron's sites-only sandboxes. To take that away:"
-  echo "  sudo systemctl disable --now heron-redirect.service"
-  echo "  sudo rm /etc/systemd/system/heron-redirect.service /etc/heron/redirect.nft"
-  echo "  incus network delete heronbr1; incus network acl delete heron-sites"
-  echo "  It also opened UFW for the bridges incusbr0 and heronbr1 (sudo ufw status numbered)."
+# What `sudo bash setup-incus.sh` (and building the Windows image) left, as the commands that take
+# it away, in an order Incus accepts: a project's machines and profiles before the bridge they use,
+# a bridge before its ACL. Printed only: much of it may serve the user's own machines too.
+incus_ok=false
+command -v incus >/dev/null && incus info >/dev/null 2>&1 && incus_ok=true
+undo=()
+if $incus_ok; then
+  if incus project show ai-sandbox >/dev/null 2>&1; then
+    while IFS= read -r name; do
+      undo+=("incus delete -f --project ai-sandbox $name")
+    done < <(incus list --project ai-sandbox --format csv --columns n)
+    while IFS= read -r name; do
+      [[ $name == default ]] || undo+=("incus profile delete --project ai-sandbox $name")
+    done < <(incus profile list --project ai-sandbox --format csv --columns n)
+    undo+=("incus project delete ai-sandbox")
+  fi
+  if incus image show --project default heron-win11 >/dev/null 2>&1; then
+    undo+=("incus image delete --project default heron-win11   # the Windows 11 image windows/build-image.sh made")
+  fi
+  if incus network show heronbr1 >/dev/null 2>&1; then undo+=("incus network delete heronbr1"); fi
+  if incus network acl show heron-sites >/dev/null 2>&1; then undo+=("incus network acl delete heron-sites"); fi
+  if incus network show incusbr0 >/dev/null 2>&1; then
+    acls=$(incus network get incusbr0 security.acls)
+    if [[ ,$acls, == *,no-private,* ]]; then
+      rest=,$acls,
+      rest=${rest//,no-private,/,}
+      rest=${rest#,}
+      rest=${rest%,}
+      if [[ -n $rest ]]; then
+        undo+=("incus network set incusbr0 security.acls=$rest")
+      else
+        undo+=("incus network unset incusbr0 security.acls")
+        undo+=("incus network unset incusbr0 security.acls.default.egress.action")
+        undo+=("incus network unset incusbr0 security.acls.default.ingress.action")
+      fi
+    fi
+    if [[ $(incus network get incusbr0 ipv6.address) == none ]]; then
+      undo+=("incus network set incusbr0 ipv6.address=auto   # IPv6 back, if your machines had it")
+    fi
+  fi
+  if incus network acl show no-private >/dev/null 2>&1; then undo+=("incus network acl delete no-private"); fi
+  if [[ $(incus profile device get --project default default eth0 security.port_isolation 2>/dev/null) == true ]]; then
+    undo+=("incus profile device unset --project default default eth0 security.port_isolation   # your machines on incusbr0 reach each other again")
+  fi
+elif [[ -e /etc/heron/redirect.nft ]]; then
+  echo "Incus did not answer, so its part of what setup-incus.sh left is not listed: run ./uninstall.sh"
+  echo "again once \`incus list\` works for you (after logging in again, if you just joined incus-admin)."
+fi
+if [[ -e /etc/systemd/system/heron-redirect.service || -e /etc/heron/redirect.nft ]]; then
+  undo+=("sudo systemctl disable --now heron-redirect.service")
+  undo+=("sudo rm -f /etc/systemd/system/heron-redirect.service /etc/heron/redirect.nft")
+  undo+=("sudo systemctl daemon-reload")
+fi
+if [[ ${#undo[@]} -gt 0 ]]; then
+  if $incus_ok && gw4=$(incus network get incusbr0 ipv4.address 2>/dev/null) && [[ -n $gw4 ]]; then
+    undo+=("sudo ufw delete allow in on incusbr0 to any port 67 proto udp")
+    undo+=("sudo ufw delete allow in on incusbr0 to ${gw4%/*} port 53")
+    undo+=("sudo ufw route delete allow in on incusbr0 from ${gw4%.*}.0/${gw4#*/}")
+  fi
+  undo+=("sudo ufw delete allow in on heronbr1 to any port 67 proto udp")
+  undo+=("sudo ufw delete allow in on heronbr1 to 10.43.84.1 port 53")
+  undo+=("sudo ufw delete allow in on heronbr1 to 10.43.84.1 port 8143,8180 proto tcp")
+fi
+if grep -Eq '"ip-forward-no-drop"[[:space:]]*:[[:space:]]*true' /etc/docker/daemon.json 2>/dev/null; then
+  undo+=("sudo sh -c 'new=\$(jq \"del(.[\\\"ip-forward-no-drop\\\"])\" /etc/docker/daemon.json) && printf \"%s\\n\" \"\$new\" > /etc/docker/daemon.json'")
+  undo+=("sudo systemctl restart docker   # stops its running containers")
+fi
+if grep -q '^root:1000000:1000000000$' /etc/subuid 2>/dev/null; then
+  undo+=("sudo usermod --del-subuids 1000000-1000999999 --del-subgids 1000000-1000999999 root   # unprivileged containers need these")
+fi
+if [[ ${#undo[@]} -gt 0 && " $(id -nG) " == *" incus-admin "* ]]; then
+  undo+=("sudo gpasswd -d $(id -un) incus-admin   # last: it ends your use of Incus")
+fi
+if [[ ${#undo[@]} -gt 0 ]]; then
+  echo
+  echo "setup-incus.sh changed this PC for Heron's sandboxes, and that is all still there. You may"
+  echo "want to keep some of it: your own Incus machines, Docker and firewall can rely on it. To take"
+  echo "it away, run what you choose of this, in this order (a firewall rule that is not there is"
+  echo "only reported):"
+  printf '  %s\n' "${undo[@]}"
+  echo "Incus itself (with lvm2 and cdrtools) and its data in /var/lib/incus stay: they hold your"
+  echo "own machines too."
 fi
 if $had_server; then
   echo "An agent harness that was told of the sandbox server (OMP's ~/.omp/agent/mcp.json, for"
