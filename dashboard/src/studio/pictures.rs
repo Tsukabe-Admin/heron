@@ -55,9 +55,9 @@ const FONTS: [&[u8]; 6] = [
 /// The window sizes pictures are taken at: the one Heron opens with, and a large one.
 const WINDOW: Size = Size::new(1280.0, 800.0);
 const LARGE: Size = Size::new(2400.0, 1300.0);
-/// What is left of each window for the CCTV canvas (measured from the real window).
-const STAGE: Size = Size::new(1220.0, 522.0);
-const STAGE_LARGE: Size = Size::new(2340.0, 1022.0);
+/// What is left of each window for the CCTV canvas, under Studio's bar.
+const STAGE: Size = Size::new(1280.0, 732.0);
+const STAGE_LARGE: Size = Size::new(2400.0, 1232.0);
 
 /// One headless renderer at a time: two at once on the graphics card end the test program.
 pub(crate) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -168,9 +168,11 @@ impl Camera {
         self.save(name, size, &rgba);
     }
 
-    /// The whole Studio view, as the window shows it.
+    /// The whole Studio view, as the window shows it. A pretend agent's question is a yes or
+    /// no that the readout answers, as one of an agent Heron started is.
     fn window(&mut self, name: &str, mode: Mode, size: Size, stage: &Stage) {
         let seen = HashMap::new();
+        let icon = iced::widget::image::Handle::from_bytes(include_bytes!("../../assets/heron-icon-64.png").as_slice());
         let rgba = self.render(mode, size, || {
             studio::view(
                 &stage.state,
@@ -178,7 +180,18 @@ impl Camera {
                 false,
                 &stage.items,
                 &seen,
-                |_, _| String::new(),
+                icon.clone(),
+                |_, ask| match &ask.prompt {
+                    crate::model::Prompt::Confirm { title, message } => studio::Question {
+                        headline: title.clone(),
+                        detail: Some(message.clone()),
+                        answers: ["Yes", "No"]
+                            .map(|answer| (answer.to_owned(), crate::app::Message::Close))
+                            .into(),
+                        note: None,
+                    },
+                    _ => unreachable!("a pretend agent asks a yes or no"),
+                },
                 size,
             )
         });
@@ -371,8 +384,8 @@ impl Stage {
                 id: None,
                 at: 1,
                 prompt: crate::model::Prompt::Confirm {
-                    title: "Run the tests?".to_owned(),
-                    message: String::new(),
+                    title: "Run the tests for the whole workspace?".to_owned(),
+                    message: "cargo test --workspace".to_owned(),
                 },
             });
         }
@@ -486,6 +499,20 @@ fn states() {
             // The smallest window Heron allows, where the room is drawn smallest.
             if size == WINDOW {
                 camera.window(&format!("desks-900-{mode_name}"), mode, Size::new(900.0, 560.0), &desks);
+
+                // Nobody asks and the camera is kept on nobody: the picture has it all.
+                let mut quiet = at_desks();
+                quiet.set(4, Activity::Waiting);
+                camera.window(&format!("quiet-{size_name}-{mode_name}"), mode, size, &quiet);
+
+                // Nobody asks, and the camera is kept on a desk: the readout says what it does.
+                quiet.state.locked = Some("pretend:1".to_owned());
+                camera.window(&format!("kept-{size_name}-{mode_name}"), mode, size, &quiet);
+
+                // `View` open: the camera's switches, and the row of who sits where.
+                let mut opened = at_desks();
+                opened.state.expanded = true;
+                camera.window(&format!("view-{size_name}-{mode_name}"), mode, size, &opened);
             }
         }
     }

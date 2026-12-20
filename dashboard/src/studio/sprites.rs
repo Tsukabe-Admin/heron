@@ -189,39 +189,22 @@ impl SpriteKind {
         }
     }
 
-    /// Human-readable display label for the RPG dialogue badge.
+    /// What the mascot is called in Studio's bar, on its readout and in the row of who sits
+    /// where: its model's name as it is written in a sentence.
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Hydrogen => "GEMINI 4 HYDROGEN",
-            Self::Carbon => "GEMINI 4 CARBON",
-            Self::Neon => "GEMINI 4 NEON",
-            Self::Argon => "GEMINI 4 ARGON",
-            Self::Haiku => "CLAUDE HAIKU",
-            Self::Sonnet => "CLAUDE SONNET",
-            Self::Fable => "CLAUDE FABLE",
-            Self::Opus => "CLAUDE OPUS",
-            Self::Mythos => "CLAUDE MYTHOS",
-            Self::DeepSeek => "DEEPSEEK",
-            Self::Codex => "CODEX",
-            Self::Local => "LOCAL MODEL",
-        }
-    }
-
-    /// Accent tint for model badges inside the navy dialogue box.
-    pub fn accent(self) -> Color {
-        match self {
-            Self::Hydrogen => color!(0x74c7ff),
-            Self::Carbon => color!(0x9ad4ff),
-            Self::Neon => color!(0xff5ce1),
-            Self::Argon => color!(0x9b80ff),
-            Self::Haiku => color!(0xf4a992),
-            Self::Sonnet => color!(0xe58260),
-            Self::Fable => color!(0xdf704d),
-            Self::Opus => color!(0xf49e7c),
-            Self::Mythos => color!(0xf58c6c),
-            Self::DeepSeek => color!(0x8aa3ff),
-            Self::Codex => color!(0x7ef0d0),
-            Self::Local => color!(0xf4efe2),
+            Self::Hydrogen => "Gemini 4 Hydrogen",
+            Self::Carbon => "Gemini 4 Carbon",
+            Self::Neon => "Gemini 4 Neon",
+            Self::Argon => "Gemini 4 Argon",
+            Self::Haiku => "Claude Haiku",
+            Self::Sonnet => "Claude Sonnet",
+            Self::Fable => "Claude Fable",
+            Self::Opus => "Claude Opus",
+            Self::Mythos => "Claude Mythos",
+            Self::DeepSeek => "DeepSeek",
+            Self::Codex => "Codex",
+            Self::Local => "Local model",
         }
     }
 

@@ -1,7 +1,9 @@
 //! Heron Studio: a toggled full-window 1980s Japanese anime studio with a live CCTV
 //! blob-tracking overlay, a focus lens (the room drawn again, twice as large, around the
-//! agent the camera follows), living idle breakroom routines, 12 mascot- and
-//! element-inspired pixel sprites, and a retro RPG typewriter dialogue box.
+//! agent the camera follows), living idle breakroom routines and 12 mascot- and
+//! element-inspired pixel sprites. The picture runs from edge to edge of the window under one
+//! dark bar ("Viewfinder"); a readout lies over its foot while an agent asks something, with
+//! the answers one click gives, or while the camera is kept on one, with what that one does.
 
 pub mod clay;
 mod overlay;
@@ -11,25 +13,25 @@ pub mod room;
 pub mod scene;
 pub mod sim;
 pub mod sprites;
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use iced::{
-    Border, Center, Color, Element, Fill, Padding, Size, color,
-    widget::{Row, button, canvas, column, container, row, space, text::Wrapping},
+    Center, Color, Element, Fill, Padding, Point, Rectangle, Shadow, Size, Theme, Vector, border,
+    widget::{Row, button, canvas, column, container, image, opaque, pin, row, space, stack, text::Wrapping, themer},
 };
 
 use crate::{
-    app::Message,
-    look::{self, Mode, ON_VIEW, ON_VIEW_SOFT, Press, cut, fact, title, typed},
-    model::{Detail, Item},
+    app::{Message, Open},
+    look::{self, Mode, Press, Tone, cut, fact, title, typed},
+    model::{Ask, Detail, Item},
     prose,
     settings::{SkyPhase, SolarBlend},
     sources::omp::Words,
     studio::{
         room::DESKS,
-        scene::{AgentView, HardwareView, Portrait, Scene, clay_stage},
+        scene::{AgentView, HardwareView, Portrait, Scene, clay_stage, viewport},
         sim::{Activity, State, StudioStyle, TrackingMode, display_folder, short_id},
-        sprites::{Carry, Pose, SpriteKind},
+        sprites::{Pose, SpriteKind},
     },
     view::{Seen, Want},
 };
@@ -43,10 +45,15 @@ pub enum Act {
     Frame,
     /// One ~35 ms RPG typewriter reveal tick (only active while text is typing).
     Type,
-    /// User clicked a desk or roaming mascot on the CCTV canvas.
+    /// User clicked a desk or a roaming mascot on the CCTV canvas, or a name in the row of who
+    /// sits where: the camera stays on that one, or lets go of it if it was on it already.
     Lock(String),
-    /// User clicked `Switch subject`.
+    /// User clicked `Full room`, or pressed Escape while the camera was kept on someone.
+    Unlock,
+    /// User clicked `Next desk`.
     CycleFocus,
+    /// User clicked `View`: shows or hides the switches and the row of who sits where.
+    ToggleView,
     /// User switched the CCTV tracking overlay mode.
     Tracking(TrackingMode),
     /// User switched between 3D Clay and Pixel visual styles.
@@ -66,31 +73,13 @@ fn clean_dialogue_line(raw: &str, limit: usize) -> String {
     cut(&collapsed, limit)
 }
 
-/// Builds the live dialogue string for the currently focused agent: open question first, then
-/// latest thinking summary while active, then last reply / breakroom status while waiting.
-pub fn dialogue_for(
-    item: &Item,
-    activity: Activity,
-    words: Option<&Words>,
-    ask_headline: Option<String>,
-) -> (String, String) {
-    let Detail::Agent {
-        last_deed,
-        worker,
-        asks,
-        ..
-    } = &item.detail
-    else {
+/// Builds the live dialogue string for the agent the camera is kept on: its latest thinking
+/// summary while active, then its last reply / breakroom status while waiting. A question it
+/// asks is not typed out: the readout shows that whole (`Question`).
+pub fn dialogue_for(item: &Item, activity: Activity, words: Option<&Words>) -> (String, String) {
+    let Detail::Agent { last_deed, worker, .. } = &item.detail else {
         return (item.id.clone(), String::new());
     };
-    if !asks.is_empty() {
-        let q = ask_headline
-            .map(|head| clean_dialogue_line(&head, 220))
-            .filter(|head| !head.is_empty())
-            .unwrap_or_else(|| "Waiting for your answer.".to_owned());
-        let text = format!("QUESTION: {q}");
-        return (format!("{}:ask", item.id), text);
-    }
     if activity.is_active() {
         if let Some(thought) = words
             .and_then(|w| w.thought.as_deref())
@@ -248,400 +237,538 @@ fn scene(state: &State, solar: SolarBlend, items: &[Item], seen: &HashMap<Want, 
         primary_id: state.primary_id(items),
         agents,
         hardware,
+        covered: None,
         door_open: state.door_open,
         vending_active: state.vending_active,
         cooler_active: state.cooler_active,
     }
 }
 
-/// Renders the full-window Studio view: top controls, live 1980s CCTV canvas, and RPG dialogue box.
+/// What Studio's readout shows of an open question: its words, and what one click answers.
+pub struct Question {
+    /// The question in a few words.
+    pub headline: String,
+    /// What it would run or change, in the asker's words.
+    pub detail: Option<String>,
+    /// The answers one click gives, each with what it sends: none for a question that takes
+    /// more than a click, or one that is answered in a terminal.
+    pub answers: Vec<(String, Message)>,
+    /// Said in place of the answers, once one is on its way.
+    pub note: Option<&'static str>,
+}
+
+/// How tall the bar over the picture is.
+const HEADER: f32 = 68.0;
+/// The row of switches that `View` opens under the bar, in a window too narrow for them in
+/// the bar itself: a button's 32, and 12 below it.
+const TOOLS: f32 = 44.0;
+/// How wide the window is at least for those switches to lie in the bar, beside its words.
+const SWITCHES_IN_BAR: f32 = 1120.0;
+/// The row of who sits where that `View` opens under the picture: 48 tall names, 8 around.
+const CREW: f32 = 64.0;
+/// The readout over the foot of the picture: how wide it gets at most, and how tall it is.
+const READOUT: Size = Size::new(800.0, 96.0);
+/// The side of the square a mascot's portrait lies in.
+const PORTRAIT: f32 = 64.0;
+
+/// What is left of a window `size` large for the picture, under the bar and between what
+/// `View` has opened.
+fn stage_size(size: Size, tools: bool, crew: bool) -> Size {
+    let taken = HEADER + if tools { TOOLS } else { 0.0 } + if crew { CREW } else { 0.0 };
+    Size::new(size.width, (size.height - taken).max(0.0))
+}
+
+/// Where the readout lies on a picture `stage` large: over its foot, in the middle of what
+/// the focus lens leaves free there, so that neither covers the other.
+fn readout_place(scene: &Scene, stage: Size) -> Rectangle {
+    let view = viewport(stage);
+    let (mut from, mut to) = (look::S16, stage.width - look::S16);
+    if let Some(lens) = scene.focused().map(|agent| overlay::Lens::of(agent, &view).outer) {
+        if lens.center_x() > stage.width * 0.5 {
+            to = to.min(lens.x - look::S8);
+        } else {
+            from = from.max(lens.x + lens.width + look::S8);
+        }
+    }
+    let width = (to - from).min(READOUT.width);
+    Rectangle::new(
+        Point::new(
+            (from + (to - from - width) * 0.5).round(),
+            stage.height - READOUT.height - look::S16,
+        ),
+        Size::new(width.round(), READOUT.height),
+    )
+}
+
+/// Renders the full-window Studio view: one dark bar, the live 1980s CCTV canvas from edge to
+/// edge under it, and the readout over the canvas's foot. Dark in both modes, like the room
+/// behind a camera's monitor: every style in it asks the dark theme.
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
     state: &'a State,
     solar: SolarBlend,
     sky_auto: bool,
     items: &'a [Item],
     seen: &'a HashMap<Want, Seen>,
-    headline: impl Fn(&Item, &crate::model::Ask) -> String,
+    icon: image::Handle,
+    question: impl Fn(&Item, &Ask) -> Question,
     size: Size,
 ) -> Element<'a, Message> {
-    let scene = scene(state, solar, items, seen);
-    let primary_item = scene
-        .primary_id
-        .as_deref()
-        .and_then(|id| items.iter().find(|item| item.id == id));
-    let primary_agent = scene
-        .primary_id
-        .as_deref()
-        .and_then(|id| scene.agents.iter().find(|a| a.id == id))
-        .cloned();
-
+    let mut scene = scene(state, solar, items, seen);
     let agents = &scene.agents;
-    let active_count = agents.iter().filter(|a| a.activity.is_active()).count();
-    let compact_head = size.width < 1120.0;
-    let subtitle = match (agents.len(), active_count, compact_head) {
-        (0, _, true) => "Quiet studio".to_owned(),
-        (0, _, false) => "Quiet studio · waiting for agents".to_owned(),
-        (n, 0, true) => format!("{n} on break"),
-        (n, 0, false) => format!("{n} on break · click any buddy to lock focus"),
-        (n, a, true) => format!("{n} in studio · {a} active"),
-        (n, a, false) => format!("{n} in studio · {a} active · click any desk to lock focus"),
+    let mode = solar.pixel_mode();
+    let clay = state.style == StudioStyle::Clay3d;
+    // Who the readout is about: whoever asks, the one the camera is kept on before the
+    // others; with no question, the one the camera is kept on.
+    let pinned = state
+        .locked
+        .as_deref()
+        .and_then(|id| agents.iter().find(|agent| agent.id == id));
+    let asks = |agent: &&AgentView| agent.activity == Activity::Asking;
+    let asker = pinned
+        .filter(asks)
+        .or_else(|| agents.iter().filter(asks).min_by_key(|agent| agent.desk));
+
+    // ---- What `View` opens: the camera's switches, in the bar where it is wide enough for
+    // them beside its words, else in a row of their own under it… ----
+    let in_bar = size.width >= SWITCHES_IN_BAR;
+    let tools = state.expanded.then(|| {
+        let mut tools = Row::new().spacing(look::S4).align_y(Center);
+        tools = tools.push(fact("Tracking", Tone::Soft)).push(space().width(look::S4));
+        for tracking in TrackingMode::ALL {
+            tools = tools.push(switch(
+                tracking.label(),
+                state.tracking == tracking,
+                Some(Message::Studio(Act::Tracking(tracking))),
+            ));
+        }
+        tools = tools.push(space().width(if in_bar { look::S12.into() } else { Fill }));
+        if state.tracking == TrackingMode::All {
+            tools = tools.push(switch(
+                "YOLO props",
+                state.yolo_props,
+                Some(Message::Studio(Act::ToggleYoloProps)),
+            ));
+        }
+        tools
+            .push(switch(
+                "Scanlines",
+                state.scanlines,
+                Some(Message::Studio(Act::ToggleScanlines)),
+            ))
+            .push(switch(
+                "Auto",
+                sky_auto,
+                Some(Message::Settings(crate::settings::Act::ToggleStudioSky)),
+            ))
+            .push(switch(
+                solar.phase_label(),
+                !sky_auto,
+                Some(Message::Studio(Act::SetSky(solar.nearest_phase().next()))),
+            ))
+    });
+    let (tools_in_bar, tools_under) = if in_bar { (tools, None) } else { (None, tools) };
+    let tools_under = tools_under.map(|tools| {
+        container(tools)
+            .padding(Padding::ZERO.left(look::S16).right(look::S16))
+            .height(TOOLS)
+    });
+
+    // ---- The bar: what this is, what goes on in it, and the ways out of it ----
+    let active = agents.iter().filter(|agent| agent.activity.is_active()).count();
+    // Beside the switches there is room for the count only.
+    let hint = |hint: &str| {
+        if tools_in_bar.is_some() {
+            String::new()
+        } else {
+            format!(" · {hint}")
+        }
     };
-
-    // ---- Top control bar ----
-    let mut track_row = Row::new().spacing(look::S4).align_y(Center);
-    track_row = track_row.push(fact("Tracking", ON_VIEW_SOFT));
-    for tr in TrackingMode::ALL {
-        track_row = track_row.push(choice_pill(
-            tr.label(),
-            state.tracking == tr,
-            Message::Studio(Act::Tracking(tr)),
-        ));
-    }
-
-    let mut toggles = Row::new().spacing(look::S8).align_y(Center);
-    if state.tracking == TrackingMode::All {
-        toggles = toggles.push(choice_pill(
-            "YOLO props",
-            state.yolo_props,
-            Message::Studio(Act::ToggleYoloProps),
-        ));
-    }
-    toggles = toggles.push(choice_pill(
-        "Scanlines",
-        state.scanlines,
-        Message::Studio(Act::ToggleScanlines),
-    ));
-    toggles = toggles.push(choice_pill(
-        "Auto",
-        sky_auto,
-        Message::Settings(crate::settings::Act::ToggleStudioSky),
-    ));
-    let next_sky = solar.nearest_phase().next();
-    toggles = toggles.push(choice_pill(
-        solar.phase_label(),
-        !sky_auto,
-        Message::Studio(Act::SetSky(next_sky)),
-    ));
-    let top_bar = row![
-        container(column![title("Studio", ON_VIEW), fact(subtitle, ON_VIEW_SOFT)])
-            .width(Fill)
-            .clip(true),
-        track_row,
-        toggles,
-        crate::app::press("Close", Press::Plain, Message::Close),
-    ]
-    .spacing(look::S12)
+    let status: Element<'a, Message> = match (asker, agents.len(), active) {
+        // The colour of what asks is a square beside the words, as in the wall's key.
+        (Some(agent), ..) => row![
+            look::chip(look::YELLOW),
+            fact(format!("{} asks you", agent.sprite.display_name()), Tone::Soft)
+        ]
+        .spacing(look::S8)
+        .align_y(Center)
+        .into(),
+        (None, 0, _) => fact(
+            format!("Quiet studio{}", hint("start an agent to see it take a desk")),
+            Tone::Soft,
+        )
+        .into(),
+        (None, n, 0) => fact(
+            format!("{n} on break{}", hint("select a desk to follow it")),
+            Tone::Soft,
+        )
+        .into(),
+        (None, n, a) => fact(
+            format!("{n} in studio · {a} active{}", hint("select a desk to follow it")),
+            Tone::Soft,
+        )
+        .into(),
+    };
+    let header = container(
+        row![
+            image(icon).width(40).height(40),
+            container(column![title("Studio", Tone::Ink), status])
+                .width(Fill)
+                .clip(true),
+            tools_in_bar,
+            // A button only while the camera is kept on a desk, which it lets go of; else
+            // the same words lie flat in the bar, in its place.
+            match pinned {
+                Some(_) => crate::app::press("Full room", Press::Second, Message::Studio(Act::Unlock)),
+                None => container(
+                    button(look::label("Full room"))
+                        .padding([6.0, look::S16])
+                        .style(look::switch(false))
+                )
+                .padding(Padding::ZERO.top(1))
+                .into(),
+            },
+            switch("View", state.expanded, Some(Message::Studio(Act::ToggleView))),
+            crate::app::press("Close", Press::Second, Message::Close),
+        ]
+        .spacing(look::S12)
+        .align_y(Center),
+    )
+    .padding([0.0, look::S16])
+    .height(HEADER)
     .align_y(Center);
 
-    // ---- Center CCTV Canvas (layered 3D Clay stack or classic 320x180 Pixel canvas) ----
-    let stage_canvas: Element<'a, Message> = match state.style {
+    // ---- …and under the picture who sits where, each a way to keep the camera on it ----
+    let crew = (state.expanded && !agents.is_empty()).then(|| {
+        let mut seated: Vec<&AgentView> = agents.iter().collect();
+        seated.sort_by_key(|agent| agent.desk);
+        let mut crew = Row::new().spacing(look::S8);
+        for agent in seated {
+            let kept = pinned.is_some_and(|pinned| pinned.id == agent.id);
+            let asking = agent.activity == Activity::Asking;
+            let face = canvas(Portrait {
+                kind: agent.sprite,
+                mode,
+                clay,
+                tick: 0,
+                pose: agent.pose,
+                carry: agent.carry,
+            })
+            .width(40)
+            .height(32);
+            let doing = match agent.activity {
+                Activity::Asking => "Asks you",
+                Activity::Working => "Working",
+                Activity::Thinking => "Thinking",
+                Activity::Waiting => "On break",
+            };
+            let words = column![
+                look::label(agent.sprite.display_name()).wrapping(Wrapping::None),
+                look::linked(format!("Desk {} · {doing}", agent.desk % DESKS.len() + 1)).wrapping(Wrapping::None),
+            ];
+            crew = crew.push(
+                button(
+                    row![face, container(words).width(Fill).clip(true)]
+                        .spacing(look::S8)
+                        .align_y(Center),
+                )
+                .padding([look::S4, look::S8])
+                .width(Fill)
+                // Yellow while it asks, as its card on the wall is.
+                .style(move |theme, status| match asking {
+                    true => look::press(Press::Go)(theme, status),
+                    false => look::switch(kept)(theme, status),
+                })
+                .on_press(Message::Studio(Act::Lock(agent.id.clone()))),
+            );
+        }
+        container(crew).padding([look::S8, look::S16]).height(CREW)
+    });
+
+    // ---- The readout, laid where the lens is not, and the picture told what it covers ----
+    let stage = stage_size(size, tools_under.is_some(), crew.is_some());
+    let readout = asker.or(pinned).and_then(|agent| {
+        let item = items.iter().find(|item| item.id == agent.id)?;
+        let place = readout_place(&scene, stage);
+        let card = readout(
+            state,
+            mode,
+            agent,
+            item,
+            words_of(seen, item),
+            agents.len() > 1,
+            &question,
+            place.width,
+        );
+        Some((place, card))
+    });
+    scene.covered = readout.as_ref().map(|(place, _)| *place);
+
+    // ---- The CCTV canvas (layered 3D Clay stack or classic 320x180 Pixel canvas) ----
+    let picture: Element<'a, Message> = match state.style {
         StudioStyle::Clay3d => clay_stage(scene).map(Message::Studio),
         StudioStyle::Pixel => Element::from(canvas(scene).width(Fill).height(Fill)).map(Message::Studio),
     };
-    let stage_box = container(stage_canvas)
-        .width(Fill)
-        .height(Fill)
-        .padding(2)
-        .style(|_| container::Style {
-            background: Some(color!(0x0d121d).into()),
-            border: Border {
-                color: look::GRID,
-                width: 1.5,
-                radius: look::ROUND_BUTTON.into(),
-            },
-            ..Default::default()
-        });
-
-    // ---- Bottom Retro RPG Dialogue Box ----
-    let dialogue_box = rpg_dialogue(
-        state,
-        solar.pixel_mode(),
-        primary_agent.as_ref(),
-        primary_item,
-        primary_item.and_then(|item| words_of(seen, item)),
-        &headline,
-        size.width,
-    );
-    let inner = column![top_bar, stage_box, dialogue_box]
-        .spacing(look::S12)
-        .padding(look::S16)
-        .height(Fill);
-
-    let sheet = container(inner).width(Fill).height(Fill).style(look::view);
-
-    container(container(sheet).padding(Padding::ZERO.top(1)).style(look::view_rim))
-        .padding(look::S12)
-        .width(Fill)
-        .height(Fill)
-        .into()
-}
-
-fn rpg_dialogue<'a>(
-    state: &'a State,
-    mode: Mode,
-    agent: Option<&AgentView>,
-    item: Option<&'a Item>,
-    words: Option<&Words>,
-    headline: &impl Fn(&Item, &crate::model::Ask) -> String,
-    width: f32,
-) -> Element<'a, Message> {
-    let clay = state.style == StudioStyle::Clay3d;
-    let Some((agent, item)) = agent.zip(item) else {
-        let empty_portrait = canvas(Portrait {
-            kind: SpriteKind::Neon,
-            mode,
-            clay,
-            tick: state.tick,
-            pose: Pose::Waiting,
-            carry: Carry::None,
-        })
-        .width(80)
-        .height(64);
-        let frame = container(empty_portrait)
-            .padding(look::S4)
-            .style(|_| portrait_style(look::GRID));
-        let body = column![
-            fact("HERON STUDIO // STANDBY", ON_VIEW),
-            fact(
-                "The studio is quiet. Start an agent or open Antigravity to see them take a desk.",
-                ON_VIEW_SOFT,
-            )
-            .wrapping(Wrapping::WordOrGlyph),
-        ]
-        .spacing(look::S4)
-        .width(Fill);
-        return container(row![frame, body].spacing(look::S16).align_y(Center))
-            .padding(look::S12)
+    let stage: Element<'a, Message> = match readout {
+        // A click on the readout is not a click on the desk under it.
+        Some((place, card)) => stack![picture, pin(opaque(card)).x(place.x).y(place.y)]
             .width(Fill)
-            .style(|_| rpg_outer_style())
-            .into();
+            .height(Fill)
+            .into(),
+        None => picture,
     };
 
-    let border_colour = overlay::accent(agent.activity);
+    let page = column![header].push(tools_under).push(stage).push(crew);
+    themer(
+        Some(look::theme(Mode::Dark)),
+        container(page).width(Fill).height(Fill).style(shell),
+    )
+    .into()
+}
+
+/// The readout about `agent`, `width` wide: the question it waits on with the answers one
+/// click gives, else what it does and thinks while the camera is kept on it.
+#[allow(clippy::too_many_arguments)]
+fn readout<'a>(
+    state: &'a State,
+    mode: Mode,
+    agent: &AgentView,
+    item: &'a Item,
+    words: Option<&Words>,
+    others: bool,
+    question: &impl Fn(&Item, &Ask) -> Question,
+    width: f32,
+) -> Element<'a, Message> {
+    let (asked, folder, deed) = match &item.detail {
+        Detail::Agent {
+            asks,
+            folder,
+            last_deed,
+            ..
+        } => (asks.first(), folder.as_deref(), last_deed.as_deref()),
+        _ => (None, None, None),
+    };
+    let open_view = Message::Open(Open::Thing(item.id.clone()));
+    let name = agent.sprite.display_name();
+    let desk = format!("Desk {}", agent.desk % DESKS.len() + 1);
+    // How wide a button with these words on it is, about, with what parts it from the next.
+    let button_takes = |words: &str, pad: f32| look::takes(words.chars().count(), look::SMALL) + 2.0 * pad + look::S8;
+    // What the words get: the readout without its padding, the portrait, the mark of what
+    // asks, the buttons, and what parts them.
+    let room =
+        |buttons: f32, mark: f32| (width - 2.0 * look::S12 - PORTRAIT - 2.0 * look::S12 - mark - buttons).max(0.0);
+
+    let mut controls = Row::new().spacing(look::S8).align_y(Center);
+    let (who, facts, body, mark, room): (String, [Option<String>; 2], Element<'a, Message>, f32, f32) = match asked {
+        Some(ask) => {
+            let Question {
+                headline,
+                detail,
+                answers,
+                note,
+            } = question(item, ask);
+            let mark = look::S4 + look::S12;
+            let headline = match headline.trim() {
+                "" => "Waiting for your answer.",
+                line => line,
+            };
+            // The words have one line each when there is a detail, else the headline has two.
+            let letters = |room: f32| match detail {
+                Some(_) => look::fits(room, look::BODY),
+                None => (2 * look::fits(room, look::BODY)).saturating_sub(2),
+            };
+            let whole = |room: f32| {
+                headline.chars().count() <= letters(room)
+                    && detail
+                        .as_deref()
+                        .is_none_or(|detail| detail.chars().count() <= look::fits(room, look::SMALL))
+            };
+            // One click answers a question only where all of it can be read beside the
+            // answers: else it is answered in the agent's own view, like whatever takes more
+            // than a click.
+            let beside = answers
+                .iter()
+                .map(|(answer, _)| button_takes(answer, look::S16))
+                .sum::<f32>()
+                + button_takes("Open view", look::S12);
+            let buttons = if let Some(note) = note {
+                controls = controls
+                    .push(fact(note, Tone::Soft))
+                    .push(switch("Open view", false, Some(open_view)));
+                look::takes(note.len(), look::SMALL) + look::S8 + button_takes("Open view", look::S12)
+            } else if !answers.is_empty() && whole(room(beside, mark)) {
+                // An answer is as large as the next: none is pushed on the user.
+                for (answer, message) in answers {
+                    controls = controls.push(crate::app::pressed(look::ordered_label(answer), Press::Main, message));
+                }
+                controls = controls.push(switch("Open view", false, Some(open_view)));
+                beside
+            } else {
+                controls = controls.push(crate::app::press("Open its view", Press::Main, open_view));
+                button_takes("Open its view", look::S16)
+            };
+            let room = room(buttons, mark);
+            // A command or a path it asks about is drawn in the order it runs.
+            let headline = look::name(look::in_order(cut(headline, letters(room))), Tone::Ink);
+            let body = match detail {
+                Some(detail) => column![
+                    headline.wrapping(Wrapping::None),
+                    look::ordered_fact(cut(&detail, look::fits(room, look::SMALL)), Tone::Soft)
+                        .wrapping(Wrapping::None),
+                ]
+                .into(),
+                None => container(headline.wrapping(Wrapping::WordOrGlyph))
+                    .max_height(48.0)
+                    .clip(true)
+                    .into(),
+            };
+            (
+                format!("{name} asks you"),
+                [Some(cut(&item.name, 28)), folder.map(display_folder)],
+                body,
+                mark,
+                room,
+            )
+        }
+        None => {
+            let mut buttons = button_takes("Open view", look::S12);
+            if others {
+                buttons += button_takes("Next desk", look::S12);
+                controls = controls.push(switch("Next desk", false, Some(Message::Studio(Act::CycleFocus))));
+            }
+            controls = controls.push(switch("Open view", false, Some(open_view)));
+            // Before the first step has typed anything, what it would type stands there whole.
+            let shown = match state.has_dialogue() {
+                true => Cow::Borrowed(state.visible_dialogue()),
+                false => Cow::Owned(dialogue_for(item, agent.activity, words).1),
+            };
+            let room = room(buttons, 0.0);
+            let letters = (2 * look::fits_typed(room)).saturating_sub(2);
+            let body = container(typed(cut(&shown, letters), Tone::Ink).wrapping(Wrapping::WordOrGlyph))
+                .max_height(2.0 * look::SMALL_LINE)
+                .clip(true)
+                .into();
+            (
+                name.to_owned(),
+                [
+                    Some(cut(&item.name, 28)),
+                    deed.map(|deed| cut(&look::short_path(deed), 36)),
+                ],
+                body,
+                0.0,
+                room,
+            )
+        }
+    };
+
+    // Who it is, then where it sits and what it works on, as far as that fits beside the name.
+    let mut facts_line = desk;
+    for more in facts.into_iter().flatten().filter(|more| !more.is_empty()) {
+        facts_line.push_str(" · ");
+        facts_line.push_str(&more);
+    }
+    let mut who_line = Row::new().spacing(look::S8).align_y(Center);
+    let mut beside = room - look::takes(who.chars().count(), look::SMALL) - look::S8;
+    if asked.is_some() {
+        who_line = who_line.push(look::chip(look::YELLOW));
+        beside -= look::S12 + look::S8;
+    }
+    who_line = who_line
+        .push(look::status(who, Tone::Ink).wrapping(Wrapping::None))
+        .push(fact(cut(&facts_line, look::fits(beside.max(0.0), look::SMALL)), Tone::Soft).wrapping(Wrapping::None));
+
+    // The portrait keeps the camera on the one it shows, or lets go of it.
     let portrait = canvas(Portrait {
         kind: agent.sprite,
         mode,
-        clay,
+        clay: state.style == StudioStyle::Clay3d,
         tick: state.tick,
         pose: agent.pose,
         carry: agent.carry,
     })
-    .width(84)
-    .height(64);
-    let portrait_box = container(portrait)
+    .width(PORTRAIT - 2.0 * look::S4)
+    .height(PORTRAIT - 2.0 * look::S4);
+    let face = button(portrait)
         .padding(look::S4)
-        .style(move |_| portrait_style(border_colour));
+        .style(portrait_face(asked.is_some()))
+        .on_press(Message::Studio(Act::Lock(agent.id.clone())));
 
-    let harness_label = match &item.detail {
-        Detail::Agent { harness, .. } => match harness.as_str() {
-            "antigravity" => "Antigravity",
-            "agy" => "Antigravity CLI",
-            "omp" => "OMP",
-            "claude" => "Claude Code",
-            "codex" => "Codex",
-            "opencode" => "opencode",
-            other => other,
-        },
-        _ => "Agent",
-    };
-    let left_col = column![portrait_box, fact(harness_label, ON_VIEW_SOFT)]
-        .spacing(look::S4)
-        .align_x(Center);
-
-    // The mascot's own colour is a square beside its name, as in the wall's legends: the
-    // name itself is in the view's ink, so that the well carries no third ink.
-    let model_chip = container(
-        row![
-            look::chip(agent.sprite.accent()),
-            typed(agent.sprite.display_name(), ON_VIEW)
-        ]
-        .spacing(look::S8)
-        .align_y(Center),
-    )
-    .padding([2.0, 8.0])
-    .style(|_| chip_style(look::WELL));
-
-    let folder_str = match &item.detail {
-        Detail::Agent {
-            folder: Some(folder), ..
-        } => display_folder(folder),
-        _ => String::new(),
-    };
-    let (tool_max, name_max, folder_max) = if width < 1040.0 {
-        (14, 18, 0)
-    } else if width < 1200.0 {
-        (20, 24, 0)
-    } else if width < 1340.0 {
-        (26, 26, 18)
-    } else {
-        (36, 34, 26)
-    };
-    let tool_str = match &item.detail {
-        Detail::Agent { asks, .. } if !asks.is_empty() => "[INPUT REQUIRED]".to_owned(),
-        Detail::Agent {
-            last_deed: Some(deed), ..
-        } => {
-            let (tool, rest) = deed.split_once(' ').unwrap_or((deed.as_str(), ""));
-            format!(
-                "[{}] {}",
-                tool.to_ascii_uppercase(),
-                cut(&look::short_path(rest), tool_max)
-            )
-        }
-        _ => format!("[{}]", agent.status_tag),
-    };
-    // What it is doing, likewise: a square in the colour of its tracking box, plain words.
-    let tool_row = if agent.activity.is_active() {
-        row![look::chip(border_colour), typed(tool_str, ON_VIEW)]
-    } else {
-        row![typed(tool_str, ON_VIEW_SOFT)]
-    };
-    let tool_chip = container(tool_row.spacing(look::S8).align_y(Center))
-        .padding([2.0, 8.0])
-        .style(|_| chip_style(look::WELL));
-
-    let mut header = row![model_chip, fact(cut(&item.name, name_max), ON_VIEW),]
-        .spacing(look::S8)
-        .align_y(Center);
-    if !folder_str.is_empty() && folder_max > 0 {
-        header = header.push(typed(cut(&folder_str, folder_max), ON_VIEW_SOFT));
+    let mut line = Row::new().spacing(look::S12).align_y(Center);
+    if mark > 0.0 {
+        line = line.push(container(space().width(look::S4).height(Fill)).style(|_| {
+            container::Style::default()
+                .background(look::YELLOW)
+                .border(border::rounded(2))
+        }));
     }
-
-    let mut controls = Row::new().spacing(look::S8).align_y(Center);
-    controls = controls.push(tool_chip);
-    if state.actors.len() > 1 {
-        controls = controls.push(choice_pill("Switch", false, Message::Studio(Act::CycleFocus)));
-    }
-    controls = controls.push(choice_pill(
-        "Open view",
-        false,
-        Message::Open(crate::app::Open::Thing(item.id.clone())),
-    ));
-
-    let header_bar = row![container(header).width(Fill).clip(true), controls]
-        .spacing(look::S8)
-        .align_y(Center);
-
-    // Fallback instant preview only before any dialogue buffer has synced
-    let shown_text = if state.has_dialogue() {
-        state.visible_dialogue().to_owned()
-    } else {
-        let ask_head = match &item.detail {
-            Detail::Agent { asks, .. } => asks.first().map(|ask| headline(item, ask)),
-            _ => None,
-        };
-        dialogue_for(item, agent.activity, words, ask_head).1
-    };
-
-    let caret = if state.is_typing() || state.tick.is_multiple_of(2) {
-        "▼"
-    } else {
-        " "
-    };
-    let (_, _, desk_name) = DESKS[agent.desk % DESKS.len()];
-    let footer = row![
-        container(typed(
-            format!("{} · {} ({})", agent.status_tag, desk_name, agent.short_id),
-            ON_VIEW_SOFT
-        ))
-        .width(Fill)
-        .clip(true),
-        typed(caret, color!(0xf5b61a)),
-    ]
-    .align_y(Center);
-
-    let dialogue_text = container(typed(shown_text, ON_VIEW).wrapping(Wrapping::WordOrGlyph))
-        .width(Fill)
-        .max_height(84.0)
-        .clip(true);
-    let well = container(column![dialogue_text, space().height(look::S4), footer].width(Fill))
-        .padding([8.0, 12.0])
-        .width(Fill)
-        .style(|_| container::Style {
-            background: Some(look::WELL.into()),
-            border: Border {
-                color: look::GRID,
-                width: 1.0,
-                radius: look::ROUND_BUTTON.into(),
-            },
-            ..Default::default()
-        });
-
-    let right_col = column![header_bar, well].spacing(look::S8).width(Fill);
-
-    container(row![left_col, right_col].spacing(look::S12).align_y(Center))
+    line = line
+        .push(face)
+        .push(container(column![who_line, body]).width(Fill).clip(true))
+        .push(controls);
+    container(line)
         .padding(look::S12)
-        .width(Fill)
-        .style(|_| rpg_outer_style())
+        .width(width)
+        .height(READOUT.height)
+        .style(readout_card)
         .into()
 }
 
-fn choice_pill<'a>(label: &'a str, active: bool, message: Message) -> Element<'a, Message> {
-    let style = move |_theme: &iced::Theme, status: button::Status| {
-        let bg = match (active, status) {
-            (true, _) => look::WELL,
-            (false, button::Status::Hovered) => look::RISE,
-            (false, button::Status::Pressed) => look::DEEP,
-            (false, _) => look::GHOST,
+/// A switch in Studio's bar or on its readout: filled with the ink while what it names is on,
+/// flat on its ground otherwise. Without a `message` it only says so. The pixel above it is
+/// the one a raised button's rim takes, so that the two stand on one line.
+fn switch<'a>(label: &'a str, is_on: bool, message: Option<Message>) -> Element<'a, Message> {
+    container(
+        button(look::label(label))
+            .padding([6.0, look::S12])
+            .style(look::switch(is_on))
+            .on_press_maybe(message),
+    )
+    .padding(Padding::ZERO.top(1))
+    .into()
+}
+
+/// What Studio lies on: the night wall, whatever mode the window is in.
+fn shell(_: &Theme) -> container::Style {
+    container::Style::default().background(look::DARK.wall)
+}
+
+/// The readout: a night card that stands over the picture.
+fn readout_card(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(look::DARK.card.into()),
+        border: border::rounded(look::ROUND_VIEW),
+        shadow: Shadow {
+            color: Color::BLACK.scale_alpha(0.4),
+            offset: Vector::new(0.0, 5.0),
+            blur_radius: 14.0,
+        },
+        snap: true,
+        ..Default::default()
+    }
+}
+
+/// What a mascot's portrait lies in on the readout: yellow while it asks, else a hollow in
+/// the card. A little lighter under the pointer, since it can be clicked.
+fn portrait_face(asks: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let ground = if asks { look::YELLOW } else { look::DARK.wall };
+        let ground = match status {
+            button::Status::Hovered | button::Status::Pressed => look::lighter(ground),
+            _ => ground,
         };
         button::Style {
-            background: Some(bg.into()),
-            text_color: if active { ON_VIEW } else { ON_VIEW_SOFT },
-            border: Border {
-                color: if active { color!(0x58bfae) } else { look::GRID },
-                width: 1.0,
-                radius: look::ROUND_BUTTON.into(),
-            },
+            background: Some(ground.into()),
+            border: border::rounded(look::ROUND_BUTTON),
+            snap: true,
             ..Default::default()
         }
-    };
-    button(fact(label, if active { ON_VIEW } else { ON_VIEW_SOFT }))
-        .padding([4.0, 10.0])
-        .style(style)
-        .on_press(message)
-        .into()
-}
-
-fn portrait_style(rim: Color) -> container::Style {
-    container::Style {
-        background: Some(look::DEEP.into()),
-        border: Border {
-            color: rim,
-            width: 2.0,
-            radius: look::ROUND_BUTTON.into(),
-        },
-        ..Default::default()
-    }
-}
-
-fn chip_style(bg: Color) -> container::Style {
-    container::Style {
-        background: Some(bg.into()),
-        border: Border {
-            color: look::GRID,
-            width: 1.0,
-            radius: look::ROUND_BUTTON.into(),
-        },
-        ..Default::default()
-    }
-}
-
-fn rpg_outer_style() -> container::Style {
-    container::Style {
-        background: Some(look::WELL.into()),
-        border: Border {
-            color: look::RISE,
-            width: 1.5,
-            radius: look::ROUND_CARD.into(),
-        },
-        ..Default::default()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Ask, Isolation, Kind, Prompt, Source, Uses, Worker};
+    use crate::model::{Isolation, Kind, Source, Uses, Worker};
 
     fn test_agent() -> Item {
         Item {
@@ -683,11 +810,11 @@ mod tests {
     }
 
     #[test]
-    fn dialogue_for_bounds_multiline_tasks_strips_markdown_and_guards_blank_asks() {
-        let mut item = test_agent();
+    fn dialogue_for_bounds_multiline_tasks_and_strips_markdown() {
+        let item = test_agent();
 
         // Long multi-line worker task must be collapsed to single line, plain text, <= 240 chars.
-        let (_, task_line) = dialogue_for(&item, Activity::Working, None, None);
+        let (_, task_line) = dialogue_for(&item, Activity::Working, None);
         assert!(!task_line.contains('\n'));
         assert!(!task_line.contains("**"));
         assert!(task_line.chars().count() <= 241);
@@ -698,20 +825,7 @@ mod tests {
             said: None,
             thought: Some("Checking **bold** and `code`.".to_owned()),
         };
-        let (_, thought_line) = dialogue_for(&item, Activity::Thinking, Some(&words), None);
+        let (_, thought_line) = dialogue_for(&item, Activity::Thinking, Some(&words));
         assert_eq!(thought_line, "Checking bold and code.");
-
-        // Blank ask_headline falls back cleanly instead of "QUESTION: ".
-        if let Detail::Agent { asks, .. } = &mut item.detail {
-            asks.push(Ask {
-                id: None,
-                at: 1,
-                prompt: Prompt::Form {
-                    html: "<form></form>".to_owned(),
-                },
-            });
-        }
-        let (_, q_line) = dialogue_for(&item, Activity::Asking, None, Some("   ".to_owned()));
-        assert_eq!(q_line, "QUESTION: Waiting for your answer.");
     }
 }

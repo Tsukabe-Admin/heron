@@ -645,11 +645,13 @@ pub(super) fn draw(scene: &Scene, frame: &mut Frame, view: &View, lens: Option<&
     }
 
     // ---- Where nothing may be drawn over: every box, every agent that stands or sits
-    // somewhere (one walking past is gone in a moment), the lens, the camera's corner texts. ----
-    let mut taken: Vec<Rectangle> = Vec::with_capacity(2 * tracked.len() + scene.agents.len() + 3);
+    // somewhere (one walking past is gone in a moment), the lens, the camera's corner texts,
+    // and what Studio's readout covers. ----
+    let mut taken: Vec<Rectangle> = Vec::with_capacity(2 * tracked.len() + scene.agents.len() + 4);
     taken.push(hud.camera);
     taken.extend(hud.clock);
     taken.extend(lens.map(|lens| grown(lens.outer, 2.0)));
+    taken.extend(scene.covered);
     taken.extend(tracked.iter().map(|tracked| tracked.rect));
     for agent in scene.agents.iter().filter(|agent| !agent.stepped_out && !agent.walking) {
         // What floats over its head belongs to it.

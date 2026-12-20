@@ -1085,6 +1085,10 @@ impl App {
                 if let Some(gauge) = self.inspecting.take() {
                     self.seen.remove(&Want::Holders(gauge));
                     Task::none()
+                } else if self.open == Some(Open::Studio) && self.studio.locked.is_some() {
+                    // In Studio, Escape first lets the camera go of the desk it is kept on.
+                    self.studio_act(studio::Act::Unlock);
+                    Task::none()
                 } else if matches!(
                     self.open,
                     Some(Open::Studio | Open::Settings | Open::Thing(_) | Open::NewTask)
@@ -3158,23 +3162,26 @@ impl App {
         }
     }
 
-    /// Synchronizes Studio's desk actors and RPG typewriter text with the current wall & sessions.
+    /// Synchronizes Studio's desk actors and the readout's typewriter text with the current
+    /// wall & sessions. The readout types out what the agent the camera is kept on does and
+    /// thinks, and only while nobody asks: a question stands on the readout instead, whole.
     fn sync_studio(&mut self) {
         let items: Vec<Item> = self.things().to_vec();
         self.studio.sync(&items);
-        if let Some(primary_id) = self.studio.primary_id(&items)
-            && let Some(item) = items.iter().find(|item| item.id == primary_id)
-        {
-            let activity = studio::sim::Activity::of(item);
-            let words = self.session_of(item).map(|(_, w)| w);
-            let ask_head = match &item.detail {
-                Detail::Agent { asks, .. } => asks.first().map(|ask| self.headline(item, ask)),
-                _ => None,
-            };
-            let (key, text) = studio::dialogue_for(item, activity, words, ask_head);
-            self.studio.set_dialogue(&key, &text);
-        } else {
-            self.studio.clear_dialogue();
+        let seated = |id: &str| items.iter().find(|item| item.id == id);
+        let anyone_asks = self
+            .studio
+            .actors
+            .iter()
+            .filter_map(|actor| seated(&actor.item_id))
+            .any(|item| studio::sim::Activity::of(item) == studio::sim::Activity::Asking);
+        match self.studio.locked.as_deref().and_then(seated) {
+            Some(item) if !anyone_asks => {
+                let words = self.session_of(item).map(|(_, w)| w);
+                let (key, text) = studio::dialogue_for(item, studio::sim::Activity::of(item), words);
+                self.studio.set_dialogue(&key, &text);
+            }
+            _ => self.studio.clear_dialogue(),
         }
     }
 
@@ -3195,9 +3202,15 @@ impl App {
                 self.studio.step_typewriter();
             }
             studio::Act::Lock(id) => {
-                self.studio.locked = Some(id);
+                let kept = self.studio.locked.as_deref() == Some(id.as_str());
+                self.studio.locked = (!kept).then_some(id);
                 self.sync_studio();
             }
+            studio::Act::Unlock => {
+                self.studio.locked = None;
+                self.sync_studio();
+            }
+            studio::Act::ToggleView => self.studio.expanded = !self.studio.expanded,
             studio::Act::CycleFocus => {
                 let items: Vec<Item> = self.things().to_vec();
                 self.studio.cycle_focus(&items);
@@ -3310,9 +3323,60 @@ impl App {
             self.day_night.studio_sky_auto,
             self.things(),
             &self.seen,
-            |item, ask| self.headline(item, ask),
+            self.icon.clone(),
+            |item, ask| self.studio_question(item, ask),
             size,
         )
+    }
+
+    /// What Studio's readout shows of a question an agent at a desk waits on: its words, and
+    /// the answers one click gives. A yes or no is such, and a pick of a few short answers;
+    /// whatever takes more, and whatever is answered in a terminal, is answered in the agent's
+    /// view, which the readout leads to.
+    fn studio_question(&self, item: &Item, ask: &Ask) -> studio::Question {
+        /// The most answers, and the most letters in all of them, that fit beside the question.
+        const FEW: usize = 3;
+        const SHORT: usize = 30;
+        let key = ask_key(item, ask);
+        let sent = self.sent.contains(&key);
+        let answer = |words: &str, pairs: Value| {
+            let reply = pairs.as_object().cloned();
+            (
+                words.to_owned(),
+                Message::Answer {
+                    key: key.clone(),
+                    reply,
+                },
+            )
+        };
+        let (detail, answers) = match &ask.prompt {
+            Prompt::Confirm { message, .. } => (
+                message.lines().next().filter(|line| !line.trim().is_empty()),
+                vec![
+                    answer("Yes", json!({ "confirmed": true })),
+                    answer("No", json!({ "confirmed": false })),
+                ],
+            ),
+            Prompt::Pick { options, .. }
+                if options.len() <= FEW
+                    && options.iter().map(|option| option.chars().count()).sum::<usize>() <= SHORT =>
+            {
+                (
+                    None,
+                    options
+                        .iter()
+                        .map(|option| answer(option, json!({ "value": option })))
+                        .collect(),
+                )
+            }
+            _ => (None, Vec::new()),
+        };
+        studio::Question {
+            headline: self.headline(item, ask),
+            detail: detail.map(str::to_owned),
+            answers: if ask.id.is_some() && !sent { answers } else { Vec::new() },
+            note: sent.then_some("Your answer is on its way."),
+        }
     }
 
     /// Centered 70s/80s/90s 3D-clay CRT security-monitor modal opened when clicking any card on
@@ -6090,7 +6154,7 @@ pub fn press<'a>(
 }
 
 /// A button with `label` on it, as `press` makes one.
-fn pressed<'a>(label: iced::widget::Text<'a>, kind: Press, message: Message) -> Element<'a, Message> {
+pub fn pressed<'a>(label: iced::widget::Text<'a>, kind: Press, message: Message) -> Element<'a, Message> {
     let face = button(label)
         // 6 above and below a 20 pixel line: 32 tall, a step of the scale.
         .padding([6.0, BUTTON_PAD])
@@ -8287,6 +8351,75 @@ mod tests {
         }
     }
 
+    /// Studio's readout shows the question of an agent at a desk without the camera being kept
+    /// on it. A yes or no is answered there in one click, with what the agent's own view
+    /// sends; a form is not, and the readout leads to that view; an agent in a terminal takes
+    /// its answer only there.
+    #[test]
+    fn studios_readout_answers_a_yes_or_no_and_leads_to_the_view_for_the_rest() {
+        let confirming = asking_worker_with(Prompt::Confirm {
+            title: "Run the tests?".to_owned(),
+            message: "cargo test --workspace\nand a second line".to_owned(),
+        });
+        let Detail::Agent { asks, .. } = &confirming.detail else {
+            unreachable!("a worker is an agent");
+        };
+        let key = ask_key(&confirming, &asks[0]);
+        let opens =
+            |click: Vec<Message>, id: &str| matches!(&click[..], [Message::Open(Open::Thing(thing))] if thing == id);
+        let mut app = App::new(None, Mode::LightGrey);
+        let _ = app.update(sight_of(vec![confirming.clone()]));
+        let _ = app.update(Message::Open(Open::Studio));
+        assert_eq!(app.studio.locked, None);
+        assert!(drawn(&app, " asks you").ends_with(" asks you"));
+        assert!(shows(&app, "Run the tests?"));
+        assert!(shows(&app, "cargo test --workspace"));
+        for (words, confirmed) in [("Yes", true), ("No", false)] {
+            let click = clicks(&app, words);
+            let [Message::Answer { key: sent, reply }] = &click[..] else {
+                panic!("{words} sent {} messages", click.len());
+            };
+            assert_eq!(*sent, key);
+            assert_eq!(reply.as_ref(), json!({ "confirmed": confirmed }).as_object(), "{words}");
+        }
+        assert!(opens(clicks(&app, "Open view"), &confirming.id));
+        // Once an answer is on its way the readout says so, and offers none.
+        app.sent.insert(key);
+        assert!(shows(&app, "Your answer is on its way."));
+        assert!(!shows(&app, "Yes"));
+
+        // A form takes more than a click: the readout leads to the agent's view.
+        let mut app = App::new(None, Mode::LightGrey);
+        let _ = app.update(sight_of(vec![asking_worker()]));
+        let _ = app.update(Message::Open(Open::Studio));
+        assert!(opens(clicks(&app, "Open its view"), "worker:ab12"));
+
+        // So does a yes or no too long to be read whole beside its answers: one click answers
+        // only what can be read.
+        let long = "rm -rf ".to_owned() + &"a/very/long/path/".repeat(12);
+        let mut app = App::new(None, Mode::LightGrey);
+        let _ = app.update(sight_of(vec![asking_worker_with(Prompt::Confirm {
+            title: "Run this?".to_owned(),
+            message: long,
+        })]));
+        let _ = app.update(Message::Open(Open::Studio));
+        assert!(shows(&app, "Run this?"));
+        assert!(!shows(&app, "Yes"));
+        assert!(opens(clicks(&app, "Open its view"), "worker:ab12"));
+
+        // An agent in a terminal takes its answer only there: no answer is offered here.
+        let mut elsewhere = confirming;
+        if let Detail::Agent { asks, .. } = &mut elsewhere.detail {
+            asks[0].id = None;
+        }
+        let mut app = App::new(None, Mode::LightGrey);
+        let _ = app.update(sight_of(vec![elsewhere]));
+        let _ = app.update(Message::Open(Open::Studio));
+        assert!(shows(&app, "Run the tests?"));
+        assert!(!shows(&app, "Yes"));
+        assert!(shows(&app, "Open its view"));
+    }
+
     /// A limit is a whole number of 1 or more, a container's processors a number above 0, and
     /// memory 0.01 GB or more, the least the window shows: nothing typed sets a limit to 0.
     #[test]
@@ -9117,7 +9250,7 @@ mod tests {
 
 #[cfg(test)]
 mod resting_tests {
-    use super::tests::{clicks, feed, outputs, shows};
+    use super::tests::{clicks, drawn, feed, outputs, shows};
     use super::*;
     use crate::model::{Limits, Source, Uses};
 
@@ -10428,8 +10561,18 @@ mod resting_tests {
         assert_eq!(app.open, Some(Open::Studio));
         assert_eq!(app.studio.actors.len(), 1);
         assert!(shows(&app, "Studio"));
+        // The picture has the window to itself: the camera's switches come with `View`, and
+        // the readout with a question or with a desk the camera is kept on.
+        assert!(!shows(&app, "Active only"));
+        assert!(!shows(&app, "Open view"));
+        let view = clicks(&app, "View");
+        assert!(matches!(&view[..], [Message::Studio(studio::Act::ToggleView)]));
+        feed(&mut app, view);
         assert!(shows(&app, "Active only"));
-        assert!(shows(&app, "GEMINI 4 NEON"));
+        assert!(
+            drawn(&app, " · Working").starts_with("Desk "),
+            "the row of who sits where"
+        );
         assert!(!shows(&app, "YOLO props"));
 
         // Switching to All reveals the YOLO props toggle.
@@ -10437,13 +10580,26 @@ mod resting_tests {
         assert_eq!(app.studio.tracking, studio::sim::TrackingMode::All);
         assert!(shows(&app, "YOLO props"));
 
-        // Stepping simulation and typewriter advances cleanly.
+        // Its name in that row keeps the camera on it: the readout types out what it thinks.
+        let keep = clicks(&app, "Gemini 4 Neon");
+        assert!(matches!(&keep[..], [Message::Studio(studio::Act::Lock(id))] if id == "antigravity:neon-1"));
+        feed(&mut app, keep);
+        assert!(shows(&app, "Open view"));
         let _ = app.update(Message::Studio(studio::Act::Step));
         let _ = app.update(Message::Studio(studio::Act::Type));
         assert_eq!(app.studio.tick, 1);
         assert!(app.studio.visible_dialogue().starts_with("Ch"));
 
-        // Escape closes Studio back to the wall.
+        // Escape first lets the camera go, as `Full room` does, and only then closes Studio.
+        assert!(matches!(
+            &clicks(&app, "Full room")[..],
+            [Message::Studio(studio::Act::Unlock)]
+        ));
+        let _ = app.update(Message::Uninspect);
+        assert_eq!(app.open, Some(Open::Studio));
+        assert_eq!(app.studio.locked, None);
+        assert!(!shows(&app, "Open view"));
+        assert!(!app.studio.has_dialogue());
         let _ = app.update(Message::Uninspect);
         assert_eq!(app.open, None);
     }
@@ -10554,8 +10710,10 @@ mod resting_tests {
         // Main UI STILL stayed calmly on Dark the entire time!
         assert_eq!(app.mode, Mode::Dark);
 
-        // Inside Studio, clicking the sky pill pins manual sky and stops auto sky sync.
+        // Inside Studio, clicking the sky switch that `View` opens pins manual sky and stops
+        // auto sky sync.
         let _ = app.update(Message::Open(Open::Studio));
+        let _ = app.update(Message::Studio(studio::Act::ToggleView));
         let cycle = clicks(&app, "Dusk");
         assert!(matches!(
             &cycle[..],
@@ -10699,7 +10857,7 @@ mod resting_tests {
         // Rendering Studio in 3D Clay mode draws cleanly without panicking.
         let _ = app.update(Message::Open(Open::Studio));
         assert!(shows(&app, "Studio"));
-        assert!(shows(&app, "Auto"));
+        assert!(shows(&app, "Full room"));
     }
 
     #[test]

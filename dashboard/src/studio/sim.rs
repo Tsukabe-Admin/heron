@@ -327,6 +327,9 @@ pub struct State {
     pub style: StudioStyle,
     pub yolo_props: bool,
     pub scanlines: bool,
+    /// Whether `View` is open: the camera's switches and the row of who sits where. Closed
+    /// whenever the window starts, so that the picture has it all.
+    pub expanded: bool,
     pub tick: u64,
     /// Frames since the start: `FRAMES_PER_STEP` of them make one step (`tick`).
     frame: u64,
@@ -352,6 +355,7 @@ impl Default for State {
             style: StudioStyle::Clay3d,
             yolo_props: true,
             scanlines: true,
+            expanded: false,
             tick: 0,
             frame: 0,
             rng: 0x9e37_79b9_7f4a_7c15,

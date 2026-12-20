@@ -288,14 +288,31 @@ Heron's own.
 
 24. **Studio is a toggled view over the whole window**, opened from the `Studio` button beside
     `History` or with `heron --studio`. It stays off until opened (so the wall costs no extra
-    ticks or CPU while Studio is closed). Inside Studio, an 80s Japanese anime studio pixel-art
-    stage follows the window's light/dark mode as Day/Night lighting, shows each live agent as
-    its mascot sprite with idle breakroom routines, overlays a three-mode CCTV tracker (`Active
-    only`, `All`, `Off`) with a focus lens, and displays the locked agent's live
-    thinking summary or open question in a navy RPG typewriter dialogue box at the foot. Like a
-    virtual machine's screen, the pixel stage has colours of its own.
+    ticks or CPU while Studio is closed). Inside Studio, an 80s Japanese anime studio stage
+    shows each live agent as its mascot with idle breakroom routines, under a three-mode CCTV
+    tracker (`Active only`, `All`, `Off`) with a focus lens. Like a virtual machine's screen,
+    the stage has colours of its own.
 
-    **The room is drawn at a whole-number scale**, three times its 320×180 in the window Heron
+    **Studio is a viewfinder: the picture runs from edge to edge of the window under one
+    bar, and the night wall is all that lies around it, in both modes.** The bar holds the
+    icon, "Studio", one line of what goes on (a yellow square before "… asks you"), and
+    `Full room`, `View` and `Close`. `View` opens what is not needed all the time: the
+    camera's switches (in the bar from 1120 pixels of width, else in a row under it) and,
+    under the picture, a row of who sits at which desk, yellow for the one that asks. A click
+    on a desk, a mascot or a name in that row keeps the camera on it; a second click, `Full
+    room` or Escape lets go, and only then does Escape close Studio.
+
+    **A readout lies over the foot of the picture only while there is something to read**: a
+    night card beside the lens, never on it, and no label or line is drawn under it. While an
+    agent asks, it holds the question: a yellow mark and the mascot on yellow, "… asks you",
+    the question and what it would run, drawn in the order it runs. A yes or no, or a pick of
+    at most three short answers, is answered there in one click, by buttons as large as one
+    another (rule 11), and only where the whole question can be read beside them; anything
+    else, and an agent in a terminal, gets "Open its view". With no question, the readout
+    types out what the agent the camera is kept on does and thinks. With neither, the picture
+    has the window to itself.
+
+    **The room is drawn at a whole-number scale**, four times its 320×180 in the window Heron
     opens with, so that every pixel of a sprite is exactly as large as the next; a few rows
     of empty floor and bare wall are cut where that does not quite fit. Only a canvas too
     small for twice the room's size gets it stretched to fit, uneven pixels and all. Where
@@ -312,9 +329,7 @@ Heron's own.
     the other corner only when its own subject walks through that one. A label never lies on
     another label, on a tracked box, on an agent that stands or sits, on the lens or on the
     camera's own corner texts, and the leader and the lines to the sandbox rack and the GPU
-    station find their way round all of those and round the desks. In the dialogue box the
-    mascot's colour and the colour of what the agent is doing are squares beside words in the
-    view's ink (rule 3), as in the panel's legends.
+    station find their way round all of those and round the desks.
 
 25. **The wall is a monitoring station: what asks, then a tab for each kind of thing, then its
     cards in a grid.** It takes three habits from the software that camera stations run,

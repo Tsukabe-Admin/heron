@@ -81,6 +81,8 @@ pub struct Scene {
     pub primary_id: Option<String>,
     pub agents: Vec<AgentView>,
     pub hardware: HardwareView,
+    /// The part of the canvas Studio's readout lies over: no label or line is drawn there.
+    pub covered: Option<Rectangle>,
     /// Smoothly animated interactive room prop intensities (`0.0..=1.0`).
     pub door_open: f32,
     pub vending_active: f32,
@@ -251,7 +253,7 @@ pub(super) struct Hud {
 
 impl Scene {
     /// The agent the camera follows, while the focus lens is shown for it.
-    fn focused(&self) -> Option<&AgentView> {
+    pub(super) fn focused(&self) -> Option<&AgentView> {
         if self.tracking == TrackingMode::Off {
             return None;
         }
@@ -342,10 +344,9 @@ impl canvas::Program<Act> for Scene {
         let lens = self.focused().map(|agent| (agent, overlay::Lens::of(agent, &view)));
         let mut layers = Vec::with_capacity(6);
 
-        // Layer 0: the matte around the camera's picture
+        // Layer 0: the matte around the camera's picture, which is what Studio lies on
         let mut bg = Frame::new(renderer, bounds.size());
-        let matte = if p.night { color!(0x0d121d) } else { color!(0xbec1b7) };
-        bg.fill_rectangle(Point::ORIGIN, bounds.size(), matte);
+        bg.fill_rectangle(Point::ORIGIN, bounds.size(), look::DARK.wall);
         layers.push(bg.into_geometry());
 
         // Layer 1: the room, what stands in it, and the tracking boxes, labels and lines
@@ -1259,22 +1260,6 @@ fn lerp_rgb(a: Color, b: Color, t: f32) -> Color {
     Color::from_rgb(a.r + (b.r - a.r) * u, a.g + (b.g - a.g) * u, a.b + (b.b - a.b) * u)
 }
 
-fn solar_matte(solar: SolarBlend) -> Color {
-    let day = color!(0xcbc6ba);
-    let sunset = color!(0x543c44);
-    let night = color!(0x0d121d);
-    let phase_col = |p: SkyPhase| match p {
-        SkyPhase::Day => day,
-        SkyPhase::Sunset => sunset,
-        SkyPhase::Night => night,
-    };
-    let base = phase_col(solar.base);
-    match solar.overlay {
-        Some((over, alpha)) => lerp_rgb(base, phase_col(over), alpha),
-        None => base,
-    }
-}
-
 fn draw_clay_shadow(
     frame: &mut Frame,
     origin: Point,
@@ -1589,7 +1574,7 @@ impl canvas::Program<Act> for ClayLayer {
         match self.pass {
             ClayPass::Backdrop => {
                 let mut bg = Frame::new(renderer, bounds.size());
-                bg.fill_rectangle(Point::ORIGIN, bounds.size(), solar_matte(solar));
+                bg.fill_rectangle(Point::ORIGIN, bounds.size(), look::DARK.wall);
                 let mut room_f = Frame::new(renderer, bounds.size());
                 room_f.with_clip(view.rect, |f| draw_blended_room(f, room_bounds, solar, &self.scene));
                 vec![bg.into_geometry(), room_f.into_geometry()]
@@ -1901,6 +1886,7 @@ mod tests {
             primary_id: Some("a2".to_owned()),
             agents: vec![a0, a1, a2, a3],
             hardware: HardwareView::default(),
+            covered: None,
             door_open: 0.0,
             vending_active: 0.0,
             cooler_active: 0.0,
