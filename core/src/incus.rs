@@ -544,6 +544,7 @@ const DEFAULT_SCOPE: [&str; 2] = ["--project", "default"];
 const NETWORK_LIST_ARGS: [&str; 4] = ["network", "list", "--format", "json"];
 const NETWORK_GET_IPV4_ARGS: [&str; 4] = ["network", "get", SITES_BRIDGE, "ipv4.address"];
 const NETWORK_LEASES_ARGS: [&str; 5] = ["network", "list-leases", SITES_BRIDGE, "--format", "json"];
+const NETWORK_GET_IPV6_ARGS: [&str; 4] = ["network", "get", INTERNET_BRIDGE, "ipv6.address"];
 
 #[derive(Clone, Deserialize)]
 struct Named {
@@ -572,6 +573,21 @@ pub async fn sites_bridge_exists() -> Result<bool> {
     let json = admin_in(&DEFAULT_SCOPE, &NETWORK_LIST_ARGS, None, SHORT, "could not reach Incus").await?;
     let items: Vec<Named> = serde_json::from_str(&json).context("unexpected `incus network list` output")?;
     Ok(items.iter().any(|item| item.name == SITES_BRIDGE))
+}
+
+/// Whether the bridge of "internet" sandboxes gives them IPv6. The `no-private` ACL of an older
+/// setup keeps them off the local network and this PC by IPv4 ranges only: over IPv6 they would
+/// reach both. `setup-incus.sh` turns it off; an Incus set up before Heron may have it on.
+pub async fn internet_bridge_has_ipv6() -> Result<bool> {
+    let what = "could not read the bridge's IPv6 address";
+    let value = admin_in(&DEFAULT_SCOPE, &NETWORK_GET_IPV6_ARGS, None, SHORT, what).await?;
+    Ok(ipv6_on(&value))
+}
+
+/// Whether a bridge whose `ipv6.address` `incus network get` printed as `value` has IPv6: unset
+/// (empty) and `none` are off; `auto` or an address is on.
+fn ipv6_on(value: &str) -> bool {
+    !matches!(value.trim(), "" | "none")
 }
 
 /// The address of the bridge of "sites" sandboxes, `10.43.84.1`; `None` while it does not exist.
@@ -2487,6 +2503,18 @@ mod tests {
         assert_eq!(mib("2048MiB"), Some(2048));
         assert_eq!(mib("10GiB"), Some(10_240));
         assert_eq!(mib("10GB"), None);
+    }
+
+    /// What `incus network get incusbr0 ipv6.address` prints: nothing when unset, `none` when
+    /// turned off, else what Incus made of `auto`.
+    #[test]
+    fn a_bridge_has_ipv6_unless_its_address_is_unset_or_none() {
+        for off in ["", "\n", "none\n"] {
+            assert!(!ipv6_on(off), "{off:?}");
+        }
+        for on in ["fd42:6c1b:9e0f:2a31::1/64\n", "auto\n", "2001:db8::1/64"] {
+            assert!(ipv6_on(on), "{on:?}");
+        }
     }
 
     /// 2^54 GiB is 2^64 MiB: shifted, it was 0 MiB, and a copy out of such a sandbox could

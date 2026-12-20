@@ -1408,6 +1408,14 @@ impl Sandbox {
                  can start it with: systemctl --user start heron-proxy"
             );
         }
+        if network == Network::Internet {
+            ensure!(
+                !incus::internet_bridge_has_ipv6().await?,
+                "network \"internet\" is not available: the sandboxes' bridge has IPv6 on, over which a sandbox \
+                 would reach the local network and this PC. The user can turn it off by running \
+                 sudo bash setup-incus.sh again (in Heron's folder)"
+            );
+        }
         // A sandbox whose HTTPS is to be read trusts the very authority the running filter signs
         // with: its certificate comes from the filter, and is never made here.
         let certificate = match reads_https(network, &self.rules()?) {
