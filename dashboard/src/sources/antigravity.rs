@@ -8,8 +8,7 @@
 //! finished recently.
 
 use std::{
-    env,
-    fs::{self, File},
+    env, fs,
     io::{Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -195,7 +194,7 @@ fn is_closed_wal_db(db_path: &Path) -> bool {
     if Path::new(&wal).exists() {
         return false;
     }
-    let Ok(mut file) = File::open(db_path) else {
+    let Some((mut file, _)) = super::open_plain(db_path, true) else {
         return false;
     };
     let mut header = [0u8; 20];

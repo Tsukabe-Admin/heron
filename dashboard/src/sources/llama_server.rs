@@ -7,7 +7,6 @@
 //! between two readings; the counts it keeps from its start, which are what is used here, stay.
 
 use std::{
-    fs::File,
     io::{self, BufReader, Read},
     net::SocketAddr,
     path::Path,
@@ -164,7 +163,8 @@ pub fn in_ram(command: &[String], file: Option<&str>) -> Option<u32> {
 /// How many layers the model in the GGUF file at `path` has: the `<architecture>.block_count`
 /// in its header. `None` for a file this user may not read, or one that does not say.
 pub fn layers(path: &Path) -> Option<u32> {
-    read_layers(&mut BufReader::new(File::open(path).ok()?))
+    // The path is one a running program was started with: a pipe there must not be waited on.
+    read_layers(&mut BufReader::new(super::open_plain(path, true)?.0))
 }
 
 /// Bounds on a GGUF header read: a corrupt or hostile file cannot spin or overflow the stack.

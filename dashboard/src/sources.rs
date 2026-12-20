@@ -21,7 +21,7 @@ pub mod vllm;
 pub mod workers;
 
 use std::{
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
@@ -31,9 +31,19 @@ use std::{
 /// in, so any path can be a pipe, which never answers, or a device, which never ends
 /// ("/dev/zero" once filled the PC's memory). It is opened without waiting on a pipe, and what
 /// it is, is asked of the file opened: asked of the path, the answer can be out of date by the
-/// time the path is opened. A link is followed only where `follow` says so; a device it leads
-/// to is refused all the same. A read of the file still needs a cap: a plain file can grow.
+/// time the path is opened. The path is asked first all the same, so that what is plainly a
+/// pipe or a device is not opened at all: opening alone starts a pipe's writer and can reset
+/// what hangs on a serial port. A link is followed only where `follow` says so; a device it
+/// leads to is refused all the same. A read of the file still needs a cap: a plain file can grow.
 pub(crate) fn open_plain(path: &Path, follow: bool) -> Option<(File, u64)> {
+    let named = if follow {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    };
+    if !named.ok()?.is_file() {
+        return None;
+    }
     let link = if follow { 0 } else { libc::O_NOFOLLOW };
     let file = OpenOptions::new()
         .read(true)
