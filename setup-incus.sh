@@ -140,7 +140,12 @@ fi
 step "2. Install Incus"
 # Incus lists these two only as optional: lvm2 for the storage pool of step 7, and cdrtools
 # (mkisofs) for the disc that gives a virtual machine its agent (step 10).
-pacman -S --needed incus lvm2 cdrtools jq
+# With HERON_YES=1 there may be nobody to answer pacman's own "Proceed with installation?".
+if [[ ${HERON_YES:-} == 1 ]]; then
+  pacman -S --needed --noconfirm incus lvm2 cdrtools jq
+else
+  pacman -S --needed incus lvm2 cdrtools jq
+fi
 
 step "3. Sub-UID/GID range for root (needed for unprivileged containers)"
 grep -q '^root:' /etc/subuid || usermod -v 1000000-1000999999 root
