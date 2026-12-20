@@ -162,6 +162,12 @@ struct EnvRef {
     env_id: String,
 }
 
+/// What list_templates and list_envs take: nothing. An `env_id` given them would be asked about
+/// and logged as the sandbox of a call that never touches one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArguments {}
+
 /// Why a call is turned down before anything is asked or done.
 #[derive(Debug)]
 enum InvalidCall {
@@ -373,9 +379,11 @@ impl ServerHandler for Sandbox {
             .peer
             .peer_info()
             .map(|info| client_name(&info.client_info.name, &info.client_info.version));
+        // Only of a tool that takes one: of another, a refused call is not logged as its sandbox's.
         let env_id_argument = request
             .arguments
             .as_ref()
+            .filter(|_| WORKING.contains(&tool.as_str()) || tool == "destroy")
             .and_then(|arguments| arguments.get("env_id"))
             .and_then(|id| id.as_str())
             .map(str::to_owned);
@@ -1168,7 +1176,7 @@ impl Sandbox {
             res.map_err(|error| InvalidCall::Rejected(format!("{error:#}")))
         }
         match tool {
-            "list_templates" | "list_envs" => Ok(()),
+            "list_templates" | "list_envs" => parse::<NoArguments>(arguments).map(|_| ()),
             "spawn_env" => {
                 // serde also reads `{"internet": null}` as the word "internet", but the rules and
                 // the question read the network as a string only: they would see no network and
@@ -3355,6 +3363,35 @@ mod tests {
                 )
                 .is_ok()
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// list_envs and list_templates take no sandbox: an `env_id` given them asked the user about
+    /// another agent's sandbox (whose "Allow on this sandbox" then held for every tool) and
+    /// logged the call as that sandbox's. It is refused before the rules see it, and not logged
+    /// as the call's sandbox; no arguments, or `{}`, still pass.
+    #[tokio::test]
+    async fn the_list_tools_take_no_arguments_and_name_no_sandbox() {
+        let dir = folder();
+        let rules = format!("{}\n[sandboxes]\nmade_by_another = \"deny\"\n", rules::DEFAULTS);
+        let server = under_claude(&dir, &rules, Some("4000:claude"));
+        for tool in ["list_envs", "list_templates"] {
+            assert!(server.validate_call(tool, None).is_ok());
+            assert!(server.validate_call(tool, Some(&Map::new())).is_ok());
+        }
+        let mut client = Client::of(server).await;
+        for tool in ["list_envs", "list_templates"] {
+            let refused = client.call(tool, json!({"env_id": "debian-13-aaaaaa"})).await;
+            assert!(refused.contains("unknown field `env_id`"), "{refused}");
+        }
+        let results: Vec<Value> = std::fs::read_to_string(dir.join("actions.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| rmcp::serde_json::from_str::<Value>(line).unwrap())
+            .filter(|entry| entry["event"] == "result")
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|entry| entry["env_id"].is_null()), "{results:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
