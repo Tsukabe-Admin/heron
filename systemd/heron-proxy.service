@@ -8,6 +8,9 @@ RestartSec=3
 # Each connection it passes on holds two files, and each sandbox may have 256 at once: the
 # user manager's 1024 would let two busy sandboxes lock out the rest and the window's answers.
 LimitNOFILE=65536
+# What it holds for sandboxes counts toward no sandbox's memory limit: past this systemd ends it
+# and starts it again, rather than it taking this PC's memory.
+MemoryMax=2G
 
 [Install]
 WantedBy=default.target
