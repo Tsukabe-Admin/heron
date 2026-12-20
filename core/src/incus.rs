@@ -2178,8 +2178,9 @@ async fn save_output(mut command: Command, to: &mut impl Write, max_mib: u64, de
 
 /// Copies what `from` gives into `to`, and refuses it once it passes `max_mib` MiB.
 async fn save_capped(from: impl AsyncRead + Unpin, to: &mut impl Write, max_mib: u64) -> Result<()> {
-    let max = max_mib << 20;
-    let mut from = from.take(max + 1);
+    // A limit too large to count in bytes is no limit that a file could pass.
+    let max = max_mib.saturating_mul(1 << 20);
+    let mut from = from.take(max.saturating_add(1));
     let mut buf = vec![0u8; 64 * 1024];
     let mut saved = 0;
     loop {
