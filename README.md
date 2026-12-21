@@ -149,6 +149,9 @@ in Heron's window.
   set in the project's `.git/config` runs as you. Start agents only in projects whose `.git`
   folder you trust, as you would before running `git checkout` there yourself.
 
+Found a way around a sandbox's fence or the site filter? [SECURITY.md](SECURITY.md) says how to
+report it.
+
 ### Take it away
 
 ```sh
