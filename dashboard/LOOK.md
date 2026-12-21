@@ -84,6 +84,12 @@ Heron's own.
     The panel waves step every two seconds, and while something is really in use, the small round
     light beside "Heron" and the dash before each active thing fade slowly out and back (1.6 s in
     eight 200 ms steps). Nothing polls or animates while unfocused and idle.
+
+    **Studio is the one exception, and only while it is open.** It is a room to leave on a
+    second screen and glance at, so it keeps living behind other windows: one step every
+    300 ms while everybody sits, about 17 frames a second only while somebody walks, and the
+    typewriter's tick only while a line is being typed. A frozen room would say that nothing
+    is going on when something is. Closing Studio ends all three (rule 24).
 11. **What does something is a button.** In a view one button is yellow and raised: the one
     thing to do next ("Answer", "Start"). The others lie flat in the view. Words that only
     lead to another view are yellow words. Whatever ends, stops or deletes something, or changes
@@ -235,7 +241,7 @@ Heron's own.
     holders card over the scrim (680 wide at most), naming the memory, how much is in use, and
     each program holding some with a share bar in the dial's colour.
 20. **What an agent wrote is drawn as it wrote it**, the way OMP draws it in a terminal: its
-    last words and its task are Markdown. Headings in Fredoka (17) or the heavier weight;
+    last words and its task are Markdown. Headings in the heavier weight (the first two levels at 17);
     words slanted; quotes beside a bar; tables over a faint line; `inline code` in JetBrains
     Mono on a chip of the flat button's tone; blocks of code in the code box, each line whole
     and scrolling sideways when it is longer than the room, as in a terminal. Links are yellow
@@ -414,7 +420,8 @@ logo's lettering. The values live in `src/look.rs`.
 
 The same day the user found the text too thin to read, and pointed at the rounded typeface
 Goji (a paid one, which cannot be shipped in the app). Of three free ones they picked
-Fredoka for names and Nunito for facts (`pictures/studies/type-*.png`), and wanted a card's
+Fredoka for names and Nunito for facts (`pictures/studies/type-*.png`; Fredoka has since
+given way to the heavier Nunito and is no longer shipped), and wanted a card's
 small text set apart from its name and its facts from one another: the hollow, the heavier
 first fact and the plates of rule 12 (`pictures/studies/hollow-*.png`).
 
@@ -502,13 +509,13 @@ uses": the views of rule 12 and the Markdown of rule 20.
   while a window writes (`src/samples.rs`).
 - **Sizes:** 13, 17 and 24 pixels. They are this far apart so that they can be told from
   one another, by eye and by `measure-look.py`.
-- **Typefaces:** Fredoka semibold; Nunito semibold, and extra bold for a card's first fact;
-  both made from their variable fonts at one weight with `fonttools varLib.instancer` and
+- **Typefaces:** Nunito semibold, and extra bold for headings and a card's first fact;
+  both made from the variable font at one weight with `fonttools varLib.instancer` and
   cut down to their Latin letters with `pyftsubset`. JetBrains Mono medium, from its own
   release. Skerrie Round and Skerrie Caps, copies of the files the Skerrie repository builds
   (`assets/fonts/skerrie-round.py` and `assets/fonts/skerrie-caps.py` there); their capitals
   are as tall as Nunito's at the same size. Skerrie Round comes in one weight, regular. All
-  five under the SIL Open Font License (`assets/fonts/OFL-*.txt`).
+  four under the SIL Open Font License (`assets/fonts/OFL-*.txt`).
 - **How a thing is raised:** Iced draws one shadow for each shape, so a raised thing is two
   shapes. The one behind throws the wide shadow and is one pixel taller than the face in
   front; that pixel, in a lighter tone of the face, is the light along the top. The face
