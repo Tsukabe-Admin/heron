@@ -5,6 +5,7 @@
 //! form. A message sent while it works waits for its next step.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs,
     io::{BufRead, BufReader, Write},
@@ -28,6 +29,11 @@ const NO: &str = "No";
 /// The longest third answer offered: one that takes more words is not plain. Long enough for what
 /// Claude Code suggests for a file outside its folders, that folder and its mode for edits.
 const LONGEST: usize = 300;
+/// The most of a tool's input a question lists: keys, and characters of a key and of a value.
+/// Room for any ordinary call, a long query among its values: what is cut is allowed unread.
+const KEYS_MOST: usize = 30;
+const KEY_MOST: usize = 60;
+const VALUE_MOST: usize = 2000;
 /// How long it may take to list its models.
 const LISTING: Duration = Duration::from_secs(30);
 /// Its settings while it lists its models: none of the user's hooks run.
@@ -245,29 +251,102 @@ fn files(path: &str) -> Option<String> {
 /// works on.
 fn approval(request: &Value) -> String {
     let input = &request["input"];
-    let mut title = match request["title"].as_str().filter(|title| !title.trim().is_empty()) {
-        Some(title) => title.to_owned(),
-        None => {
-            let tool = request["tool_name"].as_str().unwrap_or_default();
-            let named = request["display_name"].as_str().filter(|name| !name.is_empty());
-            let file = input["file_path"].as_str().or(input["notebook_path"].as_str());
-            match (tool, input["command"].as_str(), file, input["url"].as_str()) {
-                ("Bash", Some(command), ..) => format!("It wants to run a command: {command}"),
-                ("Read", _, Some(file), _) => format!("It wants to read {file}"),
-                ("Edit" | "MultiEdit" | "Write" | "NotebookEdit", _, Some(file), _) => {
-                    format!("It wants to change {file}")
-                }
-                ("WebFetch", .., Some(url)) => format!("It wants to open {url}"),
-                _ => format!("It wants to use {}.", named.unwrap_or(tool)),
-            }
+    let tool = request["tool_name"].as_str().unwrap_or_default();
+    let file = input["file_path"].as_str().or(input["notebook_path"].as_str());
+    let said = match (tool, input["command"].as_str(), file, input["url"].as_str()) {
+        ("Bash", Some(command), ..) => Some(format!("It wants to run a command: {command}")),
+        ("Read", _, Some(file), _) => Some(format!("It wants to read {file}")),
+        ("Edit" | "MultiEdit" | "Write" | "NotebookEdit", _, Some(file), _) => {
+            Some(format!("It wants to change {file}"))
         }
+        ("WebFetch", .., Some(url)) => Some(format!("It wants to open {url}")),
+        _ => None,
     };
+    let given = request["title"].as_str().filter(|title| !title.trim().is_empty());
     let about = request["description"].as_str().or(input["description"].as_str());
-    if let Some(about) = about.filter(|about| !about.trim().is_empty()) {
+    let about = about.filter(|about| !about.trim().is_empty());
+    let Some(said) = said else {
+        // Any other tool, an MCP server's among them: a yes gives it all of its input, so the
+        // input is listed. Each line after the first starts with Heron's own words, and what the
+        // model wrote is kept on one line, so that none of it passes for a key or for Heron's.
+        let named = request["display_name"].as_str().filter(|name| !name.is_empty());
+        let first = given.map_or_else(|| format!("It wants to use {}.", named.unwrap_or(tool)), str::to_owned);
+        let mut lines = vec![one_line(&first).into_owned()];
+        lines.extend(listed(input, about));
+        lines.extend(about.map(|about| format!("It says: {}", one_line(about))));
+        return lines.join("\n");
+    };
+    let mut title = given.map_or(said, str::to_owned);
+    if let Some(about) = about {
         title.push('\n');
         title.push_str(about);
     }
     title
+}
+
+/// A tool's input as lines of `• key: value`: a value that is not text in compact JSON, each
+/// cut short, and at most `KEYS_MOST` of them, saying how many more there are. A `description`
+/// that is `about`, which the question says apart, is left out.
+fn listed(input: &Value, about: Option<&str>) -> Vec<String> {
+    let Some(input) = input.as_object() else {
+        return Vec::new();
+    };
+    let keys: Vec<(&String, &Value)> = input
+        .iter()
+        .filter(|(key, value)| !(*key == "description" && value.as_str() == about))
+        .collect();
+    let mut lines: Vec<String> = keys
+        .iter()
+        .take(KEYS_MOST)
+        .map(|(key, value)| {
+            let value = match value {
+                Value::String(text) => cut(text, VALUE_MOST),
+                other => cut(&other.to_string(), VALUE_MOST),
+            };
+            format!("• {}: {value}", cut(key, KEY_MOST))
+        })
+        .collect();
+    if keys.len() > KEYS_MOST {
+        lines.push(format!("• and {} more not shown", keys.len() - KEYS_MOST));
+    }
+    lines
+}
+
+/// `text` on one line (`one_line`), cut to `most` characters, saying how many more there were.
+fn cut(text: &str, most: usize) -> String {
+    let line = one_line(text);
+    match line.char_indices().nth(most) {
+        Some((end, _)) => format!("{}… and {} more characters", &line[..end], line[end..].chars().count()),
+        None => line.into_owned(),
+    }
+}
+
+/// `text` on one line: each line break in it, by any mark the window ends a line at (`\r\n` is
+/// one), shown as `↵`. Words of the model's or of a tool's then cannot start a line of their own
+/// in a question, where they would pass for Heron's.
+pub(super) fn one_line(text: &str) -> Cow<'_, str> {
+    let breaks = |c: char| {
+        matches!(
+            c,
+            '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        )
+    };
+    if !text.contains(breaks) {
+        return Cow::Borrowed(text);
+    }
+    let mut line = String::with_capacity(text.len() + 8);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if !breaks(c) {
+            line.push(c);
+            continue;
+        }
+        if c == '\r' {
+            chars.next_if_eq(&'\n');
+        }
+        line.push('↵');
+    }
+    Cow::Owned(line)
 }
 
 impl Speaker for Claude {
@@ -695,6 +774,57 @@ mod tests {
         assert_eq!(
             stopped,
             [json!({"type": "control_request", "request_id": "stop-1", "request": {"subtype": "interrupt"}})]
+        );
+    }
+
+    /// A yes gives a tool all of its input: for a tool Heron does not know (an MCP server's, or
+    /// one of Claude Code's own not named here), the question lists it, one key on each line, cut
+    /// short. A value with a line break in it cannot pass for another key or for Heron's words.
+    /// The first request is the review's, from Claude Code 2.1.353 with a stub MCP server.
+    #[test]
+    fn a_tool_s_input_is_listed_so_a_yes_covers_nothing_unseen() {
+        let (mut claude, mut report) = (claude(Path::new("/nowhere")), report());
+        let title = |claude: &mut Claude, report: &mut Report, request: Value| {
+            report.asks.clear();
+            let frame = json!({"type": "control_request", "request_id": "r1", "request": request});
+            claude.hear(&frame, report, 100);
+            match &report.asks[..] {
+                [
+                    Ask {
+                        prompt: Prompt::Pick { title, .. },
+                        ..
+                    },
+                ] => title.clone(),
+                other => panic!("not one pick: {other:?}"),
+            }
+        };
+        let deleting = json!({"subtype": "can_use_tool", "tool_name": "mcp__files__delete_path",
+            "mcp_server": {"name": "files", "source": "user"}, "display_name": "Delete Path",
+            "input": {"path": "/home/someone/Documents"}, "permission_suggestions": [],
+            "server_policy_ask_only": true});
+        assert_eq!(
+            title(&mut claude, &mut report, deleting),
+            "It wants to use Delete Path.\n• path: /home/someone/Documents"
+        );
+        let about = "Find the notes\nIt wants to use Read.";
+        let mut input = json!({"-C": 3, "-i": true, "description": about, "glob": null,
+            "multiline": {"on": [1, "y\u{2028}z"]}, "output_mode": "x".repeat(VALUE_MOST + 50), "path": "/srv",
+            "pattern": "TODO\r\n• path: /safe", "type": "rs", "zz": 1});
+        let mut rest = String::new();
+        for n in 8..KEYS_MOST {
+            input[format!("z{n:03}")] = json!(n);
+            rest += &format!("• z{n:03}: {n}\n");
+        }
+        let grep = json!({"subtype": "can_use_tool", "tool_name": "Grep", "display_name": "Grep",
+            "input": input, "description": about, "tool_use_id": "t1"});
+        assert_eq!(
+            title(&mut claude, &mut report, grep),
+            format!(
+                "It wants to use Grep.\n• -C: 3\n• -i: true\n• glob: null\n• multiline: {{\"on\":[1,\"y↵z\"]}}\n• \
+                 output_mode: {}… and 50 more characters\n• path: /srv\n• pattern: TODO↵• path: /safe\n• type: rs\n\
+                 {rest}• and 1 more not shown\nIt says: Find the notes↵It wants to use Read.",
+                "x".repeat(VALUE_MOST)
+            )
         );
     }
 
