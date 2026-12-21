@@ -26,7 +26,9 @@ heron-server: throwaway Incus sandboxes for AI agents
                              (the service heron-proxy.service runs this)
   heron-server --help, --version
 
-Settings: ~/.config/heron/config.toml and rules.toml. The README says how to set it up.
+Settings: what agents may do is in ~/.config/heron/rules.toml, read again whenever it changes.
+Limits and templates are in config.toml beside the source, built into the program: run
+./install.sh again after changing it. The README says how to set it up.
 ";
 
 #[tokio::main]

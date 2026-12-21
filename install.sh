@@ -8,9 +8,14 @@
 #                             throwaway Incus machines; the timer that deletes those past their
 #                             time; and Heron's site filter, the only way out of a sites-only
 #                             sandbox. They need Incus, prepared once by `sudo bash setup-incus.sh`.
+#   ./install.sh --sandboxes-only
+#                             the sandbox server and its timer and site filter, without the
+#                             window: nothing of it needs a desktop. Nothing then shows an
+#                             agent's question, so set the rules that say "ask" (see the end
+#                             of this script's output).
 #
-# Run it again after changing the code or config.toml: it updates what is installed, and the
-# sandbox server too once it was installed with --sandboxes.
+# Run it again after changing the code or config.toml: without an option it updates what is
+# installed, be that the window, the sandbox server or both.
 # ./uninstall.sh takes it all away again.
 set -euo pipefail
 # Where `cargo install` puts the programs, found as cargo finds it (a relative one from here), and
@@ -22,10 +27,18 @@ cd "$(dirname "$0")"
 units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 
+window=true
 sandboxes=false
 case "${1:-}" in
   --sandboxes) sandboxes=true ;;
-  "") if [[ -e "$units/heron-reap.timer" ]]; then sandboxes=true; fi ;;
+  --sandboxes-only) sandboxes=true window=false ;;
+  "")
+    if [[ -e "$units/heron-reap.timer" ]]; then
+      sandboxes=true
+      # The sandbox server alone was installed: the window's launcher entry is not there.
+      [[ -e "$data/applications/heron.desktop" ]] || window=false
+    fi
+    ;;
   *) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 2 ;;
 esac
 
@@ -67,39 +80,48 @@ installed() {
   }
 }
 
-cargo install --root "$root" --path dashboard --locked
-installed heron
-mkdir -p "$units" "$data/applications" "$data/icons/hicolor/scalable/apps"
-install_units heron-sample.service
-cp systemd/heron-sample.timer "$units/"
-cp assets/logo/heron-icon.svg "$data/icons/hicolor/scalable/apps/heron.svg"
+# The window: the program, the timer's service, the icon and the launcher entry.
+install_window() {
+  local program slash exec_path special try_exec line
+  cargo install --root "$root" --path dashboard --locked
+  installed heron
+  mkdir -p "$data/applications" "$data/icons/hicolor/scalable/apps"
+  install_units heron-sample.service
+  cp systemd/heron-sample.timer "$units/"
+  cp assets/logo/heron-icon.svg "$data/icons/hicolor/scalable/apps/heron.svg"
 
-# The path of `heron` as the launcher entry takes it (the Desktop Entry Specification). In Exec:
-# in double quotes when it holds a character the specification reserves, a space among them,
-# with `"`, `` ` ``, `$` and `\` escaped inside them; then `\` escaped once more, as in any value,
-# and `%` written `%%`. TryExec takes it unquoted, with only `\` escaped. Put in place without
-# sed, which would read `&`, `|` and `\` in the path as its own.
-program=$bin/heron
-slash="\\"
-exec_path=$program
-case $program in
-  *[[:space:]\"\'\\\<\>~\|\&\;\$\*\?\#\(\)\`]*)
-    for special in "$slash" '"' '`' '$'; do
-      exec_path=${exec_path//"$special"/"$slash$special"}
-    done
-    exec_path="\"$exec_path\""
-    ;;
-esac
-exec_path=${exec_path//"$slash"/"$slash$slash"}
-exec_path=${exec_path//"%"/"%%"}
-try_exec=${program//"$slash"/"$slash$slash"}
-while IFS= read -r line; do
-  case $line in
-    Exec=@BIN@*) line="Exec=$exec_path${line#Exec=@BIN@}" ;;
-    TryExec=@BIN@*) line="TryExec=$try_exec${line#TryExec=@BIN@}" ;;
+  # The path of `heron` as the launcher entry takes it (the Desktop Entry Specification). In
+  # Exec: in double quotes when it holds a character the specification reserves, a space among
+  # them, with `"`, `` ` ``, `$` and `\` escaped inside them; then `\` escaped once more, as in
+  # any value, and `%` written `%%`. TryExec takes it unquoted, with only `\` escaped. Put in
+  # place without sed, which would read `&`, `|` and `\` in the path as its own.
+  program=$bin/heron
+  slash="\\"
+  exec_path=$program
+  case $program in
+    *[[:space:]\"\'\\\<\>~\|\&\;\$\*\?\#\(\)\`]*)
+      for special in "$slash" '"' '`' '$'; do
+        exec_path=${exec_path//"$special"/"$slash$special"}
+      done
+      exec_path="\"$exec_path\""
+      ;;
   esac
-  printf '%s\n' "$line"
-done < dashboard/assets/heron.desktop > "$data/applications/heron.desktop"
+  exec_path=${exec_path//"$slash"/"$slash$slash"}
+  exec_path=${exec_path//"%"/"%%"}
+  try_exec=${program//"$slash"/"$slash$slash"}
+  while IFS= read -r line; do
+    case $line in
+      Exec=@BIN@*) line="Exec=$exec_path${line#Exec=@BIN@}" ;;
+      TryExec=@BIN@*) line="TryExec=$try_exec${line#TryExec=@BIN@}" ;;
+    esac
+    printf '%s\n' "$line"
+  done < dashboard/assets/heron.desktop > "$data/applications/heron.desktop"
+}
+
+mkdir -p "$units"
+if $window; then
+  install_window
+fi
 
 if $sandboxes; then
   cargo install --root "$root" --path server --locked
@@ -109,7 +131,9 @@ if $sandboxes; then
 fi
 
 systemctl --user daemon-reload
-systemctl --user enable --now heron-sample.timer
+if $window; then
+  systemctl --user enable --now heron-sample.timer
+fi
 if $sandboxes; then
   systemctl --user enable --now heron-reap.timer
   # Started again, so that it runs the program just installed.
@@ -118,13 +142,32 @@ if $sandboxes; then
 fi
 
 echo
-echo "Installed the window: \"Heron\" in the launcher, or $bin/heron"
-echo "How busy this PC is gets written down every minute, for the panel's longer spans."
+if $window; then
+  echo "Installed the window: \"Heron\" in the launcher, or $bin/heron"
+  echo "How busy this PC is gets written down every minute, for the panel's longer spans."
+fi
 if $sandboxes; then
   echo "Installed the sandbox server $bin/heron-server; expired sandboxes are checked every minute."
   echo "Heron's site filter runs as heron-proxy. Incus must be prepared once: sudo bash ./setup-incus.sh"
 else
   echo "For sandboxes for AI agents: ./install.sh --sandboxes (needs Incus; see setup-incus.sh)."
+fi
+# Questions are shown and answered in the window. Without it a call that a rule says to ask
+# about waits its time out and is refused, so the user is told how to decide ahead.
+if ! $window && [[ ! -e "$data/applications/heron.desktop" ]]; then
+  rules=${XDG_CONFIG_HOME:-$HOME/.config}/heron/rules.toml
+  echo
+  echo "The window was not installed (for it too: ./install.sh --sandboxes). Without it nothing"
+  echo "shows an agent's question: what a rule says to \"ask\" about waits 10 minutes (wait_minutes"
+  echo "in the rules) and is then refused. By default that is the whole internet for a sandbox, a"
+  echo "site that is not on your list, and another agent's sandbox. To decide ahead, change each"
+  echo "\"ask\" in the rules to \"allow\" or \"deny\" (\"blocked\" takes only \"deny\"; the README's"
+  echo "\"Only the sandboxes\" says more):"
+  if [[ -e $rules ]]; then
+    echo "  $rules"
+  else
+    echo "  mkdir -p \"${rules%/*}\" && cp core/src/rules.default.toml \"$rules\""
+  fi
 fi
 # Without lingering, systemd stops a user's services when they log out and starts them at the
 # next login, also after a restart: the timer that deletes sandboxes past their time and the site

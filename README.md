@@ -51,13 +51,25 @@ The pictures are drawn from made-up agents and containers.
 
 ## Set it up
 
+Heron is two programs, the window (`heron`) and the sandbox server (`heron-server`). Each works
+without the other. Choose what you want:
+
+| You want | Install it with | It needs |
+| --- | --- | --- |
+| **The window**: agents, containers, this PC, History and Studio | `./install.sh` | A Wayland desktop with Vulkan |
+| **The window and sandboxes for agents** | `sudo bash ./setup-incus.sh` once, then `./install.sh --sandboxes` | That, and Incus |
+| **Only the sandboxes**, without the window | `sudo bash ./setup-incus.sh` once, then `./install.sh --sandboxes-only` | Incus, and no desktop at all |
+
+All three are built from this one repository, and the sections below take them in that order.
+
 ### What it needs
 
 - **Linux with a systemd user session.** `install.sh` sets up its timers and services with
   `systemctl --user`.
-- **A Wayland desktop.** Heron is built for niri and Hyprland and has no X11 support.
-- **A graphics driver with Vulkan.** The window is drawn with Vulkan only.
 - **Rust 1.90 or newer** to build it ([rustup.rs](https://rustup.rs)) and a C compiler (`gcc`).
+- **For the window, a Wayland desktop.** Heron is built for niri and Hyprland and has no X11
+  support.
+- **For the window, a graphics driver with Vulkan.** The window is drawn with Vulkan only.
 - **NVIDIA cards only, for graphics card readings.** They come from `nvidia-smi`. With another
   card, or none, the rest works and the window says why the cards are missing.
 
@@ -136,8 +148,40 @@ For another agent, add an MCP server of type `stdio` whose command is
 long timeout (about an hour): a command can run that long, and some calls wait while you answer
 in Heron's window.
 
+### Only the sandboxes, without the window
+
+```sh
+sudo bash ./setup-incus.sh      # once; then log out and back in
+./install.sh --sandboxes-only
+```
+
+This builds and installs `heron-server` alone, with its timer and site filter: under half of
+the packages the window needs, none of them for graphics, so it suits a PC without a desktop.
+Give your agent the server as above. `./install.sh` again later updates just the server;
+`./install.sh --sandboxes` adds the window.
+
+**Decide ahead what would be asked.** Heron's window is where a question is shown and answered.
+Without it, a call that a rule says to `"ask"` about makes the agent wait 10 minutes and is then
+refused. By default three things ask: a sandbox with the whole internet (`internet`), a new
+sandbox that names a site not on your list (`new_sites`), and an agent using a sandbox another
+one made (`made_by_another`, in the `[sandboxes]` table at the end of the rules file, which is
+commented out: take the leading `#` off the `[sandboxes]` and `made_by_another` lines). Write
+the rules out once, unless the file is there already, and set each of the three to `"allow"`
+or `"deny"`. Set `blocked` to `"deny"`, the only other value it takes: a running sandbox that
+tries a site it was not given is blocked at once either way, and `"ask"` only adds a question
+that nothing can answer.
+
+```sh
+mkdir -p ~/.config/heron
+[ -e ~/.config/heron/rules.toml ] || cp core/src/rules.default.toml ~/.config/heron/rules.toml
+```
+
+The server reads that file again whenever it changes; there is nothing to restart.
+
 ### Limits you should know
 
+- **Without the window, nothing shows a question.** A call that a rule says to ask about is
+  refused after its wait. "Only the sandboxes" above says which rules to set.
 - **Snapshots take disk space that no limit counts.** A sandbox may have 5 snapshots (set by
   `max_per_sandbox` under `[snapshots]` in `config.toml`), but the space they keep counts toward
   no limit, so an agent that rewrites its disk between snapshots can fill the storage pool all
