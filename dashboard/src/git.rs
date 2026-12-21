@@ -714,11 +714,15 @@ impl Project {
 /// git folder, nor those of a submodule, so a filter or driver its attributes pick runs only
 /// when the user set it up in their own settings (as git-lfs is). It holds Heron's few
 /// settings, the commit the project's `HEAD` names, a copy of its ignore patterns, attributes
-/// and list of shallow commits, and an index of its own. It is made in Heron's own folder of
-/// passing files (`rooms`), only the user may enter it, under a name no one can guess, and it
-/// goes on drop.
+/// and list of shallow commits, an index of its own, and a store of its own for the objects git
+/// makes in it, which reads the project's as well. It is made in Heron's own folder of passing
+/// files (`rooms`), only the user may enter it, under a name no one can guess, and it goes on
+/// drop, with all git wrote in it.
 pub struct Room {
     folder: PathBuf,
+    /// Where git writes the objects it makes: the room's own store, or the project's
+    /// (`Room::work_kept`).
+    objects: PathBuf,
     top: PathBuf,
     /// The project's shared git folder, whose objects the room reads.
     common: PathBuf,
@@ -754,6 +758,7 @@ impl Room {
             .split(|&byte| byte == 0)
             .any(|entry| entry == b"extensions.objectformat\nsha256");
         let room = Self {
+            objects: folder.join("objects"),
             folder,
             top: project.top.clone(),
             common: project.common.clone(),
@@ -764,6 +769,10 @@ impl Room {
         room.write("config", &settings(&kept, &project.common))?;
         fs::create_dir(room.folder.join("refs"))?;
         fs::create_dir(room.folder.join("info"))?;
+        // A file rather than `GIT_ALTERNATE_OBJECT_DIRECTORIES`, so no character of the path
+        // can split it; git follows the project's own alternates from there.
+        fs::create_dir_all(room.folder.join("objects/info"))?;
+        room.write("objects/info/alternates", &alternate(&project.common.join("objects")))?;
         for name in ["info/exclude", "info/attributes", "shallow"] {
             if let Some(bytes) = read_small(&project.common.join(name)) {
                 room.write(name, &bytes)?;
@@ -789,7 +798,8 @@ impl Room {
         command
             .env("GIT_DIR", &self.folder)
             .env("GIT_WORK_TREE", &self.top)
-            .env("GIT_OBJECT_DIRECTORY", self.common.join("objects"))
+            .env("GIT_OBJECT_DIRECTORY", &self.objects)
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .env_remove("GIT_COMMON_DIR")
             .env_remove("GIT_INDEX_FILE");
         command
@@ -830,6 +840,16 @@ impl Room {
     /// non-ignored file, but what is inside a submodule (see `add_all`).
     pub fn work(project: &Project) -> Result<Self> {
         let room = Self::indexed(project)?;
+        room.add_all()?;
+        Ok(room)
+    }
+
+    /// `work`, but every object git makes in it goes into the project's own store: for what must
+    /// outlive the room, as a start snapshot does. Anything else writes into the room's own.
+    pub fn work_kept(project: &Project) -> Result<Self> {
+        let mut room = Self::open(project)?;
+        room.objects = project.common.join("objects");
+        room.copy_index()?;
         room.add_all()?;
         Ok(room)
     }
@@ -951,6 +971,21 @@ fn settings(kept: &[u8], common: &Path) -> Vec<u8> {
         core.extend_from_slice(format!("[hook \"{event}\"]\n\tenabled = false\n").as_bytes());
     }
     core
+}
+
+/// The line of an `info/alternates` file that names the store at `path`, quoted as C quotes a
+/// string: a line end, a quote or any other byte in it then reads back as it is.
+fn alternate(path: &Path) -> Vec<u8> {
+    let mut line = b"\"".to_vec();
+    for &byte in path.as_os_str().as_bytes() {
+        match byte {
+            b'"' | b'\\' => line.extend_from_slice(&[b'\\', byte]),
+            b' '..=b'~' => line.push(byte),
+            _ => line.extend_from_slice(format!("\\{byte:03o}").as_bytes()),
+        }
+    }
+    line.extend_from_slice(b"\"\n");
+    line
 }
 
 /// `bytes` without the line end git writes after a name.

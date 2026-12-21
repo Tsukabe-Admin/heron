@@ -470,9 +470,14 @@ impl App {
                 };
                 let (since, to) = (changed.since.clone(), changed.back());
                 let (item, path, undoer) = (item_id.clone(), file.path.clone(), self.undoer);
+                let copied = changed.copy.as_ref().map_or_else(Vec::new, |copy| copy.copied.clone());
                 self.changes_page.note = Some(format!("Putting back {path}…"));
                 Task::perform(
-                    background(move || undoer(&since, &file).map_err(|error| format!("{error:#}"))),
+                    background(move || {
+                        changes::came_with_the_copy(&copied, &file)
+                            .and_then(|()| undoer(&since, &file))
+                            .map_err(|error| format!("{error:#}"))
+                    }),
                     move |result| Message::Changes(Act::Undone { item, path, to, result }),
                 )
             }
@@ -848,7 +853,11 @@ impl App {
         let mut head = row![typed(&file.path, ON_VIEW).wrapping(Wrapping::WordOrGlyph).width(Fill),]
             .spacing(look::S12)
             .align_y(Center);
-        if !matches!(active_since, Since::Commit { .. }) {
+        // Since the last commit, a new file may be yours as well as the agent's: Undo, which
+        // would delete it, refuses it.
+        let not_undone =
+            matches!(active_since, Since::LastCommit { .. }) && matches!(file.status, Status::Added | Status::Renamed);
+        if !matches!(active_since, Since::Commit { .. }) && !not_undone {
             head = head.push(press(
                 "Undo this file",
                 Press::Plain,
@@ -856,6 +865,15 @@ impl App {
             ));
         }
         col = col.push(head);
+        if not_undone {
+            col = col.push(
+                fact(
+                    "Heron does not undo this file: it is not in the last commit, and Heron cannot tell whether you or the agent made it.",
+                    ON_VIEW_SOFT,
+                )
+                .wrapping(Wrapping::Word),
+            );
+        }
 
         // Ask-first confirmation for Undo, in words of what it really puts back.
         if let Some(undoing) = &self.changes_page.undoing
@@ -1254,6 +1272,53 @@ mod tests {
                 ..
             } if s == &sha && path == "commit_only.txt"
         )));
+    }
+
+    /// Since the last commit, a new file is not offered for Undo, which would refuse it: the
+    /// page says why. A changed file still is.
+    #[test]
+    fn a_new_file_since_the_last_commit_is_not_offered_for_undo() {
+        let repo = TempRepo::new();
+        let agent = worker_item("c3", &repo.0);
+        let mut app = App::new(Some(Open::Changes(agent.id.clone())), Mode::LightGrey);
+        app.changes_page.enter(&agent.id);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent],
+            ..Sight::default()
+        })));
+        let want = Want::Changed {
+            worker_id: Some("c3".to_owned()),
+            folder: repo.0.display().to_string(),
+            session_file: None,
+        };
+        let file = |path: &str, status| FileSum {
+            path: path.to_owned(),
+            old_path: None,
+            status,
+            added: Some(1),
+            removed: Some(0),
+            its_own: true,
+        };
+        let _ = app.update(Message::View((
+            want,
+            Seen::Changed(Box::new(Changed {
+                since: Since::LastCommit { folder: repo.0.clone() },
+                copy: None,
+                summary: Summary {
+                    files: vec![file("made.rs", Status::Added), file("lib.rs", Status::Changed)],
+                    ..Summary::default()
+                },
+                problem: None,
+            })),
+        )));
+        let _ = app.update(Message::Changes(Act::PickFile("made.rs".to_owned())));
+        assert!(!shows(&app, "Undo this file"));
+        assert!(shows(
+            &app,
+            "Heron does not undo this file: it is not in the last commit, and Heron cannot tell whether you or the agent made it."
+        ));
+        let _ = app.update(Message::Changes(Act::PickFile("lib.rs".to_owned())));
+        assert!(shows(&app, "Undo this file"));
     }
 
     #[test]

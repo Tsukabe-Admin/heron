@@ -16,7 +16,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use crate::{git, sources::omp};
@@ -214,27 +214,123 @@ fn others(folder: &Path) -> anyhow::Error {
 /// or `git status`, so changes made by an agent running without a copy can be diffed from start.
 pub fn snapshot(folder: &Path, id: &str) -> Result<String> {
     let project = project(folder)?;
-    let room = git::Room::work(&project)?;
+    // Its objects go into the project's own store: the snapshot must outlive the room.
+    let room = git::Room::work_kept(&project)?;
     let tree = room.text(&["write-tree"])?;
     let head = project.head();
-    let msg = format!("Heron: before agent {id}");
+    let mut msg = format!("Heron: before agent {id}\n\n").into_bytes();
+    msg.extend(ignored_then(&room)?);
     let mut args = vec!["commit-tree", "--no-gpg-sign"];
     if let Some(parent) = &head {
         args.extend(["-p", parent.as_str()]);
     }
-    args.extend(["-m", &msg, &tree]);
+    // The message comes on stdin: it may be longer than one argument may be.
+    args.push(&tree);
     let identity = [
         ("GIT_AUTHOR_NAME", "Heron"),
         ("GIT_AUTHOR_EMAIL", "heron@localhost"),
         ("GIT_COMMITTER_NAME", "Heron"),
         ("GIT_COMMITTER_EMAIL", "heron@localhost"),
     ];
-    let sha = String::from_utf8_lossy(&room.run_env(&args, &identity, None)?)
+    let sha = String::from_utf8_lossy(&room.run_env(&args, &identity, Some(&msg))?)
         .trim()
         .to_owned();
     let refname = format!("refs/heron/{id}");
     project.run(&["update-ref", &refname, &sha])?;
     Ok(sha)
+}
+
+/// Most bytes of names of ignored files a start snapshot notes: past them it notes only that
+/// there were too many, and Undo then deletes no file new since.
+const MAX_IGNORED: usize = 256 * 1024;
+
+/// The line of a start snapshot's message that its notes on ignored files follow: `listed`,
+/// then one name a line in hex, or `too many`.
+const IGNORED: &str = "Heron-ignored:";
+
+/// The lines of a start snapshot's message that name the files and folders git ignored then,
+/// read in `room`: its tree lacks them, so they would look new to Undo.
+fn ignored_then(room: &git::Room) -> Result<Vec<u8>> {
+    let listed = room.run_capped(
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ],
+        MAX_IGNORED,
+    )?;
+    if listed.len() >= MAX_IGNORED {
+        return Ok(format!("{IGNORED} too many\n").into_bytes());
+    }
+    let mut names: Vec<&[u8]> = listed
+        .split(|&byte| byte == 0)
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort_unstable();
+    let mut lines = format!("{IGNORED} listed\n").into_bytes();
+    for (at, name) in names.iter().enumerate() {
+        // `--directory` also names a folder that is not ignored but holds only ignored files,
+        // and then lists those files too: only a folder ignored whole stands for all in it.
+        if name.ends_with(b"/") && names.get(at + 1).is_some_and(|next| next.starts_with(name)) {
+            continue;
+        }
+        for &byte in *name {
+            lines.extend_from_slice(&[HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]);
+        }
+        lines.push(b'\n');
+    }
+    Ok(lines)
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// What a start commit says about files that were there then but are not in it.
+enum Before {
+    /// It is where an agent's copy started: the copy was made then, with no file of the user's.
+    Copy,
+    /// A snapshot that names the files git ignored then.
+    Ignored(Vec<Vec<u8>>),
+    /// A snapshot that does not: made by an older Heron, or with too many to name.
+    Unknown,
+}
+
+/// What `commit`, the start of an agent that runs in `project`, says about the files git
+/// ignored when it started.
+fn ignored_before(project: &git::Project, commit: &str) -> Result<Before> {
+    let raw = project.run(&["cat-file", "commit", commit])?;
+    let Some(end) = raw.windows(2).position(|pair| pair == b"\n\n") else {
+        return Ok(Before::Unknown);
+    };
+    let (head, message) = (&raw[..end], &raw[end + 2..]);
+    let by_heron = head
+        .split(|&byte| byte == b'\n')
+        .any(|line| line.starts_with(b"committer Heron <heron@localhost> "));
+    if !by_heron || !message.starts_with(b"Heron: before agent ") {
+        return Ok(Before::Copy);
+    }
+    let mut lines = message.split(|&byte| byte == b'\n');
+    if !lines.any(|line| line == format!("{IGNORED} listed").as_bytes()) {
+        return Ok(Before::Unknown);
+    }
+    let mut names = Vec::new();
+    for line in lines.filter(|line| !line.is_empty()) {
+        let digit = |byte: &u8| HEX.iter().position(|hex| hex == byte);
+        let name: Option<Vec<u8>> = line
+            .chunks(2)
+            .map(|pair| match pair {
+                [high, low] => Some(((digit(high)? << 4) | digit(low)?) as u8),
+                _ => None,
+            })
+            .collect();
+        let Some(name) = name else {
+            return Ok(Before::Unknown);
+        };
+        names.push(name);
+    }
+    Ok(Before::Ignored(names))
 }
 
 /// Removes the start snapshot ref for agent `id`, if present.
@@ -429,10 +525,20 @@ pub fn diff(since: &Since, path: &str, old_path: Option<&str>, max_lines: usize)
     Ok(parse_unified(&String::from_utf8_lossy(&raw), path, max_lines))
 }
 
-/// The folder that holds `path` in the project at `top`, and the name in it; no folder when it
-/// is not there. Opened without following a link on the way: an agent can swap a folder of its
-/// project for a link to one of the user's after the page was read.
-fn beneath<'a>(top: &Path, path: &'a str) -> Result<(Option<OwnedFd>, &'a OsStr)> {
+/// What `beneath` finds on the way to a name.
+enum Way {
+    /// The folder that holds it.
+    Open(OwnedFd),
+    /// A folder on the way is not there.
+    Missing,
+    /// A folder on the way is a file now.
+    Blocked,
+}
+
+/// The folder that holds `path` in the project at `top`, and the name in it. Opened without
+/// following a link on the way: an agent can swap a folder of its project for a link to one of
+/// the user's after the page was read.
+fn beneath<'a>(top: &Path, path: &'a str) -> Result<(Way, &'a OsStr)> {
     let rel = Path::new(path);
     // Git lists plain names; one with `..` in it or a `/` first would lead out of the project.
     let plain = rel.components().all(|part| matches!(part, Component::Normal(_)));
@@ -441,7 +547,7 @@ fn beneath<'a>(top: &Path, path: &'a str) -> Result<(Option<OwnedFd>, &'a OsStr)
     };
     let top = OwnedFd::from(fs::File::open(top).with_context(|| format!("could not open {}", top.display()))?);
     let Some(parent) = rel.parent().filter(|parent| !parent.as_os_str().is_empty()) else {
-        return Ok((Some(top), name));
+        return Ok((Way::Open(top), name));
     };
     let parent = CString::new(parent.as_os_str().as_bytes())?;
     // SAFETY: an all-zero `open_how` is a valid value of a plain C struct.
@@ -461,7 +567,8 @@ fn beneath<'a>(top: &Path, path: &'a str) -> Result<(Option<OwnedFd>, &'a OsStr)
     if fd < 0 {
         let error = io::Error::last_os_error();
         return match error.raw_os_error() {
-            Some(libc::ENOENT | libc::ENOTDIR) => Ok((None, name)),
+            Some(libc::ENOENT) => Ok((Way::Missing, name)),
+            Some(libc::ENOTDIR) => Ok((Way::Blocked, name)),
             Some(libc::ELOOP) => {
                 bail!(
                     "A folder on the way to {path} is a link, so Heron will not undo it: it could lead out of the project."
@@ -471,21 +578,143 @@ fn beneath<'a>(top: &Path, path: &'a str) -> Result<(Option<OwnedFd>, &'a OsStr)
         };
     }
     // SAFETY: openat2 has just returned this descriptor, and nothing else owns it.
-    Ok((Some(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }), name))
+    Ok((Way::Open(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }), name))
 }
 
-/// Deletes `path` in the project at `top` when it is there, through no link on the way.
-fn remove_beneath(top: &Path, path: &str) -> Result<()> {
-    let (Some(folder), name) = beneath(top, path)? else {
+/// What is at a name in the project now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum There {
+    Nothing,
+    Folder,
+    /// A file or a link.
+    File,
+    /// A folder on the way to it is a file now.
+    UnderFile,
+}
+
+/// What is at `path` in the project at `top`, looked at through no link on the way.
+fn what_is_at(top: &Path, path: &str) -> Result<There> {
+    let (folder, name) = match beneath(top, path)? {
+        (Way::Open(folder), name) => (folder, name),
+        (Way::Missing, _) => return Ok(There::Nothing),
+        (Way::Blocked, _) => return Ok(There::UnderFile),
+    };
+    let name = CString::new(name.as_bytes())?;
+    // SAFETY: an all-zero `stat` is a valid value of a plain C struct.
+    let mut about: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: the folder, the name and `about` live for the whole call.
+    if unsafe { libc::fstatat(folder.as_raw_fd(), name.as_ptr(), &mut about, libc::AT_SYMLINK_NOFOLLOW) } == -1 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            return Ok(There::Nothing);
+        }
+        return Err(error).with_context(|| format!("could not look at {path}"));
+    }
+    Ok(match about.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => There::Folder,
+        _ => There::File,
+    })
+}
+
+/// Deletes `path` in the project at `top` when it is there, through no link on the way: a file
+/// or a link, or with `libc::AT_REMOVEDIR` an empty folder.
+fn remove_beneath(top: &Path, path: &str, flags: libc::c_int) -> Result<()> {
+    let (Way::Open(folder), name) = beneath(top, path)? else {
         return Ok(());
     };
     let name = CString::new(name.as_bytes())?;
     // SAFETY: the folder and the name live for the whole call.
-    if unsafe { libc::unlinkat(folder.as_raw_fd(), name.as_ptr(), 0) } == -1 {
+    if unsafe { libc::unlinkat(folder.as_raw_fd(), name.as_ptr(), flags) } == -1 {
         let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::NotFound {
-            return Err(error).with_context(|| format!("could not delete {path}"));
+        match error.raw_os_error() {
+            Some(libc::ENOENT) => {}
+            Some(libc::ENOTEMPTY | libc::EEXIST) => bail!(
+                "{path} is a folder now, with files in it, so Heron will not put the file back over them: undo or move them first."
+            ),
+            _ => return Err(error).with_context(|| format!("could not delete {path}")),
         }
+    }
+    Ok(())
+}
+
+/// Refuses unless the file at `path`, which Undo would delete, is known to be new since `since`
+/// began: one that was there before cannot be got back.
+fn may_delete(project: &git::Project, since: &Since, path: &str) -> Result<()> {
+    match what_is_at(&project.top, path)? {
+        There::Nothing | There::UnderFile => return Ok(()),
+        There::Folder => bail!("{path} is a folder now, so Heron will not delete it."),
+        There::File => {}
+    }
+    let Since::Start { commit, .. } = since else {
+        bail!(
+            "{path} is not in the last commit, and Heron cannot tell whether you or the agent made it, so it will not delete it: delete it yourself if it is the agent's."
+        );
+    };
+    match ignored_before(project, commit)? {
+        Before::Copy => Ok(()),
+        Before::Unknown => bail!(
+            "Heron did not note which files git ignored when the agent started, so it cannot tell whether {path} was there before, and will not delete it: delete it yourself if it is the agent's."
+        ),
+        Before::Ignored(names) => {
+            ensure!(
+                !names.iter().any(|name| name == path.as_bytes()),
+                "{path} was there before the agent started, as a file git ignored, so Heron will not delete it: it could not be got back."
+            );
+            // Only the folder was noted then, not what was in it.
+            if let Some(folder) = names
+                .iter()
+                .find(|name| name.ends_with(b"/") && path.as_bytes().starts_with(name))
+            {
+                bail!(
+                    "{path} is in {}, a folder git ignored when the agent started, so Heron cannot tell whether it was there before, and will not delete it: delete it yourself if it is the agent's.",
+                    String::from_utf8_lossy(folder)
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Refuses to undo `file` in an agent's copy when that would delete something `copied` into it
+/// from the user's folder before the agent started: ignored files, and whole build folders.
+pub fn came_with_the_copy(copied: &[String], file: &FileSum) -> Result<()> {
+    if !matches!(file.status, Status::Added | Status::Renamed) {
+        return Ok(());
+    }
+    let path = Path::new(&file.path);
+    if let Some(came) = copied.iter().find(|came| path.starts_with(came)) {
+        ensure!(
+            path != Path::new(came),
+            "{} was copied in from your folder before the agent started, so Heron will not delete it.",
+            file.path
+        );
+        bail!(
+            "{} is in {came}, which was copied in from your folder before the agent started, so Heron cannot tell whether it came with it, and will not delete it: delete it yourself if it is the agent's.",
+            file.path
+        );
+    }
+    Ok(())
+}
+
+/// Refuses when the filter `path` goes through is one Undo would run otherwise than git itself
+/// does: the room it puts files back in runs only the filters of the user's own settings, so
+/// one this project's settings set up (git-crypt, git-annex, `git lfs install --local`) would
+/// leave the stored form in the file. A filter no settings define runs nowhere, as in git.
+fn filtered_as_git_does(project: &git::Project, room: &git::Room, path: &str) -> Result<()> {
+    // `<path>\0filter\0<value>\0`
+    let said = room.run(&["check-attr", "-z", "filter", "--", path])?;
+    let value = said.split(|&byte| byte == 0).nth(2).unwrap_or_default();
+    if matches!(value, b"" | b"unspecified" | b"unset" | b"set") {
+        return Ok(());
+    }
+    let name = String::from_utf8_lossy(value);
+    for program in ["smudge", "process"] {
+        let key = format!("filter.{name}.{program}");
+        let get = ["config", "--default=", "--get", key.as_str()];
+        ensure!(
+            project.run(&get)? == room.run(&get)?,
+            "{path} goes through the filter {name} that this project's own git settings set up, which Heron does not run, so it will not put it back: put it back with git yourself."
+        );
     }
     Ok(())
 }
@@ -505,30 +734,59 @@ pub fn undo(since: &Since, file: &FileSum) -> Result<String> {
         .into_iter()
         .flatten()
     {
+        // Git named it with bytes that are not UTF-8, read with stand-ins: it could name
+        // another file.
+        ensure!(
+            !path.contains(char::REPLACEMENT_CHARACTER),
+            "{path} has a name Heron cannot read exactly, so it will not undo it: undo it with git yourself."
+        );
         beneath(repo_top, path)?;
+    }
+    // The name Undo deletes, and the one it writes from `base`.
+    let (gone, back) = match file.status {
+        Status::Added => (Some(file.path.as_str()), None),
+        Status::Changed | Status::Deleted => (None, Some(file.path.as_str())),
+        Status::Renamed => {
+            let old = file.old_path.as_deref().unwrap_or(&file.path);
+            ((file.path != old).then_some(file.path.as_str()), Some(old))
+        }
+    };
+    if let Some(gone) = gone {
+        may_delete(&project, since, gone)?;
     }
     // Put back with the user's own filters only. Unstaged from the project's own index with
     // `-f`: no file is read then, so none of the project's filters runs.
     let room = git::Room::indexed(&project)?;
-    let unstage = ["rm", "-q", "--cached", "-f", "--ignore-unmatch", "--", &file.path];
-    match file.status {
-        Status::Added => {
-            remove_beneath(repo_top, &file.path)?;
-            let _ = project.run(&unstage);
+    let mut folder_there = false;
+    if let Some(back) = back {
+        // Git would delete whatever stands where the file goes, a whole folder too.
+        match what_is_at(repo_top, back)? {
+            There::UnderFile => bail!(
+                "A folder on the way to {back} is a file now, so Heron will not put it back: that file would be lost. Undo that file first."
+            ),
+            There::File if file.status == Status::Renamed => bail!(
+                "{back} is there again as another file, so Heron will not put {} back over it: move that file away first.",
+                file.path
+            ),
+            There::Folder => folder_there = true,
+            There::Nothing | There::File => {}
         }
-        Status::Changed | Status::Deleted => {
-            room.run(&["restore", &format!("--source={base}"), "--worktree", "--", &file.path])
-                .with_context(|| format!("could not put back {}", file.path))?;
+        filtered_as_git_does(&project, &room, back)?;
+    }
+    if let Some(back) = back {
+        // Only an empty folder goes: one with files in it is refused there.
+        if folder_there {
+            remove_beneath(repo_top, back, libc::AT_REMOVEDIR)?;
         }
-        Status::Renamed => {
-            let old = file.old_path.as_deref().unwrap_or(&file.path);
-            room.run(&["restore", &format!("--source={base}"), "--worktree", "--", old])
-                .with_context(|| format!("could not put back {old}"))?;
-            if file.path != old {
-                remove_beneath(repo_top, &file.path)?;
-            }
-            let _ = project.run(&unstage);
-        }
+        room.run(&["restore", &format!("--source={base}"), "--worktree", "--", back])
+            .with_context(|| format!("could not put back {back}"))?;
+    }
+    if let Some(gone) = gone {
+        remove_beneath(repo_top, gone, 0)?;
+    }
+    if matches!(file.status, Status::Added | Status::Renamed) {
+        let unstage = ["rm", "-q", "--cached", "-f", "--ignore-unmatch", "--", &file.path];
+        let _ = project.run(&unstage);
     }
     Ok(format!("Put back {}.", file.path))
 }
@@ -1132,13 +1390,17 @@ mod tests {
         }
         git::run(&repo, &["add", "-A"]).unwrap();
         git::run(&repo, &["commit", "-q", "-m", "pages"]).unwrap();
+        let base = snapshot(&repo, "literal1").unwrap();
         fs::write(repo.join("app/[id]/page.tsx"), "agent\n").unwrap();
         fs::write(repo.join("app/i/page.tsx"), "yours\n").unwrap();
         fs::write(repo.join("app/[id]/extra.tsx"), "agent's new file\n").unwrap();
         fs::write(repo.join("app/i/extra.tsx"), "your new file\n").unwrap();
         git::run(&repo, &["add", "app/i/extra.tsx"]).unwrap();
 
-        let since = Since::LastCommit { folder: repo.clone() };
+        let since = Since::Start {
+            folder: repo.clone(),
+            commit: base,
+        };
         let sum = summary(&since, None, None).unwrap();
         let file = |path: &str| sum.files.iter().find(|f| f.path == path).unwrap().clone();
         let d = diff(&since, "app/[id]/page.tsx", None, DEFAULT_CAP).unwrap();
@@ -1202,10 +1464,14 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let repo = init_repo("dangling-symlink");
+        let base = snapshot(&repo, "dangling1").unwrap();
         // 1. Added dangling symlink
         let added_link = repo.join("dangling.lnk");
         symlink("nonexistent-target", &added_link).unwrap();
-        let since = Since::LastCommit { folder: repo.clone() };
+        let since = Since::Start {
+            folder: repo.clone(),
+            commit: base,
+        };
         let sum = summary(&since, None, None).unwrap();
         let added = sum.files.iter().find(|f| f.path == "dangling.lnk").unwrap();
         assert_eq!(added.status, Status::Added);
@@ -1229,6 +1495,315 @@ mod tests {
         assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// The listed names and statuses of `since`'s changes.
+    fn listed(since: &Since) -> Vec<(String, Status)> {
+        let sum = summary(since, None, None).unwrap();
+        sum.files.into_iter().map(|file| (file.path, file.status)).collect()
+    }
+
+    /// The one listed change at `path`.
+    fn listed_file(since: &Since, path: &str) -> FileSum {
+        let sum = summary(since, None, None).unwrap();
+        sum.files.into_iter().find(|file| file.path == path).unwrap()
+    }
+
+    /// A file git ignored when the agent started was there before it: once the agent stops
+    /// ignoring it, it looks new, yet Undo does not delete it. Neither does it delete a new file
+    /// when it cannot tell: under a snapshot that did not note what git ignored, or since the
+    /// last commit, where your own new files are listed too.
+    #[test]
+    fn undo_keeps_a_file_that_was_there_ignored_before_the_agent_started() {
+        let repo = init_repo("ignored-before");
+        fs::write(repo.join(".gitignore"), ".env\nnode_modules/\n").unwrap();
+        git::run(&repo, &["add", ".gitignore"]).unwrap();
+        git::run(&repo, &["commit", "-q", "-m", "ignore"]).unwrap();
+        fs::write(repo.join(".env"), "SECRET=mine\n").unwrap();
+        fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+        fs::write(repo.join("node_modules/pkg/index.js"), "yours\n").unwrap();
+        let base = snapshot(&repo, "ignored1").unwrap();
+        // The agent stops ignoring them, and makes a file of its own.
+        fs::write(repo.join(".gitignore"), "").unwrap();
+        fs::write(repo.join("made.txt"), "the agent's\n").unwrap();
+
+        let since = Since::Start {
+            folder: repo.clone(),
+            commit: base,
+        };
+        let env = listed_file(&since, ".env");
+        assert_eq!((env.status, env.its_own), (Status::Added, true));
+        let error = format!("{:#}", undo(&since, &env).unwrap_err());
+        assert!(error.contains("was there before the agent started"), "{error}");
+        assert_eq!(fs::read_to_string(repo.join(".env")).unwrap(), "SECRET=mine\n");
+        let module = listed_file(&since, "node_modules/pkg/index.js");
+        let error = format!("{:#}", undo(&since, &module).unwrap_err());
+        assert!(
+            error.contains("is in node_modules/, a folder git ignored when the agent started"),
+            "{error}"
+        );
+        assert!(repo.join("node_modules/pkg/index.js").exists());
+        undo(&since, &listed_file(&since, "made.txt")).unwrap();
+        assert!(!repo.join("made.txt").exists());
+
+        // A snapshot an older Heron took, with no note of what git ignored.
+        let tree = git::text(&repo, &["rev-parse", &format!("{}^{{tree}}", since_commit(&since))]).unwrap();
+        let identity = [
+            ("GIT_COMMITTER_NAME", "Heron"),
+            ("GIT_COMMITTER_EMAIL", "heron@localhost"),
+        ];
+        let old = git::run_env(
+            &repo,
+            &["commit-tree", "-m", "Heron: before agent old1", &tree],
+            &identity,
+            None,
+        )
+        .unwrap();
+        let old = Since::Start {
+            folder: repo.clone(),
+            commit: String::from_utf8(old).unwrap().trim().to_owned(),
+        };
+        fs::write(repo.join("made.txt"), "the agent's\n").unwrap();
+        let error = format!("{:#}", undo(&old, &listed_file(&old, "made.txt")).unwrap_err());
+        assert!(error.contains("did not note"), "{error}");
+        assert!(repo.join("made.txt").exists());
+
+        let last = Since::LastCommit { folder: repo.clone() };
+        let error = format!("{:#}", undo(&last, &listed_file(&last, "made.txt")).unwrap_err());
+        assert!(error.contains("not in the last commit"), "{error}");
+        assert!(repo.join("made.txt").exists());
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    fn since_commit(since: &Since) -> &str {
+        match since {
+            Since::Start { commit, .. } => commit,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Putting back a file where a folder stands now would delete the folder and all in it, and
+    /// putting one back under a folder that is a file now would delete that file: Undo refuses
+    /// both, and a renamed file put back over another file at its old name. An empty folder
+    /// goes, and a link where the file was is replaced, its target left alone.
+    #[test]
+    fn undo_puts_no_file_back_over_a_folder_or_another_file() {
+        use std::os::unix::fs::symlink;
+
+        let repo = init_repo("in-the-way");
+        fs::create_dir_all(repo.join("d")).unwrap();
+        for (name, text) in [
+            ("foo", "foo\n"),
+            ("d/x.txt", "x\n"),
+            ("c.txt", "c\n"),
+            (".gitignore", "*.log\n"),
+        ] {
+            fs::write(repo.join(name), text).unwrap();
+        }
+        git::run(&repo, &["add", "-A"]).unwrap();
+        git::run(&repo, &["commit", "-q", "-m", "files"]).unwrap();
+        fs::write(repo.join("r.txt"), "renamed\n").unwrap();
+        let base = snapshot(&repo, "inway1").unwrap();
+        let since = Since::Start {
+            folder: repo.clone(),
+            commit: base,
+        };
+        // `foo` becomes a folder, with an ignored file in it; `d` becomes a file.
+        fs::remove_file(repo.join("foo")).unwrap();
+        fs::create_dir(repo.join("foo")).unwrap();
+        fs::write(repo.join("foo/a.txt"), "a\n").unwrap();
+        fs::write(repo.join("foo/notes.log"), "notes\n").unwrap();
+        fs::remove_dir_all(repo.join("d")).unwrap();
+        fs::write(repo.join("d"), "now a file\n").unwrap();
+        let shown = listed(&since);
+        assert!(shown.contains(&("foo".to_owned(), Status::Deleted)), "{shown:?}");
+        assert!(shown.contains(&("foo/a.txt".to_owned(), Status::Added)), "{shown:?}");
+
+        let error = format!("{:#}", undo(&since, &listed_file(&since, "foo")).unwrap_err());
+        assert!(error.contains("is a folder now"), "{error}");
+        assert_eq!(fs::read_to_string(repo.join("foo/notes.log")).unwrap(), "notes\n");
+        let error = format!("{:#}", undo(&since, &listed_file(&since, "d/x.txt")).unwrap_err());
+        assert!(error.contains("is a file now"), "{error}");
+        assert_eq!(fs::read_to_string(repo.join("d")).unwrap(), "now a file\n");
+
+        // `r.txt` was moved to `s.txt`, and another file is at `r.txt` now.
+        fs::rename(repo.join("r.txt"), repo.join("s.txt")).unwrap();
+        fs::write(repo.join("r.txt"), "another\n").unwrap();
+        let renamed = FileSum {
+            path: "s.txt".to_owned(),
+            old_path: Some("r.txt".to_owned()),
+            status: Status::Renamed,
+            added: None,
+            removed: None,
+            its_own: true,
+        };
+        let error = format!("{:#}", undo(&since, &renamed).unwrap_err());
+        assert!(error.contains("is there again as another file"), "{error}");
+        assert_eq!(fs::read_to_string(repo.join("r.txt")).unwrap(), "another\n");
+        assert!(repo.join("s.txt").exists());
+
+        // Once the folder is empty, it goes and the file comes back.
+        undo(&since, &listed_file(&since, "foo/a.txt")).unwrap();
+        fs::remove_file(repo.join("foo/notes.log")).unwrap();
+        undo(&since, &listed_file(&since, "foo")).unwrap();
+        assert_eq!(fs::read_to_string(repo.join("foo")).unwrap(), "foo\n");
+
+        // A link where the file was is replaced; what it pointed to is left alone.
+        let outside = PathBuf::from(format!("{}-target", repo.display()));
+        fs::write(&outside, "the user's\n").unwrap();
+        fs::remove_file(repo.join("c.txt")).unwrap();
+        symlink(&outside, repo.join("c.txt")).unwrap();
+        undo(&since, &listed_file(&since, "c.txt")).unwrap();
+        assert!(!fs::symlink_metadata(repo.join("c.txt")).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(repo.join("c.txt")).unwrap(), "c\n");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "the user's\n");
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// A filter this project's own settings set up is not run by Undo, which would then leave
+    /// the stored form in the file: it refuses instead. A filter no settings define writes the
+    /// stored form, as git does.
+    #[test]
+    fn undo_refuses_a_file_the_projects_own_filter_stores_otherwise() {
+        let repo = init_repo("own-filter");
+        git::run(&repo, &["config", "filter.rot.clean", "tr a-zA-Z n-za-mN-ZA-M"]).unwrap();
+        git::run(&repo, &["config", "filter.rot.smudge", "tr a-zA-Z n-za-mN-ZA-M"]).unwrap();
+        fs::write(
+            repo.join(".gitattributes"),
+            "*.secret filter=rot\n*.raw filter=nowhere\n",
+        )
+        .unwrap();
+        fs::write(repo.join("k.secret"), "hello\n").unwrap();
+        fs::write(repo.join("x.raw"), "raw\n").unwrap();
+        git::run(&repo, &["add", "-A"]).unwrap();
+        git::run(&repo, &["commit", "-q", "-m", "filtered"]).unwrap();
+        assert_eq!(git::text(&repo, &["cat-file", "-p", "HEAD:k.secret"]).unwrap(), "uryyb");
+        fs::write(repo.join("k.secret"), "agent\n").unwrap();
+        fs::write(repo.join("x.raw"), "agent\n").unwrap();
+
+        let since = Since::LastCommit { folder: repo.clone() };
+        let error = format!("{:#}", undo(&since, &listed_file(&since, "k.secret")).unwrap_err());
+        assert!(error.contains("filter rot"), "{error}");
+        assert_eq!(fs::read_to_string(repo.join("k.secret")).unwrap(), "agent\n");
+        undo(&since, &listed_file(&since, "x.raw")).unwrap();
+        assert_eq!(fs::read_to_string(repo.join("x.raw")).unwrap(), "raw\n");
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// A name that is not UTF-8 is listed with a stand-in character: Undo refuses it rather than
+    /// act on that name, which may be another file's.
+    #[test]
+    fn undo_refuses_a_name_that_is_not_utf8() {
+        let repo = init_repo("not-utf8");
+        fs::write(repo.join("b\u{FFFD}.txt"), "yours\n").unwrap();
+        git::run(&repo, &["add", "-A"]).unwrap();
+        git::run(&repo, &["commit", "-q", "-m", "stand-in"]).unwrap();
+        let base = snapshot(&repo, "utf1").unwrap();
+        let raw = repo.join(OsStr::from_bytes(b"b\xff.txt"));
+        fs::write(&raw, "the agent's\n").unwrap();
+
+        let since = Since::Start {
+            folder: repo.clone(),
+            commit: base,
+        };
+        let file = listed_file(&since, "b\u{FFFD}.txt");
+        assert_eq!(file.status, Status::Added);
+        let error = format!("{:#}", undo(&since, &file).unwrap_err());
+        assert!(error.contains("cannot read exactly"), "{error}");
+        assert!(raw.exists());
+        assert_eq!(fs::read_to_string(repo.join("b\u{FFFD}.txt")).unwrap(), "yours\n");
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// The names and sizes of every file in `folder`, its folders' too.
+    fn sizes(folder: &Path) -> Vec<(PathBuf, u64)> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(folder).unwrap().flatten() {
+            let about = entry.metadata().unwrap();
+            if about.is_dir() {
+                found.extend(sizes(&entry.path()));
+            } else {
+                found.push((entry.path(), about.len()));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Looking at changes writes nothing into the project's own store, however often an
+    /// untracked file changes: what git writes as it reads goes with the room it read in.
+    #[test]
+    fn looking_at_changes_leaves_the_projects_objects_as_they_were() {
+        let repo = init_repo("objects");
+        let base = snapshot(&repo, "objects1").unwrap();
+        let since = Since::Start {
+            folder: repo.clone(),
+            commit: base,
+        };
+        let before = sizes(&repo.join(".git/objects"));
+        for look in 0..4u8 {
+            let text: String = (0..2000).map(|line| format!("look {look} line {line}\n")).collect();
+            fs::write(repo.join("dev.db"), text).unwrap();
+            let sum = summary(&since, None, None).unwrap();
+            assert!(sum.tree.is_some());
+            assert_eq!(sum.files[0].path, "dev.db");
+            let shown = diff(&since, "dev.db", None, 3).unwrap();
+            assert_eq!(shown.hunks[0].lines[0].text, format!("look {look} line 0"));
+        }
+        assert_eq!(sizes(&repo.join(".git/objects")), before);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// A room reads a project that names objects by SHA-256, keeps them in another project's
+    /// store (`git clone --shared`), and sits at a path with a quote, a colon and a line end:
+    /// its changes are read, diffed and undone, and its own store is left as it was.
+    #[test]
+    fn a_room_reads_a_sha256_project_whose_objects_are_elsewhere_at_an_odd_path() {
+        let parent = heron_core::test_tmp().join(format!("heron-changes-odd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&parent);
+        fs::create_dir_all(&parent).unwrap();
+        let env = [
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_SYSTEM", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "Heron Test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "Heron Test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+        ];
+        let src = parent.join("src");
+        let init = ["init", "-q", "--object-format=sha256", "-b", "main", "src"];
+        git::run_env(&parent, &init, &env, None).unwrap();
+        fs::write(src.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        git::run_env(&src, &["add", "a.txt"], &env, None).unwrap();
+        git::run_env(&src, &["commit", "-q", "-m", "init"], &env, None).unwrap();
+        let repo = parent.join("odd \"name\":\nhere");
+        let clone = ["clone", "-q", "--shared", "src", repo.to_str().unwrap()];
+        git::run_env(&parent, &clone, &env, None).unwrap();
+
+        let base = snapshot(&repo, "odd1").unwrap();
+        assert_eq!(base.len(), 64);
+        let before = sizes(&repo.join(".git/objects"));
+        fs::write(repo.join("a.txt"), "one\ntwo edited\nthree\n").unwrap();
+        fs::write(repo.join("new.txt"), "new\n").unwrap();
+        let since = Since::Start {
+            folder: repo.clone(),
+            commit: base,
+        };
+        assert_eq!(
+            listed(&since),
+            [
+                ("a.txt".to_owned(), Status::Changed),
+                ("new.txt".to_owned(), Status::Added)
+            ]
+        );
+        let shown = diff(&since, "a.txt", None, DEFAULT_CAP).unwrap();
+        let lines: Vec<&str> = shown.hunks[0].lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(lines, ["one", "two", "two edited", "three"]);
+        assert_eq!(sizes(&repo.join(".git/objects")), before);
+        undo(&since, &listed_file(&since, "a.txt")).unwrap();
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+        let _ = fs::remove_dir_all(&parent);
     }
 
     #[test]
