@@ -15,13 +15,35 @@ use rmcp::serde_json::{Map, Value};
 /// What the reap timer's own entries in the action log go by, where an agent's go by its program.
 const REAPER: &str = "heron reap timer";
 
+const USAGE: &str = "\
+heron-server: throwaway Incus sandboxes for AI agents
+
+  heron-server               the MCP server, speaking to an agent over standard input and
+  heron-server serve         output; an agent's settings start it, not a person
+  heron-server reap          delete sandboxes past their time limit and stop unused ones
+                             (the timer heron-reap.timer runs this every minute)
+  heron-server proxy         the site filter of sites-only sandboxes
+                             (the service heron-proxy.service runs this)
+  heron-server --help, --version
+
+Settings: ~/.config/heron/config.toml and rules.toml. The README says how to set it up.
+";
+
 #[tokio::main]
 async fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         None | Some("serve") => server::serve().await,
         Some("reap") => reap().await,
         Some("proxy") => proxy::run().await,
-        Some(other) => bail!("unknown command {other:?}; use `serve` (the default), `reap` or `proxy`"),
+        Some("--help" | "-h" | "help") => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        Some("--version" | "-V") => {
+            println!("heron-server {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some(other) => bail!("unknown command {other:?}; `heron-server --help` lists them"),
     }
 }
 
