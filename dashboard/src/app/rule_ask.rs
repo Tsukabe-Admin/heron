@@ -135,7 +135,7 @@ pub(super) fn site_words(host: &str, port: u16, allowed: bool, why: Option<&str>
         Some("private-address") => "it points at this PC or the local network",
         Some("quiet") => "not on its list, asked about quietly",
         Some("http-only") => "it passes over http:// only",
-        Some("other-site") => "asked for inside an https:// connection opened for another site",
+        Some("other-site") => "asked for over a connection opened for another site or port",
         Some("bad-certificate") => "its certificate did not pass Heron's check",
         Some("not-ready") => "the sandbox was not yet set up to have its https:// read",
         _ => "blocked",
@@ -359,7 +359,7 @@ mod tests {
         );
         assert_eq!(
             site_words("www.python.org", 443, false, Some("other-site")),
-            "blocked www.python.org (https): asked for inside an https:// connection opened for another site"
+            "blocked www.python.org (https): asked for over a connection opened for another site or port"
         );
         assert_eq!(
             site_words("pypi.org", 443, false, Some("bad-certificate")),

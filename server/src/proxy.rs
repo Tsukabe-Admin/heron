@@ -197,8 +197,8 @@ pub enum Why {
     PrivateAddress,
     Quiet,
     HttpOnly,
-    /// A request read inside TLS is for another site, or port, than the connection was opened
-    /// for, or asks to be passed on (`CONNECT`).
+    /// A request, plain or read inside TLS, is for another site, or port, than its connection
+    /// was opened for, or asks to be passed on (`CONNECT`).
     OtherSite,
     /// The site's own certificate did not pass the check.
     BadCertificate,
@@ -244,8 +244,8 @@ impl Why {
                 format!("Heron blocked {host} over https://: this site passes over http:// only.\n")
             }
             (Self::OtherSite, _) => format!(
-                "Heron blocked {host}: an https:// connection reaches only the site it was opened for, on port \
-                 443. Open a connection to {host} by its own name.\n"
+                "Heron blocked {host}: a connection reaches only the site it was opened for, on port 443 for \
+                 https:// and 80 for http://. Open a connection to {host} by its own name.\n"
             ),
             (Self::NotReady, _) => format!(
                 "Heron blocked {host}: this sandbox is not yet set up to have its https:// read. Try \
@@ -293,7 +293,7 @@ impl Why {
             (Self::PrivateAddress, _) => "it points at a private address",
             (Self::HttpOnly, _) => "it passes over http:// only: use http://, not https://",
             (Self::OtherSite, _) => {
-                "asked for inside an https:// connection opened for another site: connect to it by its own name"
+                "asked for over a connection opened for another site or port: connect to it by its own name"
             }
             (Self::BadCertificate, _) => "its certificate did not pass Heron's check",
             (Self::NotReady, _) => {
@@ -4595,7 +4595,7 @@ fe800000000000000211223344556677 02 40 20 80     eth0
             back.starts_with("HTTP/1.1 403 Forbidden\r\nX-Heron-Blocked: other-site\r\n"),
             "{back}"
         );
-        assert!(back.contains("Heron blocked other.test: an https:// connection reaches only the site"));
+        assert!(back.contains("Heron blocked other.test: a connection reaches only the site"));
         assert_eq!(blocked_in(&filter), [("other.test".into(), 443, "other-site".into())]);
         let tried = filter.filter.blocked_since(SANDBOX, 0);
         assert_eq!(tried["blocked"][0]["why"], "other-site");
