@@ -45,6 +45,44 @@ docker_key_set() { # jq comes with step 2; before that a plain look at the file 
     grep -Eq '"ip-forward-no-drop"[[:space:]]*:[[:space:]]*true' /etc/docker/daemon.json
   fi
 }
+# Heron's sandboxes use Incus's bridge by the name incusbr0, and step 8b turns on port isolation
+# for eth0 in the default profile, which Incus takes only for a NIC on a bridge. A new Incus gets
+# both in step 7; one set up before, without them, would stop this run at step 8 or 8b with
+# Incus's own error, so this says what is missing and what to do instead.
+incus_net_problem() {
+  local shown nic kind
+  incus storage show default >/dev/null 2>&1 || return 0
+  if ! shown=$(incus network show incusbr0 2>/dev/null); then
+    printf '%s\n  %s\n' "This Incus has no network incusbr0, the bridge Heron's sandboxes use by that name. To make it:" \
+      "incus network create incusbr0 ipv4.address=auto ipv4.nat=true ipv6.address=none"
+    return
+  fi
+  if [[ $'\n'$shown$'\n' != *$'\nmanaged: true\n'* ]]; then
+    printf '%s\n  %s\n' "incusbr0 on this PC is a bridge Incus does not manage, and Heron's sandboxes need Incus's own bridge by that name. Rename or remove that bridge, then:" \
+      "incus network create incusbr0 ipv4.address=auto ipv4.nat=true ipv6.address=none"
+    return
+  fi
+  if ! incus profile device get default eth0 type >/dev/null 2>&1; then
+    printf '%s\n  %s\n' "The default profile of the default project has no network device eth0, where this script turns on port isolation, so that your machines using that profile cannot reach each other. To add one on incusbr0 (machines that use the default profile get it too):" \
+      "incus profile device add default eth0 nic network=incusbr0 name=eth0"
+    return
+  fi
+  # On a managed network it is a bridge when that network is one; else its nictype says.
+  nic=$(incus profile device get default eth0 network 2>/dev/null) || nic=
+  if [[ -n $nic ]]; then
+    shown=$'\n'$(incus network show "$nic" 2>/dev/null) || shown=
+    kind=
+    if [[ $shown == *$'\ntype: '* ]]; then
+      kind=${shown#*$'\ntype: '}
+      kind=${kind%%$'\n'*}
+    fi
+  else
+    kind=$(incus profile device get default eth0 nictype 2>/dev/null) || kind=
+  fi
+  if [[ -n $kind && $kind != bridge && $kind != bridged ]]; then
+    echo "The default profile's eth0 is of type $kind, not on a bridge, and this script turns on port isolation for it, so that your machines using the default profile cannot reach each other: Incus allows that only for a NIC on a bridge. To go on, put that eth0 on a bridge (the machines that use the default profile move with it)."
+  fi
+}
 
 step "0. Running kernel must have its modules on disk"
 if [[ ! -d /usr/lib/modules/$(uname -r) ]]; then
@@ -78,8 +116,13 @@ if ! command -v incus >/dev/null 2>&1; then
   changes+=("Sets Incus up: a storage pool named default in a sparse 200 GiB file in /var/lib/incus/disks (it takes disk space only as it fills), the bridge incusbr0 (IPv4 with NAT, no IPv6), and the default profile; with $isolation.")
   changes+=("$sites_bridge")
 elif ! systemctl is-active --quiet incus.service; then
-  changes+=("Incus does not run now, so what it has could not be read. Where not done yet: a storage pool named default in a sparse 200 GiB file; the bridge incusbr0 with IPv6 off; $isolation; the bridge heronbr1 for sites-only sandboxes. An existing security.acls list on incusbr0 is kept and no-private added to it.")
+  changes+=("Incus does not run now, so what it has could not be read. Where not done yet: a storage pool named default in a sparse 200 GiB file; the bridge incusbr0 with IPv6 off; $isolation; the bridge heronbr1 for sites-only sandboxes. An existing security.acls list on incusbr0 is kept and no-private added to it. If Incus, once started in step 6, has a storage pool but not the bridge incusbr0, or a default profile without an eth0 on a bridge, the run stops there, with steps 1 to 6 done.")
 else
+  problem=$(incus_net_problem)
+  if [[ -n $problem ]]; then
+    printf 'Stopped before changing anything. %s\nThen run this script again.\n' "$problem"
+    exit 1
+  fi
   if [[ $(incus version | awk '/^Client/{c=$3} /^Server/{s=$3} END{print (c==s)}') != 1 ]] || pacman -Qu incus >/dev/null 2>&1; then
     changes+=("Restarts Incus to finish an upgrade of it: every running instance on this PC is stopped and started again.")
   fi
@@ -188,6 +231,14 @@ systemctl enable --now incus.socket incus.service
 if [[ $(incus version | awk '/^Client/{c=$3} /^Server/{s=$3} END{print (c==s)}') != 1 ]]; then
   echo "Incus was upgraded but its daemon is still the old version: restarting it (running instances are stopped and started again)."
   systemctl restart incus.service
+fi
+
+# Incus did not run before step 6, so only now can it be read.
+problem=$(incus_net_problem)
+if [[ -n $problem ]]; then
+  printf 'Stopped: Incus runs now, and it is not as Heron needs. %s\n%s\n' "$problem" \
+    "Then run this script again: steps 1 to 6 above are done, and it finds them done."
+  exit 1
 fi
 
 step "7. Initialize: LVM-thin pool in a 200 GiB sparse file, NAT bridge, default profile"
@@ -345,10 +396,14 @@ wait_exec smoke-ct 60 bash -c "$net_check"
 incus delete -f smoke-ct
 
 step "10. Smoke test: virtual machine (1 GiB RAM)"
-incus delete -f smoke-vm 2>/dev/null || true
-incus launch images:debian/13 smoke-vm --vm -c limits.memory=1GiB -c limits.cpu=2
-wait_exec smoke-vm 120 bash -c "uname -r && $net_check"
-incus delete -f smoke-vm
+if [[ -e /dev/kvm ]]; then
+  incus delete -f smoke-vm 2>/dev/null || true
+  incus launch images:debian/13 smoke-vm --vm -c limits.memory=1GiB -c limits.cpu=2
+  wait_exec smoke-vm 120 bash -c "uname -r && $net_check"
+  incus delete -f smoke-vm
+else
+  echo "SKIPPED: this PC has no /dev/kvm, so Incus cannot run virtual machines here, and the sandbox templates that are virtual machines will not start; containers work. To have them: turn on virtualization (Intel VT-x or AMD SVM) in the firmware settings, or nested virtualization if this PC is itself a virtual machine, then run this script again."
+fi
 
 step "11. Smoke test: a sites-only container"
 incus delete -f smoke-sites 2>/dev/null || true
@@ -460,4 +515,4 @@ else
   echo "WEB-OK: deb.debian.org through the site filter"
 fi
 
-step "Done. Log out and back in (or reboot) so '$USER_NAME' gets the incus-admin group."
+step "Done. Restart the PC, so that '$USER_NAME' and the services Heron runs as $USER_NAME get the incus-admin group. Logging out is not enough while any session of yours stays open: your services keep the groups they started with."

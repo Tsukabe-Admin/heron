@@ -108,9 +108,16 @@ with **UFW** firewall rules. It checks for these first and stops, with nothing c
 is missing. On another system, read `setup-incus.sh` first and do its steps your own way.
 
 ```sh
-sudo bash ./setup-incus.sh      # once; then log out and back in
+sudo bash ./setup-incus.sh      # once; then restart the PC
 ./install.sh --sandboxes
 ```
+
+Restart rather than log out and in: the services Heron runs as you keep the groups they started
+with, and they outlive a logout while any session of yours stays open.
+
+Virtual-machine sandboxes need KVM (`/dev/kvm`): virtualization turned on in the firmware, or
+nested virtualization when the PC is itself a virtual machine. Without it the setup skips its
+virtual-machine test, and only container sandboxes work.
 
 Before it changes anything, `setup-incus.sh` lists what this run will change on your PC, read
 from the PC itself, and waits for Enter. Without a terminal it stops instead; to agree ahead,
@@ -132,8 +139,8 @@ run `sudo HERON_YES=1 bash ./setup-incus.sh`. Only what applies is listed. All o
   other;
 - a second bridge `heronbr1` with the ACL `heron-sites`, UFW rules for both bridges, and the
   system service `heron-redirect` with an nftables table of its own;
-- test machines made from Debian 13 images and deleted again: `smoke-ct`, `smoke-vm`,
-  `smoke-sites` and `smoke-web`.
+- test machines made from Debian 13 images and deleted again: `smoke-ct`, `smoke-vm` (with KVM
+  only), `smoke-sites` and `smoke-web`.
 
 `./uninstall.sh` prints the commands that undo these.
 
@@ -151,7 +158,7 @@ in Heron's window.
 ### Only the sandboxes, without the window
 
 ```sh
-sudo bash ./setup-incus.sh      # once; then log out and back in
+sudo bash ./setup-incus.sh      # once; then restart the PC
 ./install.sh --sandboxes-only
 ```
 
@@ -205,6 +212,12 @@ report it.
 
 It prints what `setup-incus.sh` left on the PC, as the commands that remove it, in an order that
 works. It runs none of them: your own Incus machines, Docker and firewall may rely on some of it.
+
+Agents' copies of your projects, in `~/.local/share/heron/copies`, are never deleted: they may
+hold work you have not brought in. While any is there, `--everything` keeps Heron's records of
+them, and both print how to remove each copy with `git worktree unlock` and `git worktree
+remove`. git refuses to remove a copy with changes not committed; files your project ignores
+go with the copy, so look first if the agent may have left something there.
 
 ## Make it yours
 

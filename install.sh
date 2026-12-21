@@ -24,7 +24,18 @@ root=$(realpath -ms -- "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}")
 bin=$root/bin
 cd "$(dirname "$0")"
 
-units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+# Units go where systemd's user manager reads them, under its own XDG_CONFIG_HOME: one set only in
+# this shell (in ~/.bashrc, say) does not reach it. Asked of the manager; without an answer, as
+# this shell would have it.
+shell_units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+units=$shell_units
+manager_paths=" $(systemctl --user show --property=UnitPath --value 2>/dev/null) " || manager_paths=
+for dir in "$shell_units" "$HOME/.config/systemd/user"; do
+  if [[ $manager_paths == *" $dir "* ]]; then
+    units=$dir
+    break
+  fi
+done
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 
 window=true
@@ -33,7 +44,8 @@ case "${1:-}" in
   --sandboxes) sandboxes=true ;;
   --sandboxes-only) sandboxes=true window=false ;;
   "")
-    if [[ -e "$units/heron-reap.timer" ]]; then
+    # An install before the units went where the manager reads them put them in this shell's place.
+    if [[ -e "$units/heron-reap.timer" || -e "$shell_units/heron-reap.timer" ]]; then
       sandboxes=true
       # The sandbox server alone was installed: the window's launcher entry is not there.
       [[ -e "$data/applications/heron.desktop" ]] || window=false
@@ -166,7 +178,7 @@ if ! $window && [[ ! -e "$data/applications/heron.desktop" ]]; then
   if [[ -e $rules ]]; then
     echo "  $rules"
   else
-    echo "  mkdir -p \"${rules%/*}\" && cp core/src/rules.default.toml \"$rules\""
+    printf '  mkdir -p %q && cp %q %q\n' "${rules%/*}" "$PWD/core/src/rules.default.toml" "$rules"
   fi
 fi
 # Without lingering, systemd stops a user's services when they log out and starts them at the
@@ -178,4 +190,27 @@ if $sandboxes && [[ $(loginctl show-user "$(id -un)" --property=Linger --value 2
   echo "sites-only sandboxes reach no site: systemd stops your services then, Heron's among them."
   echo "To keep them running while you are away (no sudo needed for yourself):"
   echo "  loginctl enable-linger $(id -un)"
+fi
+# Heron's services have only the groups of systemd's user manager, which runs them, and it keeps
+# the ones it started with: if that was before setup-incus.sh added the user to incus-admin, they
+# cannot reach Incus, while a new login shell can.
+if $sandboxes && gid=$(getent group incus-admin | cut -d: -f3) && [[ -n $gid ]]; then
+  manager=$(systemctl show --property=MainPID --value "user@$(id -u).service" 2>/dev/null) || manager=
+  [[ $manager =~ ^[1-9][0-9]*$ ]] || manager=$(pgrep -u "$(id -u)" -xo systemd) || manager=
+  if [[ -n $manager && -r /proc/$manager/status ]]; then
+    manager_groups=$(sed -n 's/^Groups:[[:space:]]*//p' "/proc/$manager/status")
+    if [[ " $manager_groups " != *" $gid "* ]]; then
+      echo
+      if [[ " $(id -nG "$(id -un)") " == *" incus-admin "* ]]; then
+        echo "Warning: Heron's sandbox services cannot reach Incus yet. systemd's user manager, which"
+        echo "runs them, started before you joined the group incus-admin and keeps the groups it"
+        echo "started with: until it starts again, sandboxes are not deleted past their time limit and"
+        echo "sites-only sandboxes reach no site. Restart the PC (logging out is not enough while any"
+        echo "session of yours stays open)."
+      else
+        echo "Warning: Heron's sandbox services cannot reach Incus: you are not in the group"
+        echo "incus-admin. Run sudo bash ./setup-incus.sh, then restart the PC."
+      fi
+    fi
+  fi
 fi

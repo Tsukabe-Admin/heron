@@ -8,20 +8,45 @@
 #                                what agents did in sandboxes, and how busy this PC was) and
 #                                ~/.cache/heron (History's index)
 #
+# Agents' copies of your projects in ~/.local/share/heron/copies are never deleted, and while
+# any is there, its record in ~/.local/state/heron/copies stays too: how to remove each is printed.
+#
 # It ends no agent, window or sandbox, and leaves what `sudo bash setup-incus.sh` set up on this
 # PC: what is left is printed at the end, with how to take it away.
 set -euo pipefail
 
-units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+# Where systemd's user manager reads units, as ./install.sh finds it, and where an install from
+# before that put them: under this shell's XDG_CONFIG_HOME.
+shell_units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+units=$shell_units
+manager_paths=" $(systemctl --user show --property=UnitPath --value 2>/dev/null) " || manager_paths=
+for dir in "$shell_units" "$HOME/.config/systemd/user"; do
+  if [[ $manager_paths == *" $dir "* ]]; then
+    units=$dir
+    break
+  fi
+done
+unit_dirs=("$units")
+[[ $shell_units == "$units" ]] || unit_dirs+=("$shell_units")
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 # Where ./install.sh had cargo put the programs.
 root=$(realpath -ms -- "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}")
 bin=$root/bin
+state=${XDG_STATE_HOME:-$HOME/.local/state}/heron
 kept=(
   "${XDG_CONFIG_HOME:-$HOME/.config}/heron"
-  "${XDG_STATE_HOME:-$HOME/.local/state}/heron"
+  "$state"
   "${XDG_CACHE_HOME:-$HOME/.cache}/heron"
 )
+# The worktrees agents worked in (dashboard/src/copy.rs), and Heron's records of them.
+copies=$data/heron/copies
+records=$state/copies
+copy_dirs=()
+if [[ -d $copies ]]; then
+  while IFS= read -r -d '' dir; do
+    copy_dirs+=("$dir")
+  done < <(find "$copies" -mindepth 1 -maxdepth 1 -print0 | sort -z)
+fi
 
 everything=false
 case "${1:-}" in
@@ -39,7 +64,9 @@ for unit in "${timers[@]}"; do
 done
 for unit in "${timers[@]}" "${services[@]}"; do
   systemctl --user stop "$unit" 2>/dev/null || true
-  rm -f "$units/$unit"
+  for dir in "${unit_dirs[@]}"; do
+    rm -f "$dir/$unit"
+  done
 done
 # Without a user bus (su, cron, some ssh logins) it fails: the rest is taken away all the same.
 systemctl --user daemon-reload || true
@@ -58,7 +85,13 @@ done
 rm -f "$data/applications/heron.desktop" "$data/icons/hicolor/scalable/apps/heron.svg"
 
 if $everything; then
-  rm -rf "${kept[@]}"
+  if [[ ${#copy_dirs[@]} -gt 0 && -d $state ]]; then
+    # Without its record a Heron installed again could not list a copy, nor bring its work in.
+    rm -rf "${kept[0]}" "${kept[2]}"
+    find "$state" -mindepth 1 -maxdepth 1 ! -name copies -exec rm -rf {} +
+  else
+    rm -rf "${kept[@]}"
+  fi
 fi
 
 echo "Heron's programs, timers, services, launcher entry and icon are gone."
@@ -66,9 +99,41 @@ present=()
 for folder in "${kept[@]}"; do
   if [[ -e "$folder" ]]; then present+=("$folder"); fi
 done
-if [[ ${#present[@]} -gt 0 ]]; then
+if ! $everything && [[ ${#present[@]} -gt 0 ]]; then
   echo "Kept, for when it comes back (./uninstall.sh --everything takes them away too):"
   printf '  %s\n' "${present[@]}"
+fi
+if [[ ${#copy_dirs[@]} -gt 0 ]]; then
+  echo
+  echo "Agents' copies of your projects stay, each a git worktree of one of your projects on a"
+  echo "branch of its own, with what the agent did there:"
+  echo "  $copies"
+  if $everything && [[ -d $records ]]; then
+    echo "Heron's records of them stay too, so that a Heron installed again lists them:"
+    echo "  $records"
+  fi
+  echo "Heron locks each copy in git so that nothing prunes it. To remove one once you no longer"
+  echo "need it, unlock it, then remove it (its branch stays in your project until git branch -D):"
+  for dir in "${copy_dirs[@]}"; do
+    # The copy's .git file names its project's git folder: read, not asked of git, which would
+    # read the project's config. With worktree.useRelativePaths it is relative to the copy.
+    line=
+    [[ ! -f $dir/.git ]] || read -r line <"$dir/.git" || true
+    if [[ $line == "gitdir: "*/worktrees/* ]]; then
+      project=${line#gitdir: }
+      [[ $project == /* ]] || project=$(realpath -ms -- "$dir/$project")
+      project=${project%/worktrees/*}
+      # `;`, not `&&`: run again after git refused, the copy is no longer locked.
+      printf '  git -C %q worktree unlock %q; git -C %q worktree remove %q\n' \
+        "${project%/.git}" "$dir" "${project%/.git}" "$dir"
+    else
+      printf '  %q   (not a git worktree: delete it yourself once nothing in it is needed)\n' "$dir"
+    fi
+  done
+  echo "git refuses to remove a copy with changes not committed: commit them in the copy (or bring"
+  echo "them into your project), or delete them there if you want none, then run its line again."
+  echo "Files your project ignores (.gitignore) go with the copy without a word: look first if the"
+  echo "agent may have left something there."
 fi
 if pgrep -x heron >/dev/null; then
   echo "A Heron window, or an agent Heron started, still runs: it goes on until it is closed or ends."
