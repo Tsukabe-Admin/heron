@@ -1266,9 +1266,11 @@ impl App {
         let (key, file) = (opened.key, opened.file.clone());
         Task::perform(
             self.reading(move |index| {
-                let session = match (key, &file) {
-                    (Some(key), _) => index.session(key)?,
-                    (None, Some((_, source))) => index.session_at(source)?,
+                // By its file where that is known: an index made anew gives its keys out again,
+                // and the old key may name another session.
+                let session = match (&file, key) {
+                    (Some((_, source)), _) => index.session_at(source)?,
+                    (None, Some(key)) => index.session(key)?,
                     (None, None) => None,
                 };
                 let Some(found) = &session else {
@@ -3702,6 +3704,27 @@ mod tests {
             block_in(&serde_json::json!({"created": {"block": 7}})),
             Some("7".to_owned())
         );
+    }
+
+    /// An index made anew gives its keys out again: what is said of the open session, and
+    /// what Resume takes up, stays with its file.
+    #[test]
+    fn the_open_session_stays_the_same_when_its_key_names_another() {
+        let fixture = Fixture::new();
+        let mut app = reading(&fixture, None);
+        open_history(&mut app);
+        let opened = clicks(&app, "FIX: First title");
+        settle(&mut app, opened);
+        let index = Index::open(&fixture.index).unwrap();
+        let other = index.session_at(&fixture.claude_main).unwrap().unwrap().key;
+        let open = app.past.opened.as_mut().unwrap();
+        let key = open.key.replace(other);
+        assert_ne!(key, Some(other));
+        let facts = outputs(app.ask_facts());
+        settle(&mut app, facts);
+        let open = app.past.opened.as_ref().unwrap();
+        assert_eq!(open.key, key);
+        assert_eq!(open.session.as_ref().unwrap().source, fixture.omp_main);
     }
 
     /// Opening the open session again (its card, a step a search found in it, its "Whole

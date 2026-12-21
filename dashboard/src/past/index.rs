@@ -19,6 +19,7 @@
 //! One `Index` writes (`refresh`); others may read the same file at the same time.
 
 use std::{
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
@@ -141,8 +142,14 @@ const RECOUNTS: usize = 4;
 
 /// The index, open.
 pub struct Index {
-    db: Connection,
+    /// In a cell: a search that finds the file damaged makes it anew (`mending`).
+    db: RefCell<Connection>,
     lock: PathBuf,
+    path: PathBuf,
+    /// The file `db` was opened on, as device and inode: another at `path` was made anew since.
+    file: Cell<(u64, u64)>,
+    /// How it was opened, and is opened again when another made the file anew.
+    reopen: fn(&Path) -> Result<Index>,
 }
 
 /// How far a refresh is, for a progress line on the first one.
@@ -281,9 +288,16 @@ impl Index {
     /// Opens an existing index read-only without taking a write lock. Falls back to `Index::open`
     /// if the file does not exist yet, has a different schema version, or is corrupted.
     pub fn open_read_only(path: &Path) -> Result<Self> {
-        if !path.exists() {
+        let mut index = Self::open_reading(path)?;
+        index.reopen = Self::open_read_only;
+        Ok(index)
+    }
+
+    fn open_reading(path: &Path) -> Result<Self> {
+        // Known before SQLite opens it: a file made anew in between is then taken for another.
+        let Some(file) = identity(path) else {
             return Self::open(path);
-        }
+        };
         let Ok(db) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
             return Self::open(path);
         };
@@ -293,8 +307,11 @@ impl Index {
         }
         match db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)) {
             Ok(version) if version == SCHEMA => Ok(Index {
-                db,
+                db: RefCell::new(db),
                 lock: lock_path(path),
+                path: path.to_owned(),
+                file: Cell::new(file),
+                reopen: Self::open_read_only,
             }),
             _ => {
                 drop(db);
@@ -303,14 +320,65 @@ impl Index {
         }
     }
 
+    /// Whether the file at the index's path is no longer the one it has open: another made it
+    /// anew, or it is gone.
+    fn moved(&self) -> bool {
+        identity(&self.path) != Some(self.file.get())
+    }
+
+    /// Takes the connection of `fresh`, opened on the same path.
+    fn take(&self, fresh: Index) {
+        self.db.replace(fresh.db.into_inner());
+        self.file.set(fresh.file.get());
+    }
+
+    /// Makes the index anew, once a search or a refresh found it damaged past what `open`
+    /// reads. Under the lock and by the rules of `open`: of two that found it so, the second
+    /// deletes nothing, as the file at the path is no longer the one it found damaged, but
+    /// opens what the first made.
+    fn remake(&self) -> Result<()> {
+        // Made anew already: opened without the lock, which the other holds for as long as it
+        // reads every session again.
+        if self.moved() && self.path.exists() {
+            self.take((self.reopen)(&self.path)?);
+            return Ok(());
+        }
+        let _one = acquire_refresh_lock(&self.lock)?;
+        if !self.moved() {
+            let _ = fs::remove_file(&self.path);
+            let _ = fs::remove_file(sidecar(&self.path, "-wal"));
+            let _ = fs::remove_file(sidecar(&self.path, "-shm"));
+        }
+        self.take(Self::open_inner(&self.path)?);
+        Ok(())
+    }
+
+    /// `read` on the index: opened again first when another made it anew, and made anew once
+    /// when it is found damaged, then read again.
+    fn mending<T>(&self, read: impl Fn() -> Result<T>) -> Result<T> {
+        if self.moved() {
+            self.take((self.reopen)(&self.path)?);
+        }
+        match read() {
+            Err(err) if is_corrupt_chain(&err) => {
+                self.remake()?;
+                read()
+            }
+            done => done,
+        }
+    }
+
     fn open_inner(path: &Path) -> Result<Index> {
         // Only the user may read it. SQLite gives its -wal and -shm files the same mode.
-        fs::OpenOptions::new()
+        let opened = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
             .open(path)
             .with_context(|| format!("could not open {}", path.display()))?;
+        // Known before SQLite opens it: a file made anew in between is then taken for another.
+        let file = opened.metadata()?;
+        drop(opened);
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         let mut db = Connection::open(path).with_context(|| format!("could not open {}", path.display()))?;
         db.busy_timeout(INDEX_WAIT)?;
@@ -340,15 +408,34 @@ impl Index {
         }
         tx.commit()?;
         Ok(Index {
-            db,
+            db: RefCell::new(db),
             lock: lock_path(path),
+            path: path.to_owned(),
+            file: Cell::new((file.dev(), file.ino())),
+            reopen: Self::open,
         })
     }
 
     /// Reads what is new in the session files at `places`. `progress` hears of each file read.
-    /// The first refresh reads everything and takes seconds; later ones take milliseconds.
+    /// The first refresh reads everything and takes seconds; later ones take milliseconds. An
+    /// index found damaged is made anew and read again in full.
     pub fn refresh(&mut self, places: &Places, progress: &mut dyn FnMut(Progress)) -> Result<Changed> {
+        match self.refresh_once(places, progress) {
+            // After the lock of the refresh is let go: `remake` takes it.
+            Err(err) if is_corrupt_chain(&err) => {
+                self.remake()?;
+                self.refresh_once(places, progress)
+            }
+            read => read,
+        }
+    }
+
+    fn refresh_once(&mut self, places: &Places, progress: &mut dyn FnMut(Progress)) -> Result<Changed> {
         let _lock = acquire_refresh_lock(&self.lock)?;
+        // Under the lock, so that it is not made anew while this refresh writes.
+        if self.moved() {
+            self.take(Self::open_inner(&self.path)?);
+        }
         let begun = Instant::now();
         let mut changed = Changed::default();
         let mut files = Vec::new();
@@ -427,7 +514,7 @@ impl Index {
             claude_touched.extend(read.kin);
             progress(at);
         }
-        let tx = self.db.transaction()?;
+        let tx = self.db.get_mut().transaction()?;
         for (path, old) in &known {
             if walked.contains(&old.harness.as_str()) && !seen.contains(path) {
                 if let Some(key) = old.session {
@@ -448,7 +535,7 @@ impl Index {
             self.count_lost_copies(&mut changed, &mut claude_touched)?;
         }
         claude_touched.retain(|key| !changed.gone.contains(key));
-        let tx = self.db.transaction()?;
+        let tx = self.db.get_mut().transaction()?;
         book_other_calls(&tx, &claude_touched)?;
         tx.commit()?;
         let new = !changed.sessions.is_empty();
@@ -472,42 +559,47 @@ impl Index {
     pub fn sessions(&self, filter: &Filter) -> Result<Vec<Session>> {
         let (mut conditions, values) = conditions_of(filter);
         conditions.push("p.key IS NULL".to_owned());
-        self.select(&conditions, values)
+        self.mending(|| self.select(&conditions, &values))
     }
 
     /// One session.
     pub fn session(&self, key: i64) -> Result<Option<Session>> {
-        Ok(self.select(&["s.key = ?".to_owned()], vec![Sql::Integer(key)])?.pop())
+        self.mending(|| Ok(self.select(&["s.key = ?".to_owned()], &[Sql::Integer(key)])?.pop()))
     }
 
     /// The session read from `source`: for an agent on the wall, whose session file Tern names.
     pub fn session_at(&self, source: &Path) -> Result<Option<Session>> {
-        let source = source.to_string_lossy().into_owned();
-        Ok(self
-            .select(&["s.source = ?".to_owned()], vec![Sql::Text(source)])?
-            .pop())
+        let source = [Sql::Text(source.to_string_lossy().into_owned())];
+        self.mending(|| Ok(self.select(&["s.source = ?".to_owned()], &source)?.pop()))
     }
 
     /// The helpers `key` started itself, oldest first.
     pub fn helpers(&self, key: i64) -> Result<Vec<Session>> {
-        let mut helpers = self.select(&["p.key = ?".to_owned()], vec![Sql::Integer(key)])?;
+        let mut helpers = self.mending(|| self.select(&["p.key = ?".to_owned()], &[Sql::Integer(key)]))?;
         helpers.sort_by_key(|helper| (helper.started, helper.key));
         Ok(helpers)
     }
 
     /// Every folder sessions were held in, with how many, the latest used first.
     pub fn folders(&self) -> Result<Vec<(String, u32)>> {
-        let mut folders = self.db.prepare_cached(
-            "SELECT s.folder, count(*) FROM session s LEFT JOIN session p ON p.source = s.parent_source
-             WHERE p.key IS NULL GROUP BY s.folder ORDER BY max(s.last) DESC",
-        )?;
-        let folders = folders.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        Ok(folders.collect::<rusqlite::Result<_>>()?)
+        self.mending(|| {
+            let db = self.db.borrow();
+            let mut folders = db.prepare_cached(
+                "SELECT s.folder, count(*) FROM session s LEFT JOIN session p ON p.source = s.parent_source
+                 WHERE p.key IS NULL GROUP BY s.folder ORDER BY max(s.last) DESC",
+            )?;
+            let folders = folders.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(folders.collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     /// The sessions with steps whose words match `query`, newest hit first. Words are matched
     /// whole and in any order; one ending in `*` matches words that start with it.
     pub fn search(&self, query: &str, filter: &Filter) -> Result<Vec<Found>> {
+        self.mending(|| self.found(query, filter))
+    }
+
+    fn found(&self, query: &str, filter: &Filter) -> Result<Vec<Found>> {
         let Some(matching) = fts_query(query) else {
             return Ok(Vec::new());
         };
@@ -526,8 +618,8 @@ impl Index {
         sql.push_str(" ORDER BY CASE WHEN hit.untimed THEN s.last ELSE hit.newest END DESC, s.key DESC LIMIT ?");
         values.insert(0, Sql::Text(matching.clone()));
         values.push(Sql::Integer(FOUND_SESSIONS as i64));
-        let keys: Vec<i64> = self
-            .db
+        let db = self.db.borrow();
+        let keys: Vec<i64> = db
             .prepare(&sql)?
             .query_map(rusqlite::params_from_iter(values), |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -536,11 +628,11 @@ impl Index {
         }
         let list = keys.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         let mut sessions: HashMap<i64, Session> = self
-            .select(&[format!("s.key IN ({list})")], Vec::new())?
+            .select(&[format!("s.key IN ({list})")], &[])?
             .into_iter()
             .map(|session| (session.key, session))
             .collect();
-        let mut words = self.db.prepare_cached(
+        let mut words = db.prepare_cached(
             "SELECT offset, kind, at FROM words WHERE words MATCH ?1 AND rowid BETWEEN ?2 AND ?3
              ORDER BY at DESC LIMIT ?4",
         )?;
@@ -577,6 +669,10 @@ impl Index {
     /// What was used from `from` to `to`, added up by `group`. Usage is kept by the hour: the
     /// hours `from` and `to` fall in count whole.
     pub fn usage(&self, group: Group, from: SystemTime, to: SystemTime) -> Result<Vec<Spent>> {
+        self.mending(|| self.spent(group, from, to))
+    }
+
+    fn spent(&self, group: Group, from: SystemTime, to: SystemTime) -> Result<Vec<Spent>> {
         let by = match group {
             Group::Day => "sp.hour, s.harness",
             Group::Model => "sp.provider, sp.model",
@@ -599,7 +695,8 @@ impl Index {
         };
         let mut spent: Vec<Spent> = Vec::new();
         let mut places: HashMap<(String, Option<Harness>, Option<i64>), usize> = HashMap::new();
-        let mut statement = self.db.prepare(&sql)?;
+        let db = self.db.borrow();
+        let mut statement = db.prepare(&sql)?;
         let mut rows = statement.query(params![hours.0, hours.1])?;
         while let Some(row) = rows.next()? {
             let (name, harness, session) = match group {
@@ -672,7 +769,7 @@ impl Index {
     }
 
     /// The sessions that meet all `conditions`, newest first, with what they used.
-    fn select(&self, conditions: &[String], values: Vec<Sql>) -> Result<Vec<Session>> {
+    fn select(&self, conditions: &[String], values: &[Sql]) -> Result<Vec<Session>> {
         let mut sql = "SELECT s.key, s.harness, s.id, s.source, p.key, s.agent_name, s.title, s.asked, s.recap,
                 s.folder, s.started, s.last, s.ended, s.ended_why, s.models, s.steps, s.tool_calls, s.failed,
                 s.context, s.started_by
@@ -683,7 +780,8 @@ impl Index {
             sql.push_str(&conditions.join(" AND "));
         }
         sql.push_str(" ORDER BY s.last DESC, s.key DESC");
-        let mut statement = self.db.prepare(&sql)?;
+        let db = self.db.borrow();
+        let mut statement = db.prepare(&sql)?;
         let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
             let harness: String = row.get(1)?;
             let models: String = row.get(14)?;
@@ -720,7 +818,7 @@ impl Index {
         // to each of the sessions above it.
         let parents = self.parents()?;
         let mut own: HashMap<i64, Usage> = HashMap::new();
-        let mut statement = self.db.prepare_cached(
+        let mut statement = db.prepare_cached(
             "SELECT session, priced, total(input), total(output), total(reasoning), total(cache_read),
                     total(cache_write), sum(cost)
              FROM spend GROUP BY session, priced",
@@ -752,16 +850,17 @@ impl Index {
 
     /// Each session's parent, by key.
     fn parents(&self) -> Result<HashMap<i64, Option<i64>>> {
-        let mut statement = self
-            .db
-            .prepare_cached("SELECT s.key, p.key FROM session s LEFT JOIN session p ON p.source = s.parent_source")?;
+        let db = self.db.borrow();
+        let mut statement =
+            db.prepare_cached("SELECT s.key, p.key FROM session s LEFT JOIN session p ON p.source = s.parent_source")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Each session's title, or the first line of its first prompt.
     fn titles(&self) -> Result<HashMap<i64, String>> {
-        let mut statement = self.db.prepare_cached("SELECT key, title, asked FROM session")?;
+        let db = self.db.borrow();
+        let mut statement = db.prepare_cached("SELECT key, title, asked FROM session")?;
         let rows = statement.query_map([], |row| {
             let title: Option<String> = row.get(1)?;
             let asked: String = row.get(2)?;
@@ -772,7 +871,8 @@ impl Index {
 
     /// How far each session file was read.
     fn known(&self) -> Result<HashMap<String, Known>> {
-        let mut statement = self.db.prepare_cached(
+        let db = self.db.borrow();
+        let mut statement = db.prepare_cached(
             "SELECT path, harness, inode, size, mtime_ns, offset, head_hash, session FROM source
              WHERE harness IN ('omp', 'claude', 'antigravity')",
         )?;
@@ -830,7 +930,7 @@ impl Index {
         if harness == Harness::Omp && (copy || !omp::is_session(&head)) {
             // Another kind of file in OMP's folders, or a copy counted where it was written:
             // passed over until it changes.
-            let tx = self.db.transaction()?;
+            let tx = self.db.get_mut().transaction()?;
             write_source(
                 &tx,
                 text,
@@ -857,6 +957,7 @@ impl Index {
             Some(old) if can_append => {
                 let state: Option<String> = self
                     .db
+                    .get_mut()
                     .query_row("SELECT state FROM source WHERE path = ?1", [text], |row| row.get(0))
                     .optional()?
                     .flatten();
@@ -873,7 +974,7 @@ impl Index {
             Some((facts, old)) => (facts, Some(old)),
             None => (Facts::new(harness, path), None),
         };
-        let tx = self.db.transaction()?;
+        let tx = self.db.get_mut().transaction()?;
         let (key, start, new, kin) = match before {
             Some(old) => (
                 old.session.context("a read file without its session")?,
@@ -949,6 +1050,7 @@ impl Index {
         for _ in 0..RECOUNTS {
             let lost: Vec<(String, i64)> = self
                 .db
+                .get_mut()
                 .prepare_cached(
                     "SELECT src.path, s.key FROM session s JOIN source src ON src.session = s.key
                      WHERE s.key IN (
@@ -990,7 +1092,7 @@ impl Index {
             eprintln!("heron: could not read OMP's recaps: {error:#}");
             HashMap::new()
         });
-        let tx = self.db.transaction()?;
+        let tx = self.db.get_mut().transaction()?;
         {
             let mut put = tx.prepare_cached(
                 "UPDATE session SET recap = ?2 WHERE harness = 'omp' AND id = ?1 AND recap IS NOT ?2 RETURNING key",
@@ -1031,7 +1133,7 @@ impl Index {
                     .session_file
             })
             .collect();
-        let tx = self.db.transaction()?;
+        let tx = self.db.get_mut().transaction()?;
         {
             let mut mark = tx.prepare_cached(
                 "UPDATE session SET started_by = 'heron' WHERE source = ?1 AND started_by = 'you' RETURNING key",
@@ -1074,7 +1176,7 @@ impl Index {
             started_by: String,
             ended: String,
         }
-        let tx = self.db.transaction()?;
+        let tx = self.db.get_mut().transaction()?;
         {
             let mut find = tx.prepare_cached(
                 "SELECT key, title, folder, parent_source, agent_name, started_by, ended
@@ -1155,6 +1257,7 @@ impl Index {
     fn stamp_of(&self, path: &str) -> Result<Option<(i64, i64)>> {
         Ok(self
             .db
+            .borrow()
             .query_row("SELECT size, mtime_ns FROM source WHERE path = ?1", [path], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
@@ -1902,6 +2005,11 @@ fn lock_path(db_path: &Path) -> PathBuf {
     db_path.with_file_name("history.lock")
 }
 
+/// The file at `path`, as device and inode: none when it is gone.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|file| (file.dev(), file.ino()))
+}
+
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
@@ -2380,7 +2488,7 @@ mod tests {
             fs::metadata(&fixture.index).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        index.db.pragma_update(None, "user_version", 99).unwrap();
+        index.db.borrow().pragma_update(None, "user_version", 99).unwrap();
         drop(index);
         // The writer can work on a thread of its own; another `Index` on the file reads.
         let path = fixture.index.clone();
@@ -2546,6 +2654,7 @@ mod tests {
         assert!(close(forked.usage.cost, 0.0625), "{:?}", forked.usage);
         let origin: String = index
             .db
+            .borrow()
             .query_row("SELECT forked_from FROM session WHERE key = ?1", [forked.key], |row| {
                 row.get(0)
             })
@@ -2688,6 +2797,68 @@ mod tests {
         assert_eq!(index.sessions(&Filter::default()).unwrap().len(), 2);
     }
 
+    /// Writes over the first page of `table` in the index at `path`, past the file's header.
+    fn damage(path: &Path, table: &str) {
+        let db = Connection::open(path).unwrap();
+        let page: i64 = db.pragma_query_value(None, "page_size", |row| row.get(0)).unwrap();
+        let root: i64 = db
+            .query_row("SELECT rootpage FROM sqlite_master WHERE name = ?1", [table], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        // The last connection: what the WAL held is in the file now.
+        drop(db);
+        let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.seek(SeekFrom::Start(((root - 1) * page) as u64)).unwrap();
+        std::io::Write::write_all(&mut file, &vec![0xA5; page as usize]).unwrap();
+    }
+
+    #[test]
+    fn an_index_damaged_past_its_header_is_made_anew_by_the_next_refresh() {
+        let fixture = Fixture::new();
+        drop(refreshed(&fixture));
+        damage(&fixture.index, "source");
+        let mut index = Index::open(&fixture.index).unwrap();
+        let changed = index.refresh(&fixture.places, &mut |_| {}).unwrap();
+        assert_eq!(changed.sessions.len(), 4, "read again in full");
+        assert_eq!(index.sessions(&Filter::default()).unwrap().len(), 2);
+        drop(index);
+        let again = Index::open(&fixture.index).unwrap();
+        assert_eq!(
+            again.sessions(&Filter::default()).unwrap().len(),
+            2,
+            "the new index is kept"
+        );
+    }
+
+    #[test]
+    fn a_reader_that_finds_the_index_damaged_makes_it_anew_and_the_writer_follows() {
+        let fixture = Fixture::new();
+        drop(refreshed(&fixture));
+        damage(&fixture.index, "session");
+        let mut writer = Index::open(&fixture.index).unwrap();
+        let reader = Index::open_read_only(&fixture.index).unwrap();
+        assert!(
+            reader.sessions(&Filter::default()).unwrap().is_empty(),
+            "made anew, not read yet"
+        );
+        // The writer had the damaged file open: it writes into the new one.
+        let changed = writer.refresh(&fixture.places, &mut |_| {}).unwrap();
+        assert_eq!(changed.sessions.len(), 4);
+        assert_eq!(reader.sessions(&Filter::default()).unwrap().len(), 2);
+        // One that found the damaged file too, after the reader made it anew, deletes nothing:
+        // it opens the new one, and does not wait for the refresh that fills it.
+        let late = Index::open_read_only(&fixture.index).unwrap();
+        late.file.set((0, 0));
+        let refreshing = acquire_refresh_lock(&lock_path(&fixture.index)).unwrap();
+        let listed = crate::past::fixtures::soon(move || {
+            late.remake().unwrap();
+            late.sessions(&Filter::default()).unwrap().len()
+        });
+        drop(refreshing);
+        assert_eq!(listed, 2);
+    }
+
     #[test]
     fn open_read_only_reads_existing_schema_and_falls_back_when_missing_or_mismatched() {
         let fixture = Fixture::new();
@@ -2698,17 +2869,18 @@ mod tests {
 
         // Existing DB with matching schema opens read-only without taking a write lock.
         let ro = Index::open_read_only(&fixture.index).unwrap();
-        assert!(ro.db.execute("DELETE FROM source", []).is_err());
+        assert!(ro.db.borrow().execute("DELETE FROM source", []).is_err());
         assert_eq!(ro.sessions(&Filter::default()).unwrap().len(), 2);
         drop(ro);
 
         // Schema mismatch falls back to Index::open and rebuilds.
         let rw = Index::open(&fixture.index).unwrap();
-        rw.db.pragma_update(None, "user_version", 99).unwrap();
+        rw.db.borrow().pragma_update(None, "user_version", 99).unwrap();
         drop(rw);
         let ro = Index::open_read_only(&fixture.index).unwrap();
         let version: i64 = ro
             .db
+            .borrow()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA);
@@ -2743,6 +2915,7 @@ mod tests {
         let path = fixture.omp_main.to_str().unwrap().to_owned();
         index
             .db
+            .borrow()
             .execute("UPDATE source SET state = '{corrupt json' WHERE path = ?1", [&path])
             .unwrap();
         fixtures::append(&fixture.omp_main, &format!("{}\n", fixtures::omp_main_more()[0]));
@@ -2963,6 +3136,7 @@ mod tests {
         for hour in [100, 101] {
             index
                 .db
+                .borrow()
                 .execute(
                     "INSERT INTO spend (session, hour, provider, model, call, priced, requests, input, output,
                                         reasoning, cache_read, cache_write, cost)
