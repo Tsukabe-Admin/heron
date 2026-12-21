@@ -8,7 +8,7 @@
 use std::{
     fs,
     io::{self, Read, Write},
-    os::unix::net::UnixStream,
+    os::unix::{net::UnixStream, process::CommandExt},
     path::Path,
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -626,7 +626,8 @@ fn entries(printed: &[u8]) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-/// Kills and reaps a spawned child if dropped before explicit completion.
+/// Kills a spawned child, with every program it started itself, and reaps it if dropped before
+/// explicit completion. The child must lead a process group of its own.
 struct ChildGuard(Option<Child>);
 
 impl ChildGuard {
@@ -644,7 +645,15 @@ impl ChildGuard {
 
     fn kill_and_wait(&mut self) {
         if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
+            // The whole group: a program the child started would keep its pipes open, and the
+            // readers waiting on them.
+            if let Ok(group) = libc::pid_t::try_from(child.id()) {
+                // SAFETY: the child leads this group (`process_group(0)`) and is not reaped yet,
+                // so the number is still its own.
+                unsafe {
+                    libc::killpg(group, libc::SIGKILL);
+                }
+            }
             let _ = child.wait();
         }
     }
@@ -656,11 +665,14 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Runs `cmd` with null stdin, draining stdout/stderr on background threads, killing and reaping
-/// the child if it does not finish within `timeout`, or once it prints more than `caps` allow
+/// Runs `cmd` with null stdin, draining stdout/stderr on background threads, killing the child
+/// and what it started if it does not finish within `timeout`, or once it prints more than `caps` allow
 /// on stdout or on stderr: then it is refused as too long, and what it printed is dropped.
 fn run_bounded(mut cmd: Command, program: &str, timeout: Duration, caps: Caps) -> Result<Output> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
     let mut guard = ChildGuard::new(cmd.spawn().with_context(|| format!("could not run `{program}`"))?);
     let child = guard.child_mut().expect("child present");
     let stdout_pipe = child.stdout.take().context("no stdout pipe")?;
@@ -1125,7 +1137,9 @@ f\t12\t1795480000\tNotes with\ttab.txt\0d\t4096\t1795480285\tBuild\0f\tx\ty\tbro
         assert_eq!(out.stdout, b"hello\n");
 
         let mut hang_cmd = Command::new("sh");
-        hang_cmd.args(["-c", "sleep 30"]);
+        // `; :` keeps the shell waiting on `sleep` as a program of its own: some shells become
+        // the last program they run, and then there is no second one to end.
+        hang_cmd.args(["-c", "sleep 30; :"]);
         let begun = Instant::now();
         let err = run_bounded(hang_cmd, "sh", Duration::from_millis(100), caps).unwrap_err();
         assert!(begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
