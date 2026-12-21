@@ -15,7 +15,7 @@ use std::{
 
 use crate::{
     folds, look,
-    model::{Detail, Item},
+    model::{Ask, Detail, Item},
     studio::{
         room::{COOLER_SPOT, DESKS, DOOR_SPOT, VENDING_SPOT, chat_spot, plan_route, seat_pos},
         sprites::{Carry, Pose},
@@ -24,6 +24,10 @@ use crate::{
 
 /// How many frames a step is cut into: a frame every 60 ms where a step is 300 ms.
 pub const FRAMES_PER_STEP: u32 = 5;
+
+/// For how many frames a question that came onto the readout by itself takes no click (1.2
+/// seconds): a hand already on its way there meant what stood in its place before.
+pub const SETTLE_FRAMES: u64 = 4 * FRAMES_PER_STEP as u64;
 /// How far a strolling sprite gets in one step, and one hurrying back to work, in the room's
 /// pixels.
 const STROLL: f32 = 4.5;
@@ -333,6 +337,10 @@ pub struct State {
     pub tick: u64,
     /// Frames since the start: `FRAMES_PER_STEP` of them make one step (`tick`).
     frame: u64,
+    /// The question on the readout, and the `item_id` of who asks it.
+    asked: Option<(String, Ask)>,
+    /// The frame from which the question on the readout takes a click.
+    answers_from: u64,
     rng: u64,
     /// Smoothly animated interactive room prop intensities (`0.0` idle .. `1.0` active).
     pub door_open: f32,
@@ -358,6 +366,8 @@ impl Default for State {
             expanded: false,
             tick: 0,
             frame: 0,
+            asked: None,
+            answers_from: 0,
             rng: 0x9e37_79b9_7f4a_7c15,
             door_open: 0.0,
             vending_active: 0.0,
@@ -605,14 +615,74 @@ impl State {
         if self.actors.is_empty() {
             self.clear_dialogue();
         }
+
+        // The question on the readout stays there while it waits: one that comes later must
+        // not take its place under the user's pointer.
+        let staying = self.asked.as_ref().map(|(id, _)| id.clone());
+        let next = staying
+            .and_then(|id| self.question_of(&id, items))
+            .or_else(|| self.question_of(self.locked.as_deref()?, items))
+            .or_else(|| {
+                let mut seated: Vec<&Actor> = self.actors.iter().collect();
+                seated.sort_by_key(|actor| actor.desk);
+                seated
+                    .into_iter()
+                    .find_map(|actor| self.question_of(&actor.item_id, items))
+            });
+        if self.asked != next {
+            self.answers_from = self.frame.saturating_add(SETTLE_FRAMES);
+        }
+        self.asked = next;
     }
 
-    /// The currently focused actor's `item_id`: pinned user choice, else asking > active > first.
+    /// What the seated agent `id` asks, when it waits on an answer.
+    fn question_of(&self, id: &str, items: &[Item]) -> Option<(String, Ask)> {
+        self.actors.iter().find(|actor| actor.item_id == id)?;
+        let item = items.iter().find(|item| item.id == id)?;
+        match &item.detail {
+            Detail::Agent { asks, .. } if Activity::of(item) == Activity::Asking => {
+                Some((id.to_owned(), asks.first()?.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Who asks the question on the readout.
+    pub fn asker(&self) -> Option<&str> {
+        self.asked.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    /// Whether the question on the readout has just come there, and takes no click yet.
+    pub fn settling(&self) -> bool {
+        self.frame < self.answers_from
+    }
+
+    /// Studio has just been opened: nothing stood where its question is, so it takes a click
+    /// at once.
+    pub fn opened(&mut self) {
+        self.answers_from = self.frame;
+    }
+
+    /// Keeps the camera on `id`, or on nobody. What the user picked asks at once: its question
+    /// takes the readout, and a click, without a wait.
+    pub fn keep_on(&mut self, id: Option<String>, items: &[Item]) {
+        self.locked = id;
+        if let Some(question) = self.locked.as_deref().and_then(|id| self.question_of(id, items)) {
+            self.asked = Some(question);
+            self.answers_from = self.frame;
+        }
+    }
+
+    /// The currently focused actor's `item_id`: pinned user choice, else who asks on the
+    /// readout, else asking > active > first.
     pub fn primary_id(&self, items: &[Item]) -> Option<String> {
         if let Some(locked) = &self.locked
             && self.actors.iter().any(|actor| &actor.item_id == locked)
         {
             return Some(locked.clone());
+        }
+        if let Some((id, _)) = self.asked.as_ref().and_then(|(id, _)| self.question_of(id, items)) {
+            return Some(id);
         }
         let mut best: Option<(u8, usize, &str)> = None;
         for actor in &self.actors {
@@ -639,7 +709,7 @@ impl State {
             .as_deref()
             .and_then(|id| order.iter().position(|&idx| self.actors[idx].item_id == id))
             .map_or(0, |at| (at + 1) % order.len());
-        self.locked = Some(self.actors[order[pos]].item_id.clone());
+        self.keep_on(Some(self.actors[order[pos]].item_id.clone()), items);
     }
 
     /// Advances the living studio by one ~300 ms step: all of its frames at once.

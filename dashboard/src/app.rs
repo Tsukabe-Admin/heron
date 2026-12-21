@@ -1293,6 +1293,7 @@ impl App {
                     // Seat actors and populate Studio dialogue from any surviving `self.seen`
                     // session entries BEFORE `leave_view()` prunes `self.seen` to active wants.
                     self.sync_studio();
+                    self.studio.opened();
                 }
                 self.leave_view();
                 if matches!(self.open, Some(Open::Changes(_))) {
@@ -3207,7 +3208,8 @@ impl App {
             }
             studio::Act::Lock(id) => {
                 let kept = self.studio.locked.as_deref() == Some(id.as_str());
-                self.studio.locked = (!kept).then_some(id);
+                let items = self.sight.as_ref().map_or(&[][..], |sight| &sight.items);
+                self.studio.keep_on((!kept).then_some(id), items);
                 self.sync_studio();
             }
             studio::Act::Unlock => {
@@ -8367,6 +8369,80 @@ mod tests {
         }
     }
 
+    /// A question stays on Studio's readout while it waits, whoever else asks meanwhile. One
+    /// that comes there by itself takes no click for a moment, for a hand on its way there meant
+    /// what stood in its place. What the user picks answers at once.
+    #[test]
+    fn a_later_question_never_slips_under_a_click_meant_for_the_one_before() {
+        let asking = |id: &str, title: &str| {
+            let mut item = asking_worker_with(Prompt::Confirm {
+                title: title.to_owned(),
+                message: String::new(),
+            });
+            item.id = id.to_owned();
+            if let Detail::Agent { asks, .. } = &mut item.detail {
+                asks[0].id = Some(format!("ask of {id}"));
+            }
+            item
+        };
+        let quiet = |mut item: Item| {
+            if let Detail::Agent { asks, .. } = &mut item.detail {
+                asks.clear();
+            }
+            item
+        };
+        let answered = |app: &App| match &clicks(app, "Yes")[..] {
+            [Message::Answer { key, .. }] => key.clone(),
+            other => panic!("Yes sent {} messages", other.len()),
+        };
+        // Either may sit at the lower desk.
+        for (one, two) in [("worker:aa", "worker:bb"), ("worker:bb", "worker:aa")] {
+            let first = asking(one, "Run the tests?");
+            let late = asking(two, "Delete the folder?");
+            let key = |item: &Item| match &item.detail {
+                Detail::Agent { asks, .. } => ask_key(item, &asks[0]),
+                _ => unreachable!("a worker is an agent"),
+            };
+            let mut app = App::new(None, Mode::LightGrey);
+            let _ = app.update(sight_of(vec![first.clone(), quiet(late.clone())]));
+            let _ = app.update(Message::Open(Open::Studio));
+            assert_eq!(answered(&app), key(&first));
+            let _ = app.update(sight_of(vec![first.clone(), late.clone()]));
+            assert!(shows(&app, "Run the tests?"));
+            assert_eq!(answered(&app), key(&first));
+
+            // The first is answered elsewhere, and the other one takes its place.
+            let _ = app.update(sight_of(vec![quiet(first.clone()), late.clone()]));
+            assert!(shows(&app, "Delete the folder?"));
+            assert!(shows(&app, "A new question."));
+            assert!(!shows(&app, "Yes"));
+            for _ in 0..studio::sim::SETTLE_FRAMES / u64::from(studio::sim::FRAMES_PER_STEP) {
+                assert!(!shows(&app, "Yes"));
+                let _ = app.update(Message::Studio(studio::Act::Step));
+            }
+            assert_eq!(answered(&app), key(&late));
+
+            // Another question of the same agent is a new one as well.
+            let mut again = late.clone();
+            if let Detail::Agent { asks, .. } = &mut again.detail {
+                asks[0].id = Some("another".to_owned());
+            }
+            let _ = app.update(sight_of(vec![first.clone(), again]));
+            assert!(shows(&app, "A new question."));
+
+            // The user picks the first one's desk: it was meant.
+            let _ = app.update(Message::Studio(studio::Act::Lock(first.id.clone())));
+            assert_eq!(answered(&app), key(&first));
+
+            // One that comes while nobody asks lands where `Next desk` was.
+            let _ = app.update(sight_of(vec![quiet(first.clone()), quiet(late.clone())]));
+            assert!(shows(&app, "Next desk"));
+            let _ = app.update(sight_of(vec![quiet(first.clone()), late.clone()]));
+            assert!(shows(&app, "A new question."));
+            assert!(!shows(&app, "No"));
+        }
+    }
+
     /// Studio's readout shows the question of an agent at a desk without the camera being kept
     /// on it. A yes or no is answered there in one click, with what the agent's own view
     /// sends; a form is not, and the readout leads to that view; an agent in a terminal takes
@@ -10009,6 +10085,54 @@ mod resting_tests {
             &app,
             "Put back a.rs as it was before it started? What it changed in this file is lost."
         ));
+    }
+
+    /// In an agent's copy, Undo deletes nothing that was copied in from the user's folder
+    /// before the agent started, which shows as new once the agent stops ignoring it; nor does
+    /// the note to the agent say that it was put back.
+    #[test]
+    fn undo_in_a_copy_keeps_what_was_copied_in() {
+        fn undoer(_: &changes::Since, file: &changes::FileSum) -> anyhow::Result<String> {
+            Ok(format!("Put back {}.", file.path))
+        }
+        let agent = heron_agent("ab12", "/tmp/copy-ab12");
+        let mut app = App::new(Some(Open::Changes(agent.id.clone())), Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent.clone()],
+            ..Sight::default()
+        })));
+        app.undoer = undoer;
+        app.changes_page.enter(&agent.id);
+        let mut copy = work_copy("ab12", "abc1234");
+        copy.copied = vec![".env".to_owned(), "target".to_owned()];
+        let start = changes::Since::Start {
+            folder: copy.path.clone(),
+            commit: copy.base.clone(),
+        };
+        let files = [".env", "target/debug/app", "targets.rs", ".env.example"];
+        reads_changes(&mut app, &agent, start, Some(copy), &files);
+        let mut undo = |path: &str, status| {
+            let file = changes::FileSum {
+                status,
+                ..changed_file(path)
+            };
+            let _ = app.update(Message::Changes(changes_view::Act::AskUndo(file)));
+            let undone = app.update(Message::Changes(changes_view::Act::ConfirmUndo));
+            feed(&mut app, outputs(undone));
+            let put_back = app.changes_page.undone.iter().any(|put| put.path == path);
+            (app.changes_page.note.clone().unwrap_or_default(), put_back)
+        };
+        let (note, put_back) = undo(".env", changes::Status::Added);
+        assert!(note.contains(".env was copied in from your folder"), "{note}");
+        assert!(!put_back);
+        let (note, put_back) = undo("target/debug/app", changes::Status::Added);
+        assert!(note.contains("is in target, which was copied in"), "{note}");
+        assert!(!put_back);
+        // What the agent made is still undone, and so is what it changed.
+        for path in ["targets.rs", ".env.example"] {
+            assert_eq!(undo(path, changes::Status::Added), (format!("Put back {path}."), true));
+        }
+        assert!(undo("target/debug/app", changes::Status::Changed).1);
     }
 
     /// "Show in Tern" only says how it went: comments not yet copied stay.

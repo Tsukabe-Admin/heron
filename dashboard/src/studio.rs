@@ -356,15 +356,18 @@ pub fn view<'a>(
     let agents = &scene.agents;
     let mode = solar.pixel_mode();
     let clay = state.style == StudioStyle::Clay3d;
-    // Who the readout is about: whoever asks, the one the camera is kept on before the
-    // others; with no question, the one the camera is kept on.
+    // Who the readout is about: whoever asks, the one whose question stands there already
+    // before the others; with no question, the one the camera is kept on.
     let pinned = state
         .locked
         .as_deref()
         .and_then(|id| agents.iter().find(|agent| agent.id == id));
     let asks = |agent: &&AgentView| agent.activity == Activity::Asking;
-    let asker = pinned
+    let asker = state
+        .asker()
+        .and_then(|id| agents.iter().find(|agent| agent.id == id))
         .filter(asks)
+        .or_else(|| pinned.filter(asks))
         .or_else(|| agents.iter().filter(asks).min_by_key(|agent| agent.desk));
 
     // ---- What `View` opens: the camera's switches, in the bar where it is wide enough for
@@ -727,6 +730,8 @@ fn readout<'a>(
                 answers,
                 note,
             } = question(item, ask);
+            // It has just come: a click now may be meant for what stood there before.
+            let note = note.or_else(|| state.settling().then_some("A new question."));
             let mark = look::S4 + look::S12;
             // The readout has one line for the question and one for what it would run. Each
             // is the first line of its text as plain text draws it (`drawable` ends a line at
