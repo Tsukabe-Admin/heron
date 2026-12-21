@@ -229,6 +229,7 @@ fn scene(state: &State, solar: SolarBlend, items: &[Item], seen: &HashMap<Want, 
         .collect();
 
     Scene {
+        clay: state.style == StudioStyle::Clay3d,
         solar,
         tracking: state.tracking,
         yolo_props: state.yolo_props,
@@ -285,7 +286,7 @@ fn stage_size(size: Size, tools: bool, crew: bool) -> Size {
 /// Where the readout lies on a picture `stage` large: over its foot, in the middle of what
 /// the focus lens leaves free there, so that neither covers the other.
 fn readout_place(scene: &Scene, stage: Size) -> Rectangle {
-    let view = viewport(stage);
+    let view = viewport(stage, scene.clay);
     let (mut from, mut to) = (look::S16, stage.width - look::S16);
     if let Some(lens) = scene.focused().map(|agent| overlay::Lens::of(agent, &view).outer) {
         if lens.center_x() > stage.width * 0.5 {

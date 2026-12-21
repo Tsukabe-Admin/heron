@@ -73,6 +73,8 @@ pub struct HardwareView {
 
 /// Complete immutable frame data borrowed by the Studio `canvas::Program`.
 pub struct Scene {
+    /// Whether the clay room is the one drawn: it takes any scale, the pixel room whole ones.
+    pub clay: bool,
     pub solar: SolarBlend,
     pub tracking: TrackingMode,
     pub yolo_props: bool,
@@ -219,18 +221,22 @@ pub(super) struct View {
 /// to make anything out in.
 const LEAST_WHOLE: f32 = 2.0;
 
-/// Lays the room onto a canvas of `bounds`: at the largest whole-number scale that fits its
-/// width and all but the spare rows of its height, centred.
-pub(super) fn viewport(bounds: Size) -> View {
-    let whole = (bounds.width / VW)
-        .min(bounds.height / (VH - SPARE_BELOW - SPARE_ABOVE))
-        .floor();
-    let scale = if whole >= LEAST_WHOLE {
-        whole
+/// Lays the room onto a canvas of `bounds`, centred: at the largest scale that fits its width
+/// and all but the spare rows of its height. The pixel room takes whole numbers only; a
+/// `smooth` room (the clay one, whose pictures are renders four times the room's size, drawn
+/// filtered) takes any scale, so it fills the canvas from side to side at every width.
+pub(super) fn viewport(bounds: Size, smooth: bool) -> View {
+    let most = (bounds.width / VW).min(bounds.height / (VH - SPARE_BELOW - SPARE_ABOVE));
+    let scale = if smooth {
+        most.max(0.25)
+    } else if most.floor() >= LEAST_WHOLE {
+        most.floor()
     } else {
         (bounds.width / VW).min(bounds.height / VH).max(0.25)
     };
-    let width = (VW * scale).floor();
+    // Rounded, not cut: `320 × (width / 320)` may come out a hair under `width`, and a cut
+    // would leave one empty pixel at the side.
+    let width = (VW * scale).round().min(bounds.width.floor());
     let all = (VH * scale).floor();
     let height = all.min(bounds.height.floor());
     let cut_above = (all - height - SPARE_BELOW * scale).max(0.0);
@@ -292,7 +298,7 @@ impl Scene {
     /// first (a click on it never reaches what it covers), then visible sprites from the
     /// front of the room to the back, then desks.
     fn hit_test(&self, bounds_size: Size, pos: Point) -> Option<String> {
-        let view = viewport(bounds_size);
+        let view = viewport(bounds_size, self.clay);
         if let Some(agent) = self.focused()
             && overlay::Lens::of(agent, &view).outer.contains(pos)
         {
@@ -339,7 +345,7 @@ impl canvas::Program<Act> for Scene {
 
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         let p = RoomPalette::of(self.solar.pixel_mode());
-        let view = viewport(bounds.size());
+        let view = viewport(bounds.size(), self.clay);
         let hud = self.hud(&view);
         let lens = self.focused().map(|agent| (agent, overlay::Lens::of(agent, &view)));
         let mut layers = Vec::with_capacity(6);
@@ -1563,7 +1569,7 @@ impl canvas::Program<Act> for ClayLayer {
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         let solar = self.scene.solar;
         let p = RoomPalette::of(solar.pixel_mode());
-        let view = viewport(bounds.size());
+        let view = viewport(bounds.size(), self.scene.clay);
         let hud = self.scene.hud(&view);
         let lens = self
             .scene
@@ -1830,7 +1836,7 @@ mod tests {
 
     #[test]
     fn viewport_scales_below_one_without_negative_origin_when_crushed() {
-        let view = viewport(Size::new(240.0, 120.0));
+        let view = viewport(Size::new(240.0, 120.0), false);
         assert!((0.25..1.0).contains(&view.scale));
         assert!(view.origin.x >= 0.0 && view.origin.y >= 0.0);
     }
@@ -1839,21 +1845,21 @@ mod tests {
     fn the_room_is_drawn_at_a_whole_number_scale_and_only_spare_rows_are_cut() {
         // The window Heron opens with leaves the canvas 1220×522: three times, the six rows
         // that do not fit cut from the empty floor at the bottom.
-        let view = viewport(Size::new(1220.0, 522.0));
+        let view = viewport(Size::new(1220.0, 522.0), false);
         assert_eq!((view.scale, view.origin.y, view.rect.height), (3.0, 0.0, 522.0));
         assert_eq!((view.rect.x, view.rect.width), (130.0, 960.0));
         // Shorter still: the floor gives its twelve rows, the wall the rest.
-        let view = viewport(Size::new(1220.0, 490.0));
+        let view = viewport(Size::new(1220.0, 490.0), false);
         assert_eq!((view.scale, view.origin.y, view.rect.height), (3.0, -14.0, 490.0));
         // With room to spare the whole room is shown, centred.
-        let view = viewport(Size::new(1860.0, 802.0));
+        let view = viewport(Size::new(1860.0, 802.0), false);
         assert_eq!((view.scale, view.rect.height, view.origin.y), (4.0, 720.0, 41.0));
         // The smallest window leaves the canvas about 840×282: too small for twice the
         // room's size, so the room is stretched to fit, all of it.
-        let view = viewport(Size::new(840.0, 282.0));
+        let view = viewport(Size::new(840.0, 282.0), false);
         assert!(view.scale > 1.5 && view.scale < 1.6 && view.rect.height == 282.0 && view.origin.y == 0.0);
         for (width, height) in [(700.0, 330.0), (1000.0, 400.0), (2340.0, 1022.0), (3000.0, 1700.0)] {
-            let view = viewport(Size::new(width, height));
+            let view = viewport(Size::new(width, height), false);
             assert_eq!(view.scale.fract(), 0.0, "{width}×{height}");
             assert!(view.rect.x + view.rect.width <= width && view.rect.y + view.rect.height <= height);
             let rows_cut = VH - view.rect.height / view.scale;
@@ -1865,9 +1871,39 @@ mod tests {
     }
 
     #[test]
+    fn the_clay_room_fills_the_width_of_any_canvas_and_only_spare_rows_are_cut() {
+        // A window a little narrower than the one Heron opens with, and much taller: the
+        // pixel room would drop to three times its size and leave 148 pixels on either side.
+        let view = viewport(Size::new(1257.0, 1300.0), true);
+        assert_eq!((view.rect.x, view.rect.width), (0.0, 1257.0));
+        assert_eq!(view.rect.height, (VH * view.scale).floor(), "all of the room, none cut");
+        assert_eq!(view.rect.y, ((1300.0 - view.rect.height) * 0.5).floor());
+        for (width, height) in [
+            (900.0, 504.0),
+            (1257.0, 600.0),
+            (1280.0, 744.0),
+            (2340.0, 1022.0),
+            (700.0, 1400.0),
+        ] {
+            let view = viewport(Size::new(width, height), true);
+            assert!(view.rect.x + view.rect.width <= width && view.rect.y + view.rect.height <= height);
+            let rows_cut = VH - view.rect.height / view.scale;
+            assert!(
+                rows_cut <= SPARE_BELOW + SPARE_ABOVE + 0.01,
+                "{rows_cut} rows cut at {width}×{height}"
+            );
+            let (left, below) = (view.rect.x, height - view.rect.y - view.rect.height);
+            assert!(
+                left <= 1.0 || below <= 1.0,
+                "room to spare on both sides at {width}×{height}"
+            );
+        }
+    }
+
+    #[test]
     fn hit_test_prioritizes_the_lens_then_the_front_sprite_then_the_desk() {
         let bounds = Size::new(1280.0, 560.0);
-        let view = viewport(bounds);
+        let view = viewport(bounds, false);
         let at = |x: f32, y: f32| Point::new(view.origin.x + x * view.scale, view.origin.y + y * view.scale);
 
         // a0 sits at desk 1 and a1 stands in front of that desk, inside its click area; a2
@@ -1878,6 +1914,7 @@ mod tests {
         let a2 = agent_view("a2", 2, seat2.0, seat2.1, Activity::Working);
         let a3 = agent_view("a3", 3, room::RIGHT_X, 140.0, Activity::Waiting);
         let mut scene = Scene {
+            clay: false,
             solar: SolarBlend::fixed(SkyPhase::Night),
             tracking: TrackingMode::All,
             yolo_props: false,

@@ -743,7 +743,7 @@ mod tests {
 
     #[test]
     fn a_line_goes_round_what_stands_between_two_boxes() {
-        let view = crate::studio::scene::viewport(Size::new(960.0, 540.0));
+        let view = crate::studio::scene::viewport(Size::new(960.0, 540.0), false);
         assert_eq!(view.scale, 3.0);
         let from = on_canvas(&view, room::desk_box(0), 2.0);
         let to = on_canvas(&view, RACK, 2.0);

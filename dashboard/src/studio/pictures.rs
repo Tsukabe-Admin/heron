@@ -206,7 +206,7 @@ impl Camera {
             &stage.items,
             &seen,
         );
-        let view = viewport(size);
+        let view = viewport(size, scene.clay);
         let agents: Vec<_> = scene
             .agents
             .iter()

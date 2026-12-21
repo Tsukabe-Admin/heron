@@ -318,10 +318,12 @@ Heron's own.
     types out what the agent the camera is kept on does and thinks. With neither, the picture
     has the window to itself.
 
-    **The room is drawn at a whole-number scale**, four times its 320×180 in the window Heron
-    opens with, so that every pixel of a sprite is exactly as large as the next; a few rows
-    of empty floor and bare wall are cut where that does not quite fit. Only a canvas too
-    small for twice the room's size gets it stretched to fit, uneven pixels and all. Where
+    **The pixel room is drawn at a whole-number scale**, four times its 320×180 in the window
+    Heron opens with, so that every pixel of a sprite is exactly as large as the next; a few
+    rows of empty floor and bare wall are cut where that does not quite fit. Only a canvas too
+    small for twice the room's size gets it stretched to fit, uneven pixels and all. **The
+    clay room takes any scale** and fills the window from side to side at every width: its
+    pictures are smooth renders, not pixels, so nothing in them can come out uneven. Where
     everything stands is written once, in `src/studio/room.rs`, for the drawing and the
     walking alike: sprites keep to walkways that are clear of the furniture, a waking agent
     included, and a visitor stands in front of a neighbour's desk, never on it. A sprite
@@ -559,7 +561,8 @@ piece of a wave swings past its two samples, and one that a quiet lane is drawn 
 busy one in full. Rule 24 has its own in `src/studio/`: one in `sim.rs` walks every routine
 from all six desks, the way back and a wake-up at every step, and fails if a sprite's box
 ever enters a furniture box or leaves the floor; `room.rs` holds every walkway against the
-furniture; `scene.rs` that the scale is a whole number and only spare rows are cut;
+furniture; `scene.rs` that the pixel room's scale is a whole number, that the clay room fills
+the width, and that only spare rows are cut;
 `overlay.rs` that a label takes a free place and a line goes round a desk. Rule 25 has five
 in `src/app.rs`: that a tab shows only its kind, and says what would show up while it holds
 nothing; that a question on a tab that is not open shows as a row of "Asks you" and as a
