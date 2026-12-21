@@ -218,11 +218,14 @@ pub fn host_name(text: &str) -> Option<String> {
             && !label.starts_with('-')
             && !label.ends_with('-')
     };
-    // A name whose last label is a number is an address written some other way: `127.1`.
-    let numeric = name
-        .rsplit('.')
-        .next()
-        .is_some_and(|last| last.bytes().all(|byte| byte.is_ascii_digit()));
+    // A name whose last label is a number, in decimal or in hex (`0x` alone is zero), is an
+    // address written some other way: `127.1`, `1.0x1`. The resolver reads them so.
+    let numeric = name.rsplit('.').next().is_some_and(|last| {
+        last.bytes().all(|byte| byte.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    });
     (name.split('.').all(label_ok) && !numeric).then_some(name)
 }
 
@@ -748,10 +751,19 @@ mod tests {
     #[test]
     fn a_site_is_a_host_name_or_everything_under_a_domain() {
         assert_eq!(host_name("PyPI.org."), Some("pypi.org".to_owned()));
+        for good in ["0x.org", "x0.com", "0x1.example", "a.0xg", "a.x0"] {
+            assert_eq!(host_name(good).as_deref(), Some(good), "{good:?}");
+        }
         for bad in [
             "1.2.3.4",
             "::1",
             "127.1",
+            "1.0x1",
+            "0x5d.0xb8d822",
+            "0300.0250.1.0x1",
+            "0x7f000001",
+            "a.0x",
+            "a.0xff.",
             "",
             "a..b",
             "-a.org",

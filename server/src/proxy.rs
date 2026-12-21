@@ -710,6 +710,15 @@ impl<W: World> Filter<W> {
             refuse(&mut stream, web, "this site", Why::NoName, false).await;
             return;
         };
+        // Over http:// the request itself is checked here, as inside read TLS: a `CONNECT`, or
+        // one that names another port, may be taken by the site for another than `host` on 80.
+        if let Initial::Http(Some((http, _))) = &initial
+            && let Some(asked) = other_site(http, &host, port)
+        {
+            self.blocked(&guest, &asked, port, Why::OtherSite, false).await;
+            refuse(&mut stream, web, &asked, Why::OtherSite, false).await;
+            return;
+        }
         if let Err((why, asked)) = self.decide(&guest, &host, port).await {
             self.blocked(&guest, &host, port, why, asked).await;
             refuse(&mut stream, web, &host, why, asked).await;
@@ -921,7 +930,7 @@ impl<W: World> Filter<W> {
                     return;
                 }
             };
-            if let Some(asked) = other_site(&http, host) {
+            if let Some(asked) = other_site(&http, host, port) {
                 self.blocked(guest, &asked, port, Why::OtherSite, false).await;
                 refuse_inside(&mut inside, &asked, Why::OtherSite).await;
                 return;
@@ -1579,13 +1588,13 @@ async fn refuse_inside(stream: &mut impl Conn, host: &str, why: Why) {
     }
 }
 
-/// What a request read inside a TLS connection opened for `host` asks for instead, when it is
-/// not a plain request for `host` on port 443: the name to log (`host` itself for another port,
-/// or for `CONNECT`, which asks to be passed on).
-fn other_site(http: &HttpHead, host: &str) -> Option<String> {
+/// What a request on a connection opened for `host` on `port` asks for instead, when it is not
+/// a plain request for `host` on that port: the name to log (`host` itself for another port, or
+/// for `CONNECT`, which asks to be passed on).
+fn other_site(http: &HttpHead, host: &str, port: u16) -> Option<String> {
     let named = rules::host_name(&http.host);
     let same = named.as_deref() == Some(host);
-    if same && !http.connect && http.port.is_none_or(|port| port == Web::Tls.port()) {
+    if same && !http.connect && http.port.is_none_or(|named| named == port) {
         return None;
     }
     Some(match named {
@@ -2464,7 +2473,7 @@ fn parse_http_head(data: &[u8]) -> HttpParsed {
     }
     // Only the targets that name no site but the one checked here, as `http2::checked` demands of
     // HTTP/2: a path, `*` for OPTIONS, an http:// or https:// URI (held to `Host` below), and a
-    // host and port for CONNECT, which is never passed on as a tunnel. Any other, such as
+    // host and port for CONNECT, which `other_site` refuses on either port. Any other, such as
     // `ws://other.example/` or a GET of `other.example:443`, names a site a server may go by
     // instead of `Host`, which alone would have been checked. A path may start with `//`
     // (`curl http://site//simple/` sends it so): a server reads that as a path, never as a site.
@@ -3936,6 +3945,46 @@ fe800000000000000211223344556677 02 40 20 80     eth0
             "POST /ch HTTP/1.1\r\nHost: allowed.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nworld\r\n0\r\nX-Trail: 1\r\n\r\n"
         );
 
+        std::fs::remove_dir_all(&filter.dir).unwrap();
+    }
+
+    /// Over http://, a `CONNECT` or a request that names another port than 80 is refused as
+    /// inside read TLS: a site may take it for another site, or pass it on as a proxy would.
+    #[tokio::test]
+    async fn a_request_over_http_for_another_port_or_a_tunnel_is_refused() {
+        let filter = running(&quick(0)).await;
+        let refused: [&[u8]; 3] = [
+            b"CONNECT evil.test:80 HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 35\r\n\r\nGET / HTTP/1.1\r\nHost: evil.test\r\n\r\n",
+            b"GET http://allowed.test:8080/ HTTP/1.1\r\nHost: allowed.test:8080\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: allowed.test:8080\r\n\r\n",
+        ];
+        for request in refused {
+            let back = String::from_utf8(exchange(filter.http, request).await).unwrap();
+            assert!(
+                back.starts_with("HTTP/1.1 403 Forbidden\r\nX-Heron-Blocked: other-site\r\n"),
+                "{back} for {}",
+                String::from_utf8_lossy(request)
+            );
+        }
+        assert_eq!(
+            blocked_in(&filter),
+            [("allowed.test".to_owned(), 80, "other-site".to_owned())]
+        );
+        // Port 80 named outright is the port the connection is for.
+        let passed: [&[u8]; 2] = [
+            b"GET / HTTP/1.1\r\nHost: allowed.test:80\r\n\r\n",
+            b"GET http://allowed.test:80/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n",
+        ];
+        for request in passed {
+            let back = exchange(filter.http, request).await;
+            assert!(back.ends_with(b"\r\n\r\nok"), "{}", String::from_utf8_lossy(&back));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            lock(&filter.heard).len(),
+            2,
+            "only the two for port 80 reached the site"
+        );
         std::fs::remove_dir_all(&filter.dir).unwrap();
     }
 
