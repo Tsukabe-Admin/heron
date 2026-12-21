@@ -54,6 +54,8 @@ const FONTS: [&[u8]; 5] = [
 /// The window sizes pictures are taken at: the one Heron opens with, and a large one.
 const WINDOW: Size = Size::new(1280.0, 800.0);
 const LARGE: Size = Size::new(2400.0, 1300.0);
+/// A window much taller than the room, as a tiled half of a screen turned upright is.
+const TALL: Size = Size::new(1257.0, 1389.0);
 /// What is left of each window for the CCTV canvas, under Studio's bar.
 const STAGE: Size = Size::new(1280.0, 732.0);
 const STAGE_LARGE: Size = Size::new(2400.0, 1232.0);
@@ -512,6 +514,21 @@ fn states() {
                 let mut opened = at_desks();
                 opened.state.expanded = true;
                 camera.window(&format!("view-{size_name}-{mode_name}"), mode, size, &opened);
+
+                // A window much taller than the room: the picture under the bar, then the
+                // readout (a question; a desk the camera is kept on) and the list of desks.
+                quiet.state.locked = None;
+                camera.window(&format!("tall-quiet-{mode_name}"), mode, TALL, &quiet);
+                quiet.state.locked = Some("pretend:1".to_owned());
+                camera.window(&format!("tall-kept-{mode_name}"), mode, TALL, &quiet);
+                camera.window(&format!("tall-asks-{mode_name}"), mode, TALL, &desks);
+                // One too short for all six desks: the list scrolls.
+                camera.window(
+                    &format!("tall-short-{mode_name}"),
+                    mode,
+                    Size::new(1280.0, 1100.0),
+                    &desks,
+                );
             }
         }
     }

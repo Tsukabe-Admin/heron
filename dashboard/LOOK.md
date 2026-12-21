@@ -318,6 +318,17 @@ Heron's own.
     types out what the agent the camera is kept on does and thinks. With neither, the picture
     has the window to itself.
 
+    **In a window much taller than the room, the picture lies right under the bar and the
+    desks are listed under it**: one that leaves 240 pixels or more free under the picture
+    (a window turned upright, a tiled half of a tall screen), while somebody sits at a desk.
+    The readout then stands under the picture, not on it, and under the readout a night card
+    lists the desks, a line each: the mascot, who it is and "Desk 2 · Thinking" (a yellow
+    square before the name of one that asks), then the question it waits on or up to two
+    lines of what it last did, thought or said. A line keeps the camera on its desk, as the
+    row that `View` opens does elsewhere, and lies in a groove while it does; the list is as
+    wide as the readout, 1280 pixels at most, and scrolls where the window is too short for
+    all desks. Any other window keeps the picture in its middle.
+
     **The pixel room is drawn at a whole-number scale**, four times its 320×180 in the window
     Heron opens with, so that every pixel of a sprite is exactly as large as the next; a few
     rows of empty floor and bare wall are cut where that does not quite fit. Only a canvas too

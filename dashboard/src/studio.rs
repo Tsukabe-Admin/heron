@@ -4,6 +4,8 @@
 //! element-inspired pixel sprites. The picture runs from edge to edge of the window under one
 //! dark bar ("Viewfinder"); a readout lies over its foot while an agent asks something, with
 //! the answers one click gives, or while the camera is kept on one, with what that one does.
+//! In a window much taller than the room the picture lies right under the bar, and the readout
+//! and a list of the desks take the room under it.
 
 pub mod clay;
 mod overlay;
@@ -17,7 +19,10 @@ use std::{borrow::Cow, collections::HashMap};
 
 use iced::{
     Center, Color, Element, Fill, Padding, Point, Rectangle, Shadow, Size, Theme, Vector, border,
-    widget::{Row, button, canvas, column, container, image, opaque, pin, row, space, stack, text::Wrapping, themer},
+    widget::{
+        Column, Row, button, canvas, column, container, image, opaque, pin, row, scrollable, space, stack,
+        text::Wrapping, themer,
+    },
 };
 
 use crate::{
@@ -275,12 +280,39 @@ const READOUT: Size = Size::new(800.0, 96.0);
 const MOST_MEASURED: usize = 512;
 /// The side of the square a mascot's portrait lies in.
 const PORTRAIT: f32 = 64.0;
+/// A line of the list of desks under the picture in a tall window: two lines of words, 8 around.
+const DESK_LINE: f32 = 56.0;
+/// How wide a line of that list keeps for who sits at the desk and what it does.
+const DESK_WHO: f32 = 200.0;
+/// How wide that list, and the readout over it, get at most.
+const LIST_MOST: f32 = 1280.0;
+/// How much of a window's height the picture must leave free for the list to take its place
+/// under it: room for the readout and two desks. With less, the picture stays in the middle.
+const LIST_LEAST: f32 = 240.0;
 
 /// What is left of a window `size` large for the picture, under the bar and between what
 /// `View` has opened.
 fn stage_size(size: Size, tools: bool, crew: bool) -> Size {
     let taken = HEADER + if tools { TOOLS } else { 0.0 } + if crew { CREW } else { 0.0 };
     Size::new(size.width, (size.height - taken).max(0.0))
+}
+
+/// How tall the picture is where it lies right under the bar with the desks listed under it:
+/// in a window that leaves `under_bar` for both and is so much taller than the room that the
+/// list has its place there. `None` in any other window, where the picture has it all.
+fn picture_over_list(under_bar: Size, clay: bool) -> Option<f32> {
+    let room = viewport(under_bar, clay).rect.height;
+    (under_bar.height - room >= LIST_LEAST).then_some(room)
+}
+
+/// What an agent is doing, in the words of the row and the list of who sits where.
+fn doing(activity: Activity) -> &'static str {
+    match activity {
+        Activity::Asking => "Asks you",
+        Activity::Working => "Working",
+        Activity::Thinking => "Thinking",
+        Activity::Waiting => "On break",
+    }
 }
 
 /// Where the readout lies on a picture `stage` large: over its foot, in the middle of what
@@ -306,8 +338,9 @@ fn readout_place(scene: &Scene, stage: Size) -> Rectangle {
 }
 
 /// Renders the full-window Studio view: one dark bar, the live 1980s CCTV canvas from edge to
-/// edge under it, and the readout over the canvas's foot. Dark in both modes, like the room
-/// behind a camera's monitor: every style in it asks the dark theme.
+/// edge under it, and the readout over the canvas's foot; in a window much taller than the
+/// room, the canvas right under the bar, then the readout and the list of desks. Dark in both
+/// modes, like the room behind a camera's monitor: every style in it asks the dark theme.
 #[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
     state: &'a State,
@@ -443,8 +476,15 @@ pub fn view<'a>(
     .height(HEADER)
     .align_y(Center);
 
-    // ---- …and under the picture who sits where, each a way to keep the camera on it ----
-    let crew = (state.expanded && !agents.is_empty()).then(|| {
+    // ---- A window much taller than the room: the picture lies right under the bar, and
+    // what it leaves free under itself goes to the readout and a list of the desks ----
+    let tall = (!agents.is_empty())
+        .then(|| picture_over_list(stage_size(size, tools_under.is_some(), false), clay))
+        .flatten();
+
+    // ---- …and under the picture who sits where, each a way to keep the camera on it: a
+    // row that `View` opens, where the list of desks is not there all the time ----
+    let crew = (state.expanded && !agents.is_empty() && tall.is_none()).then(|| {
         let mut seated: Vec<&AgentView> = agents.iter().collect();
         seated.sort_by_key(|agent| agent.desk);
         let mut crew = Row::new().spacing(look::S8);
@@ -461,15 +501,14 @@ pub fn view<'a>(
             })
             .width(40)
             .height(32);
-            let doing = match agent.activity {
-                Activity::Asking => "Asks you",
-                Activity::Working => "Working",
-                Activity::Thinking => "Thinking",
-                Activity::Waiting => "On break",
-            };
             let words = column![
                 look::label(agent.sprite.display_name()).wrapping(Wrapping::None),
-                look::linked(format!("Desk {} · {doing}", agent.desk % DESKS.len() + 1)).wrapping(Wrapping::None),
+                look::linked(format!(
+                    "Desk {} · {}",
+                    agent.desk % DESKS.len() + 1,
+                    doing(agent.activity)
+                ))
+                .wrapping(Wrapping::None),
             ];
             crew = crew.push(
                 button(
@@ -490,12 +529,18 @@ pub fn view<'a>(
         container(crew).padding([look::S8, look::S16]).height(CREW)
     });
 
-    // ---- The readout, laid where the lens is not, and the picture told what it covers ----
-    let stage = stage_size(size, tools_under.is_some(), crew.is_some());
-    let readout = asker.or(pinned).and_then(|agent| {
-        let item = items.iter().find(|item| item.id == agent.id)?;
-        let place = readout_place(&scene, stage);
-        let card = readout(
+    // ---- The readout: over the picture's foot, laid where the lens is not, and the picture
+    // told what it covers; under the picture in a tall window, as wide as the list ----
+    let about = asker
+        .or(pinned)
+        .and_then(|agent| Some((agent, items.iter().find(|item| item.id == agent.id)?)));
+    let list_width = (size.width - 2.0 * look::S16).clamp(0.0, LIST_MOST);
+    let place = match tall {
+        Some(_) => None,
+        None => about.map(|_| readout_place(&scene, stage_size(size, tools_under.is_some(), crew.is_some()))),
+    };
+    let card = about.map(|(agent, item)| {
+        readout(
             state,
             mode,
             agent,
@@ -503,31 +548,140 @@ pub fn view<'a>(
             words_of(seen, item),
             agents.len() > 1,
             &question,
-            place.width,
-        );
-        Some((place, card))
+            place.map_or(list_width, |place| place.width),
+        )
     });
-    scene.covered = readout.as_ref().map(|(place, _)| *place);
+    let list = tall.map(|_| desk_list(agents, pinned, items, seen, mode, clay, &question, list_width));
+    scene.covered = place;
 
     // ---- The CCTV canvas (layered 3D Clay stack or classic 320x180 Pixel canvas) ----
     let picture: Element<'a, Message> = match state.style {
         StudioStyle::Clay3d => clay_stage(scene).map(Message::Studio),
         StudioStyle::Pixel => Element::from(canvas(scene).width(Fill).height(Fill)).map(Message::Studio),
     };
-    let stage: Element<'a, Message> = match readout {
-        // A click on the readout is not a click on the desk under it.
-        Some((place, card)) => stack![picture, pin(opaque(card)).x(place.x).y(place.y)]
-            .width(Fill)
-            .height(Fill)
-            .into(),
-        None => picture,
+    let page = match tall {
+        Some(room) => {
+            let under = Column::new().spacing(look::S12).width(list_width).push(card).push(list);
+            column![header]
+                .push(tools_under)
+                .push(container(picture).width(Fill).height(room))
+                .push(container(under).center_x(Fill).padding([look::S12, look::S16]))
+        }
+        None => {
+            let stage: Element<'a, Message> = match (place, card) {
+                // A click on the readout is not a click on the desk under it.
+                (Some(place), Some(card)) => stack![picture, pin(opaque(card)).x(place.x).y(place.y)]
+                    .width(Fill)
+                    .height(Fill)
+                    .into(),
+                _ => picture,
+            };
+            column![header].push(tools_under).push(stage).push(crew)
+        }
     };
-
-    let page = column![header].push(tools_under).push(stage).push(crew);
     themer(
         Some(look::theme(Mode::Dark)),
         container(page).width(Fill).height(Fill).style(shell),
     )
+    .into()
+}
+
+/// The desks listed under the picture in a tall window, `width` wide, a line each: who sits
+/// there and what it does, then the last it said or the question it waits on. A line keeps the
+/// camera on its desk, as a click on the desk does.
+#[allow(clippy::too_many_arguments)]
+fn desk_list<'a>(
+    agents: &[AgentView],
+    pinned: Option<&AgentView>,
+    items: &[Item],
+    seen: &HashMap<Want, Seen>,
+    mode: Mode,
+    clay: bool,
+    question: &impl Fn(&Item, &Ask) -> Question,
+    width: f32,
+) -> Element<'a, Message> {
+    // What the last words get: the line without the card's and its own padding, the mascot,
+    // who it is, what parts them, and the scroll bar's room.
+    let room = (width - 4.0 * look::S8 - 40.0 - DESK_WHO - 2.0 * look::S12 - look::SCROLLBAR_ROOM).max(0.0);
+    let mut seated: Vec<&AgentView> = agents.iter().collect();
+    seated.sort_by_key(|agent| agent.desk);
+    let mut lines = Column::new().spacing(look::S4);
+    for agent in seated {
+        let kept = pinned.is_some_and(|pinned| pinned.id == agent.id);
+        let item = items.iter().find(|item| item.id == agent.id);
+        let asked = match item.map(|item| &item.detail) {
+            Some(Detail::Agent { asks, .. }) if agent.activity == Activity::Asking => asks.first(),
+            _ => None,
+        };
+        let face = canvas(Portrait {
+            kind: agent.sprite,
+            mode,
+            clay,
+            tick: 0,
+            pose: agent.pose,
+            carry: agent.carry,
+        })
+        .width(40)
+        .height(32);
+        let mut who = Row::new().spacing(look::S8).align_y(Center);
+        if agent.activity == Activity::Asking {
+            who = who.push(look::chip(look::YELLOW));
+        }
+        who = who.push(look::status(agent.sprite.display_name(), Tone::Ink).wrapping(Wrapping::None));
+        // What is kept in the camera is read in the ink, the rest of the list in the softer one.
+        let tone = if kept { Tone::Ink } else { Tone::Soft };
+        let desk = fact(
+            format!("Desk {} · {}", agent.desk % DESKS.len() + 1, doing(agent.activity)),
+            tone,
+        )
+        .wrapping(Wrapping::None);
+        // The question it waits on, its first line as far as that fits; else up to two lines
+        // of what it last did, thought or said.
+        let last: Element<'a, Message> = match (item, asked) {
+            (Some(item), Some(ask)) => {
+                let Question { headline, .. } = question(item, ask);
+                let drawn = look::drawable(match headline.trim() {
+                    "" => "Waiting for your answer.",
+                    words => words,
+                });
+                look::ordered_fact(cut(first_line(&drawn).0, look::fits(room, look::SMALL)), Tone::Ink)
+                    .wrapping(Wrapping::None)
+                    .into()
+            }
+            (Some(item), None) => {
+                let words = dialogue_for(item, agent.activity, words_of(seen, item)).1;
+                let letters = (2 * look::fits_typed(room)).saturating_sub(2);
+                container(typed(cut(&words, letters), tone).wrapping(Wrapping::WordOrGlyph))
+                    .max_height(2.0 * look::SMALL_LINE)
+                    .into()
+            }
+            (None, _) => space().into(),
+        };
+        lines = lines.push(
+            button(
+                row![
+                    face,
+                    container(column![who, desk]).width(DESK_WHO).clip(true),
+                    container(last).width(Fill).clip(true),
+                ]
+                .spacing(look::S12)
+                .align_y(Center),
+            )
+            .padding(look::S8)
+            .width(Fill)
+            .height(DESK_LINE)
+            .style(desk_line(kept))
+            .on_press(Message::Studio(Act::Lock(agent.id.clone()))),
+        );
+    }
+    container(
+        scrollable(lines)
+            .direction(look::scrollbar())
+            .style(look::scroll(Tone::Soft)),
+    )
+    .padding(look::S8)
+    .width(width)
+    .style(readout_card)
     .into()
 }
 
@@ -763,7 +917,26 @@ fn shell(_: &Theme) -> container::Style {
     container::Style::default().background(look::DARK.wall)
 }
 
-/// The readout: a night card that stands over the picture.
+/// A line of the list of desks: flat on its card, in a groove while the camera is kept on its
+/// desk, and in a fainter one under the pointer.
+fn desk_line(kept: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let ground = match (kept, status) {
+            (true, _) => Some(look::lighter(look::DARK.groove)),
+            (false, button::Status::Hovered | button::Status::Pressed) => Some(look::DARK.groove.scale_alpha(0.6)),
+            (false, _) => None,
+        };
+        button::Style {
+            background: ground.map(Into::into),
+            text_color: look::DARK.ink,
+            border: border::rounded(look::ROUND_BUTTON),
+            snap: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// The readout and the list of desks: a night card that stands over the picture or under it.
 fn readout_card(_: &Theme) -> container::Style {
     container::Style {
         background: Some(look::DARK.card.into()),
@@ -838,6 +1011,26 @@ mod tests {
             },
             ending: None,
         }
+    }
+
+    #[test]
+    fn the_picture_lies_over_a_list_of_desks_only_where_a_window_is_much_taller_than_the_room() {
+        // A window 1257 by 1389, less the bar: the clay room fills its width and leaves 614
+        // pixels under itself.
+        assert_eq!(picture_over_list(Size::new(1257.0, 1321.0), true), Some(707.0));
+        // The pixel room, in whole steps: three times its 180 rows.
+        assert_eq!(picture_over_list(Size::new(1257.0, 1321.0), false), Some(540.0));
+        // The window Heron opens with has the room's shape: the picture has it all…
+        assert_eq!(picture_over_list(Size::new(1280.0, 732.0), true), None);
+        // …and so has one that leaves less than the readout and two desks take.
+        assert_eq!(
+            picture_over_list(Size::new(1280.0, 720.0 + LIST_LEAST - 1.0), true),
+            None
+        );
+        assert_eq!(
+            picture_over_list(Size::new(1280.0, 720.0 + LIST_LEAST), true),
+            Some(720.0)
+        );
     }
 
     #[test]

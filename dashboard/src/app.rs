@@ -6490,6 +6490,14 @@ mod tests {
         iced_test::simulator(app.view()).find(text).is_ok()
     }
 
+    /// Whether the window, `size` large, shows the words `text` somewhere.
+    pub(super) fn shows_in(app: &App, size: Size, text: &str) -> bool {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        iced_test::Simulator::with_size(iced::Settings::default(), size, app.view())
+            .find(text)
+            .is_ok()
+    }
+
     /// How the window draws the words that hold `needle`: laid out as Iced lays out plain text,
     /// read back glyph by glyph left to right, without the marks that draw nothing.
     pub(super) fn drawn(app: &App, needle: &str) -> String {
@@ -9291,7 +9299,7 @@ mod tests {
 
 #[cfg(test)]
 mod resting_tests {
-    use super::tests::{clicks, drawn, feed, outputs, shows};
+    use super::tests::{clicks, drawn, feed, outputs, shows, shows_in};
     use super::*;
     use crate::model::{Limits, Source, Uses};
 
@@ -10643,6 +10651,65 @@ mod resting_tests {
         assert!(!app.studio.has_dialogue());
         let _ = app.update(Message::Uninspect);
         assert_eq!(app.open, None);
+    }
+
+    #[test]
+    fn studio_lists_the_desks_under_the_picture_in_a_tall_window() {
+        let agent = Item {
+            id: "claude:c1".to_owned(),
+            source: Source::Process,
+            kind: Kind::Agent,
+            isolation: Isolation::Process,
+            name: "Tall window".to_owned(),
+            running: true,
+            started_by: "Claude Code".to_owned(),
+            owner: None,
+            uses: Uses::default(),
+            now: "at work".to_owned(),
+            active: true,
+            since: None,
+            detail: Detail::Agent {
+                state_file: None,
+                harness: "claude".to_owned(),
+                pid: 0,
+                folder: Some("/home/u/Projects/heron".to_owned()),
+                session_file: None,
+                asks: Vec::new(),
+                last_deed: Some("edit dashboard/src/studio.rs".to_owned()),
+                worker: None,
+                pane: None,
+                helpers: Vec::new(),
+            },
+            ending: None,
+        };
+        let mut app = App::new(None, Mode::LightGrey);
+        let _ = app.update(Message::Watch(Update::Sight(Sight {
+            items: vec![agent],
+            ..Sight::default()
+        })));
+        let _ = app.update(Message::Open(Open::Studio));
+
+        // The window Heron opens with is the room's shape: the picture has it to itself.
+        let (opens_with, tall) = (Size::new(1280.0, 800.0), Size::new(1257.0, 1389.0));
+        let line = format!("Desk {} · Working", app.studio.actors[0].desk + 1);
+        assert!(!shows_in(&app, opens_with, &line));
+        // A much taller one would leave a third of itself empty: the desks are listed there,
+        // each with what its agent does last, without `View`.
+        assert!(shows_in(&app, tall, &line));
+        assert!(shows_in(&app, tall, "Running edit dashboard/src/studio.rs…"));
+        assert!(!shows_in(&app, tall, "Open view"));
+
+        // A line keeps the camera on its desk (`clicks` has a tall window), and the readout
+        // comes under the picture with it.
+        let keep = clicks(&app, &line);
+        assert!(matches!(&keep[..], [Message::Studio(studio::Act::Lock(id))] if id == "claude:c1"));
+        feed(&mut app, keep);
+        assert!(shows_in(&app, tall, "Open view"));
+        assert!(shows_in(&app, tall, &line));
+
+        // With nobody at a desk there is nothing to list: the picture stays in the middle.
+        let _ = app.update(Message::Watch(Update::Sight(Sight::default())));
+        assert!(!shows_in(&app, tall, &line));
     }
 
     #[test]
